@@ -1,0 +1,31 @@
+#NOP stay in game;
+
+#NOP {hook-leaf Events[COMMAND][EMPTY] Hooks[COMMAND][EMPTY][SIG] 20};
+#NOP {The keepalive (GamePort[KEEPALIVE], docs/task-workflow.md "Busy probe port"): unset = nothing sent.};
+#EVENT {VARIABLE UPDATED Hooks[COMMAND][EMPTY][SIG]} {
+    #IF {&{Session[READY]} && "$Session[READY]" != "1"} {
+        #RETURN;
+    };
+    #IF {&{GamePort[KEEPALIVE]} && "$GamePort[KEEPALIVE]" != ""} {
+        #NOP {A live EVENT task whose refresh sends the keepalive command polls the link itself (task 12-11-task-zero-idle R8).};
+        #IF {"@TaskRefreshHas{$GamePort[KEEPALIVE]}" == "1"} {
+            #RETURN;
+        };
+        #NOP {Cost counter (task 12-11-task-zero-idle M0): keepalives queued, per session; the task_cost row reads deltas.};
+        #MATH {Command[KEEPALIVE_N]} {$Command[KEEPALIVE_N] + 1};
+        CE {$GamePort[KEEPALIVE]};
+        #NOP {Where its answer lands in the ledger (R8b): a task refresh due meanwhile waits for it instead of sending.};
+        #VARIABLE {Command[KEEPALIVE_SEQ]} {@Math{$Command[LEDGER][CLOSED] + $Command[LEDGER][N] + $Command[COMMAND][SIZE]}};
+        #VARIABLE {Command[KEEPALIVE_RESYNCS]} {$Command[LEDGER][RESYNCS]};
+    };
+};
+
+#EVENT {VARIABLE UPDATED Hooks[state_updated][wake][sig]} {
+    #IF {"$Env[room_id]" == ""} {
+        CE {look};
+    };
+    #ELSEIF {&{Env[room_id]} == 0} {
+        CE {look};
+    };
+    task_delayed;
+};

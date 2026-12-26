@@ -1,0 +1,2 @@
+#NOP {Fixture for tests/class_ownership.test.tin (ii): read by outer_same.tin into its own class.};
+#FUNCTION {CoInnerSame} {#RETURN 1};

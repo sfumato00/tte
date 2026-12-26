@@ -1,0 +1,264 @@
+#NOP {FAULT_WATCHDOG (task 10-23-fh-fault-tolerance E9, C5 of 10-21-framework-hardening; B6 a): the logic watchdog};
+#NOP {(pkg/pkg_fault.tin _fault_watch). FW-1 the first counted tick only stamps, FW-2 the Warn + look + refresh once at};
+#NOP {STALL_T, FW-3 ABORT STALL at 2 x STALL_T, FW-4 every progress source restarts the quiet time, FW-5 the states it does};
+#NOP {not count, FW-6 the third STALL halts, FW-7 a COMPLETE end or another selector resets the count, FW-8 a halt holds};
+#NOP {until fault_clear (task 10-24-fault-halt-across-reconnect H2 a: a script start is refused, not a clear), FW-9 the module declarations (census), FW-10 the ticker, FW-11 no declaration carries};
+#NOP {into the next task. The drain's own-gen counter (@CommandTaskSent{}): tests/task_ownership.test.tin OW-C10. Real};
+#NOP {hooks, pkg_task, pkg_mission, pkg_plan, pkg_preempt, pkg_fault and the fixture module tpx (LOCAL, never completes);};
+#NOP {CE / log / loadm stubbed, the clock fixed; the ticker does not fire in the unit harness, so its body is called};
+#NOP {directly.};
+
+#CLASS {test_kit} {READ} {./tests/lib/kit.tin};
+TestBegin {FAULT_WATCHDOG};
+TestStubLog {record};
+TestStubCE;
+TestStubLoadm;
+TestClock {100000};
+
+#VARIABLE {Command[THROTTLE][MAX]} {50};
+#FUNCTION {CommandHistoryCount} {#RETURN {0};};
+#FUNCTION {GetSafeDelay} {#RETURN {2};};
+#VARIABLE {Char[State]} {{ko}{0}{combat}{0}{busy}{0}{dead}{0}};
+#ALIAS {command_clear_queue} {#NOP};
+#ALIAS {CombatAndBusyCheckCancel} {#NOP {%0}};
+
+#CLASS {math} {READ} {./pkg/pkg_math.tin};
+#CLASS {hooks} {READ} {./pkg/hooks/hooks.tin};
+#CLASS {task} {READ} {./pkg/pkg_task.tin};
+#VARIABLE {TaskWake[OFF]} {1};
+#CLASS {mission} {READ} {./pkg/pkg_mission.tin};
+#CLASS {plan} {READ} {./pkg/pkg_plan.tin};
+#CLASS {preempt} {READ} {./pkg/pkg_preempt.tin};
+#NOP {Resident in production (core/core.tin, task 10-24-scripted-death-claim): death_expect, @DeathPlanned{}.};
+#CLASS {death} {READ} {./pkg/pkg_death.tin};
+#CLASS {fault} {READ} {./pkg/pkg_fault.tin};
+#SYSTEM {cp ./tests/fixtures/task_preempt/task_tpx.tin ./tasks/};
+
+#NOP {The real CE drain is not loaded: its counter is a plain variable here (OW-C10 covers the drain).};
+#VARIABLE {Command[TASK_SENT]} {0};
+#FUNCTION {CommandTaskSent} {#RETURN {$Command[TASK_SENT]};};
+
+#ALIAS {Info} {_test_log_record Info {%1};#LIST {T[info]} {ADD} {{%1}}};
+#ALIAS {Clean} {
+    #LINE QUIET {#UNDELAY {delay_preempt_clean}};
+    _task_preempt_clean;
+};
+#NOP {_fw_reset: no task, hold or selector; Fault defaults (the package re-read), the log and the records cleared.};
+#ALIAS {_fw_reset} {
+    #LINE QUIET {#UNDELAY {delay_preempt_clean}};
+    #IF {"$Preempt[OWNER]" != ""} {
+        task_preempt_release {$Preempt[OWNER]};
+    };
+    #VARIABLE {TpX} {{block}{}{td_done}{1}{teardowns}{0}};
+    #IF {&{Task[MODULE]}} {
+        task off;
+        _task_pump {TICK};
+    };
+    #UNVARIABLE {Mission};
+    #UNVARIABLE {Plan};
+    #UNVARIABLE {Fault};
+    #UNVARIABLE {FaultHalt};
+    #CLASS {fault} {READ} {./pkg/pkg_fault.tin};
+    #VARIABLE {Char[State]} {{ko}{0}{combat}{0}{busy}{0}{dead}{0}};
+    #VARIABLE {Env[room_key]} {甲};
+    #VARIABLE {Vitals[经验]} {100};
+    #VARIABLE {Test[cmd]} {{count}{0}{last}{}{list}{}};
+    #VARIABLE {Test[log]} {{Info}{{count}{0}}{Warn}{{count}{0}}{Error}{{count}{0}}{Debug}{{count}{0}}};
+    #VARIABLE {T} {{refresh}{0}};
+    TestClock {100000};
+};
+#NOP {Run: start tpx and put it in RUN (a LOCAL task the test drives by hand). tpx is LOCAL (task_force_refresh};
+#NOP {returns at once): the call is recorded instead, after the load (it re-reads class task).};
+#ALIAS {Run} {
+    task tpx;
+    #ALIAS {task_force_refresh} {#MATH {T[refresh]} {$T[refresh] + 1}};
+    #VARIABLE {Task[STATE]} {$TASK_STATES[RUN]};
+};
+#NOP {Finish: the pump picks up a latched end (tpx tears down at once).};
+#ALIAS {Finish} {
+    _task_pump {TICK};
+    _task_pump {TICK};
+};
+#NOP {Stall: one stuck run, stamped then 2 x STALL_T quiet (the ABORT, or the halt on the third), then finished.};
+#ALIAS {Stall} {
+    Run;
+    _fault_watch;
+    TestTick {1800};
+    _fault_watch;
+    Finish;
+};
+
+#NOP {==== FW-1: the first counted tick only stamps ====};
+_fw_reset;
+Run;
+_fault_watch;
+Expect {$Fault[PROGRESS_AT]|$Fault[WARNED]|$Test[log][Warn][count]|<$Fault[SIG]>} {100000|0|0|<$Task[GEN]|2|甲|100|0|0>} {FW-1 the first tick stamps the signature and the time, nothing else};
+
+#NOP {==== FW-2: quiet STALL_T: one Warn, look and a refresh ====};
+TestTick {899};
+_fault_watch;
+Expect {$Test[log][Warn][count]|$Test[cmd][count]|$T[refresh]} {0|0|0} {FW-2 899 s quiet: nothing yet};
+TestTick {1};
+_fault_watch;
+Expect {$Test[log][Warn][count]|$Test[log][Warn][last]|$Test[cmd][last]|$T[refresh]|$Fault[WARNED]} {1|[fault] tpx 900 秒无进展：look 并刷新。|look|1|1} {FW-2 900 s quiet: Warn, cmd_transient look and task_force_refresh};
+TestTick {30};
+_fault_watch;
+Expect {$Test[log][Warn][count]|$Test[cmd][count]|$T[refresh]} {1|1|1} {FW-2 the Warn, look and refresh happen once per quiet stretch};
+
+#NOP {==== FW-3: quiet 2 x STALL_T: ABORT STALL ====};
+TestTick {870};
+_fault_watch;
+Expect {$Task[ENDING]|$Task[END_REASON]|$Fault[STALLS]|$Test[log][Warn][last]} {ABORT|STALL|1|[fault] tpx 1800 秒无进展：结束（STALL，第 1 次）。} {FW-3 1800 s quiet: the task ends ABORT STALL, the first STALL counted};
+#VARIABLE {T[gen]} {$Task[GEN]};
+Finish;
+Expect {&{Task[MODULE]}|$Events[TASK][TEARDOWN][GEN]|$Events[TASK][TEARDOWN][RESULT]|$Events[TASK][TEARDOWN][REASON]} {0|$T[gen]|ABORT|STALL} {FW-3 the end publishes ABORT STALL};
+_fault_watch;
+Expect {<$Fault[SIG]>|$Fault[WARNED]} {<>|0} {FW-3 no task: nothing counted, the signature dropped};
+
+#NOP {==== FW-4: every progress source restarts the quiet time ====};
+_fw_reset;
+Run;
+_fault_watch;
+TestTick {600};
+#VARIABLE {Task[STATE]} {$TASK_STATES[SETUP]};
+_fault_watch;
+Expect {$Fault[PROGRESS_AT]} {100600} {FW-4 a task state change is progress};
+TestTick {600};
+#VARIABLE {Env[room_key]} {乙};
+_fault_watch;
+Expect {$Fault[PROGRESS_AT]} {101200} {FW-4 a room change is progress};
+TestTick {600};
+#VARIABLE {Vitals[经验]} {101};
+_fault_watch;
+Expect {$Fault[PROGRESS_AT]} {101800} {FW-4 an 经验 change is progress};
+TestTick {600};
+task_progress;
+_fault_watch;
+Expect {$Fault[PROGRESS_AT]} {102400} {FW-4 task_progress is progress};
+TestTick {600};
+#MATH {Command[TASK_SENT]} {$Command[TASK_SENT] + 1};
+_fault_watch;
+Expect {$Fault[PROGRESS_AT]} {103000} {FW-4 an own-gen CE entry the drain ran is progress};
+TestTick {600};
+cmd_transient {hp};
+_fault_watch;
+Expect {$Fault[PROGRESS_AT]|$Test[log][Warn][count]} {103000|0} {FW-4 a cmd_transient refresh is not progress};
+TestTick {300};
+_fault_watch;
+Expect {$Test[log][Warn][count]} {1} {FW-4 900 s after the last progress: the Warn};
+#VARIABLE {Vitals[经验]} {102};
+_fault_watch;
+Expect {$Fault[WARNED]|$Fault[PROGRESS_AT]} {0|103900} {FW-4 progress after the Warn re-arms it};
+
+#NOP {==== FW-5: what the watchdog does not count ====};
+#NOP {Each state: 5000 s pass in it; back in RUN the first tick only stamps.};
+#ALIAS {_fw_off} {
+    #VARIABLE {T[off]} {@Math{$Test[log][Warn][count] + $Test[log][Error][count]}};
+    _fault_watch;
+    TestTick {5000};
+    _fault_watch;
+    #VARIABLE {T[off_sig]} {<$Fault[SIG]>};
+};
+#ALIAS {_fw_back} {
+    _fault_watch;
+    Expect {$T[off_sig]|@Math{$Test[log][Warn][count] + $Test[log][Error][count]}|<$Task[ENDING]>|$Fault[PROGRESS_AT]} {<>|$T[off]|<>|$Test[now]} {FW-5 %1: not counted; back in RUN the first tick only stamps};
+};
+_fw_reset;
+Run;
+#VARIABLE {Task[STATE]} {$TASK_STATES[TRAVEL]};
+_fw_off;
+#VARIABLE {Task[STATE]} {$TASK_STATES[RUN]};
+_fw_back {TRAVEL};
+#VARIABLE {Char[State][ko]} {1};
+_fw_off;
+#VARIABLE {Char[State][ko]} {0};
+_fw_back {KO};
+#VARIABLE {Char[State][dead]} {1};
+_fw_off;
+#VARIABLE {Char[State][dead]} {0};
+_fw_back {dead};
+#VARIABLE {Task[TEARDOWN_STARTED]} {1};
+_fw_off;
+#VARIABLE {Task[TEARDOWN_STARTED]} {0};
+_fw_back {ending};
+#VARIABLE {Task[STALL_T]} {0};
+_fw_off;
+#VARIABLE {Task[STALL_T]} {60};
+_fw_back {Task[STALL_T] 0};
+#NOP {A module's own STALL_T replaces the default.};
+TestTick {60};
+_fault_watch;
+Expect {$Test[log][Warn][last]} {[fault] tpx 60 秒无进展：look 并刷新。} {FW-5 Task[STALL_T] 60: the Warn after 60 s};
+
+#NOP {==== FW-6: the third STALL in one selector run halts ====};
+_fw_reset;
+Stall;
+Stall;
+Expect {$Fault[STALLS]|<$Fault[STAGE]>|$Test[log][Error][count]} {2|<>|0} {FW-6 two STALL aborts: counted, no halt};
+Run;
+#VARIABLE {T[gen]} {$Task[GEN]};
+_fault_watch;
+TestTick {1800};
+_fault_watch;
+Expect {$Fault[STALLS]|$Fault[STAGE]|$Fault[HALT]|$Fault[NO_RESUME]|$Preempt[OWNER]} {3|HALT|STALL|HALT:STALL|fault} {FW-6 the third: fault_halt STALL (held by fault, no resume)};
+Expect {$Test[log][Error][count]|$Test[log][Error][last]} {1|[fault] 停机（STALL）：结束当前工作，不恢复，在线待机，等待人工处理。} {FW-6 one Error};
+Finish;
+Expect {&{Task[MODULE]}|$Events[TASK][TEARDOWN][GEN]|$Events[TASK][TEARDOWN][RESULT]|$Events[TASK][TEARDOWN][REASON]} {0|$T[gen]|ABORT|HALT:STALL} {FW-6 the work ends ABORT HALT:STALL};
+
+#NOP {==== FW-8 (task 10-24-fault-halt-across-reconnect H2 a, E8): the halt holds until fault_clear ====};
+_fault_watch;
+Expect {$Fault[STAGE]} {HALT} {FW-8 halted and idle (the hold not yet cleaned): still halted};
+Clean;
+_fault_watch;
+Expect {$Fault[STAGE]|<$Preempt[OWNER]>} {HALT|<>} {FW-8 halted and idle: still halted};
+task tpx;
+_fault_watch;
+Expect {&{Task[MODULE]}|$Fault[STAGE]|$Fault[NO_RESUME]|$FaultHalt[CODE]} {0|HALT|HALT:STALL|STALL} {FW-8 a script start after the halt is refused; the halt and its marker are kept};
+fault_clear;
+Run;
+_fault_watch;
+Expect {$Task[NAME]|<$Fault[STAGE]>|$Fault[STALLS]|<$Fault[NO_RESUME]>|&{FaultHalt}} {tpx|<>|0|<>|0} {FW-8 fault_clear ends the halt (the count and the no-resume marker cleared); the start then runs};
+
+#NOP {==== FW-7: a COMPLETE end or another selector resets the count ====};
+_fw_reset;
+Stall;
+Expect {$Fault[STALLS]} {1} {FW-7 precondition: one STALL};
+Run;
+_task_end {COMPLETE} {};
+Finish;
+_fault_watch;
+Expect {$Events[TASK][TEARDOWN][RESULT]|$Fault[STALLS]} {COMPLETE|0} {FW-7 a COMPLETE end resets the count};
+Stall;
+Expect {$Fault[STALLS]} {1} {FW-7 precondition: one STALL again};
+#VARIABLE {Plan} {{NAME}{fwplan}};
+_fault_watch;
+Expect {$Fault[STALLS]|$Fault[SEL]} {0|plan fwplan} {FW-7 another selector resets the count};
+#UNVARIABLE {Plan};
+
+
+#NOP {==== FW-10: the ticker ====};
+#INFO {TICKERS} {SAVE};
+#VARIABLE {T[tick]} {};
+#FOREACH {*info[TICKERS][]} {_fw_i} {
+    #IF {"$info[TICKERS][$_fw_i][arg1]" == "fault_watchdog"} {
+        #VARIABLE {T[tick]} {$info[TICKERS][$_fw_i][arg2]|$info[TICKERS][$_fw_i][arg3]};
+    };
+};
+Expect {$T[tick]} {_fault_watch|30} {FW-10 the fault_watchdog ticker runs _fault_watch every Fault[WATCH_T] (30) s};
+
+#NOP {==== FW-11: a module's declarations do not carry into the next task (task_base.tin wipes Task at each load) ====};
+_fw_reset;
+task tpx;
+Expect {$Task[NAME]|&{Task[STALL_T]}} {tpx|0} {FW-11 a replace by tpx: no Task[STALL_T] left (the default applies)};
+task off;
+Finish;
+task off;
+Finish;
+Finish;
+task tpx;
+Expect {$Task[NAME]|&{Task[GATE_REDRIVE]}|&{Task[STALL_T]}} {tpx|0|0} {FW-11 after task off a fresh load starts clean};
+
+_fw_reset;
+#SYSTEM {rm -f ./tasks/task_tpx.tin};
+TestEnd;
+#END {\};

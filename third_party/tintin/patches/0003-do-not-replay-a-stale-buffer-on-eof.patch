@@ -1,0 +1,57 @@
+do not replay a stale buffer on eof
+
+When read_buffer_mud() returns FALSE (the server closed), update_sessions()
+called readmud() unconditionally. If the close arrived in a later poll than
+the last data, gtd->mud_output_buf still held the previous read, whose lines
+readmud() had cut in place, so the first line of that read was shown, logged
+and triggered a second time. gtd->mud_output_buf is global: with several
+sessions the replayed line could come from another session. A newline-less
+tail held by the packet patch was glued to that stale line.
+
+On EOF readmud() now runs only when this poll read data, and a tail still
+held by the packet patch is processed once, as a line, the way the
+#SESSION DIED message flushes it (show.c) when data and close share a poll.
+
+Marker "TTV3-PATCH eof-replay 1".
+
+---
+ src/update.c | 19 ++++++++++++++++++-
+ 1 file changed, 18 insertions(+), 1 deletion(-)
+
+diff --git a/src/update.c b/src/update.c
+index 3f2a96d..a5f8cb1 100644
+--- a/src/update.c
++++ b/src/update.c
+@@ -25,6 +25,10 @@
+ 
+ #include "tintin.h"
+ 
++// ttv3 patch: identifies the build that does not replay a stale buffer on EOF.
++
++__attribute__((used)) static const char ttv3_patch_marker_eof[] = "TTV3-PATCH eof-replay 1";
++
+ #include <sys/types.h>
+ #include <sys/time.h>
+ #include <fcntl.h>
+@@ -414,7 +418,20 @@ void update_sessions(void)
+ 					{
+ 						if (read_buffer_mud(ses) == FALSE)
+ 						{
+-							readmud(ses);
++							// ttv3 patch: on EOF process only the bytes read in this poll; the buffer
++							// of an earlier poll was already processed (its lines are cut in place).
++							// A tail still held back by the packet patch is flushed once, as a line,
++							// as the #SESSION DIED message would flush it (show.c).
++
++							if (gtd->mud_output_len)
++							{
++								readmud(ses);
++							}
++
++							if (ses->check_output)
++							{
++								process_more_output(ses, "", FALSE);
++							}
+ 
+ 							SET_BIT(ses->flags, SES_FLAG_LINKLOST);
+ 

@@ -1,0 +1,63 @@
+#NOP {Demo entry: the engine with the toy-town overlay (demo/overlay.tin). It boots config, core and connect, and};
+#NOP {Hot reload entry (docs/hot-reload.md): the engine first, then this file names itself and opens};
+#NOP {class entry (the outermost entry file wins); reload_entry_end closes it.};
+#CLASS {reload} {READ} {./pkg/pkg_reload.tin};
+reload_entry_begin {./demo/main.tin};
+#NOP {defines conn, the command that reads a profile and connects. core/core.tin READs the overlay Config[OVERLAY] names.};
+
+class_read {config} {./config.tin};
+class_read {core} {./core/core.tin};
+class_read {connect} {./pkg/pkg_connect.tin};
+
+#NOP {Profiles: ./profiles/<user>.tin sets Profile[username], Profile[password] and Profile[SERVER], a key of the};
+#NOP {Servers table ({HOST}{…}{PORT}{…}). Servers is defined before conn runs: the e2e harness writes Servers[e2e],};
+#NOP {a deployment sets its own in ./config_local.tin (core/core.tin READs it when present). This file only reads it.};
+#VARIABLE {Config[PROFILE_BASE]} {./profiles};
+#VARIABLE {Config[PROFILE_RESET_ON_LOAD]} {1};
+
+#NOP {conn [user]: read the profile of user (default: the current one), check its login, then connect.};
+#ALIAS {conn} {
+    #LOCAL {username} {%1};
+    #IF {"$username" == "" && &{Profile[username]}} {
+        #LOCAL {username} {$Profile[username]};
+    };
+    #IF {"$username" == ""} {
+        Error {[demo] conn: 未指定用户名。};
+        #RETURN;
+    };
+
+    #IF {$Config[PROFILE_RESET_ON_LOAD]} {
+        #VARIABLE {Profile} {};
+    } {
+        #VARIABLE {Profile[username]} {$username};
+    };
+    #VARIABLE {Profile[FILE]} {$Config[PROFILE_BASE]/$username.tin};
+    class_read {profile} {$Profile[FILE]};
+
+    #IF {&{Profile[username]} == 0 || "$Profile[username]" == ""
+            || &{Profile[password]} == 0 || "$Profile[password]" == ""} {
+        Error {[demo] conn: 无法读取 $Profile[FILE] 中的用户名或密码。};
+        #RETURN;
+    };
+    #IF {&{Profile[SERVER]} == 0 || &{Servers[$Profile[SERVER]]} == 0} {
+        Error {[demo] conn: Profile[SERVER] 未在 Servers 中定义。};
+        #RETURN;
+    };
+
+    #VARIABLE {Conn[SERVER]} {$Servers[$Profile[SERVER]]};
+    connect;
+};
+
+#NOP {Reconnect after a drop or a timeout, unless the session ended for good (@ReconnectAllowed{}, pkg/pkg_session.tin).};
+#EVENT {VARIABLE UPDATED Hooks[SESSION][DISCONNECTED]} {
+    #IF {&{Profile[username]} && @ReconnectAllowed{}} {
+        #gts conn $Profile[username];
+    };
+};
+
+#EVENT {VARIABLE UPDATED Hooks[SESSION][TIMED_OUT]} {
+    #IF {&{Profile[username]} && @ReconnectAllowed{}} {
+        #gts conn $Profile[username];
+    };
+};
+reload_entry_end {./demo/main.tin};

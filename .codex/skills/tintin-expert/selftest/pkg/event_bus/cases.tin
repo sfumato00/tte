@@ -1,0 +1,7 @@
+#NOP Linter fixture -- NOT loadable game code. lint.pl judges this file as pkg/event_bus/cases.tin
+#NOP (scope_path). Expected output: selftest/expected.txt.
+
+#NOP ---- R016: must NOT fire in a hook handler of the event bus ----
+#EVENT {VARIABLE UPDATED Hooks[st][state]} {
+    #VARIABLE {Char[State][busy]} {1};
+};

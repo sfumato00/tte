@@ -1,0 +1,150 @@
+#NOP load all core modules in one go;
+
+#NOP ── state root and session UI switch: core/state_conf.tin (reads ./state.conf once) ──────────;
+#READ {./core/state_conf.tin};
+
+#NOP {T moves at run time when the window adapts (pkg/pkg_command_engine.tin, Config[THROTTLE_ADAPTIVE]): a reload keeps it.};
+state_init {Command[THROTTLE][T]} {14};
+#VARIABLE Command[THROTTLE][MAX] {50};
+
+class_read {config_local} {./config_local.tin} {optional};
+
+#NOP config_local.tin may override Config[STATE_ROOT], so derive the paths from it;
+#NOP only after config_local has loaded. pkg_db.tin picks up Config[STATE_DB].;
+#VARIABLE Config[STATE_PATH] {$Config[STATE_ROOT]/state};
+#VARIABLE Config[STATE_DB]   {$Config[STATE_ROOT]/state.db};
+#SYSTEM {mkdir -p ${Config[STATE_PATH]}};
+
+class_read {state_global} {./models/state_global.tin};
+#NOP {loadm / killm (task 10-09-oss-c1-decouple S10f).};
+class_read {modules} {./pkg/pkg_modules.tin};
+
+class_read {event_bus} {./pkg/pkg_event_bus.tin};
+class_read {hooks} {./pkg/pkg_hooks.tin};
+class_read {core_functions} {./core/functions.tin};
+
+class_read {db} {./pkg/pkg_db.tin};
+class_read {command_engine} {./pkg/pkg_command_engine.tin};
+class_read {logging} {./pkg/pkg_logging.tin};
+class_read {capture} {./pkg/pkg_capture.tin};
+class_read {session} {./pkg/pkg_session.tin};
+class_read {print} {./pkg/pkg_print.tin};
+class_read {log} {./pkg/pkg_log.tin};
+class_read {datetime} {./pkg/pkg_datetime.tin};
+class_read {helper} {./pkg/pkg_helper.tin};
+class_read {mortem} {./pkg/pkg_mortem.tin};
+class_read {math} {./pkg/pkg_math.tin};
+class_read {vitals_ledger} {./pkg/pkg_vitals_ledger.tin};
+class_read {sig} {./pkg/pkg_sig.tin};
+
+class_read {mission} {./pkg/pkg_mission.tin};
+#NOP {plan <name> / plan off: planner rule sets from plans/, exclusive with mission.};
+class_read {plan} {./pkg/pkg_plan.tin};
+class_read {task} {./pkg/pkg_task.tin};
+#NOP {Preempt / resume API (task 10-23-fh-preempt-api): resident, its hold and delays outlive every task load.};
+class_read {preempt} {./pkg/pkg_preempt.tin};
+#NOP {Death and revive (task 10-24-scripted-death-claim): resident, before fault (its dead leaf reads @DeathPlanned{}).};
+class_read {death} {./pkg/pkg_death.tin};
+#NOP {Fault tolerance (task 10-23-fh-fault-tolerance): resident, after preempt (it stops work through the preempt API).};
+class_read {fault} {./pkg/pkg_fault.tin};
+#NOP {Drain before restart (task 11-19-graceful-restart-drain): resident, after preempt and fault (it stops work through};
+#NOP {the preempt API and answers HALTED itself).};
+class_read {drain} {./pkg/pkg_drain.tin};
+#NOP {Rollout work-intent auto-resume (ResumeCkpt v1): resident, after drain/fault/mission/plan/task.};
+class_read {resume} {./pkg/pkg_resume.tin};
+#NOP {Session UI (task 12-02-ui-hud-engine): opt-in status regions; enabled at the end of this file.};
+class_read {ui} {./pkg/pkg_ui.tin};
+#NOP {Early prompt release (task 12-13-smart-prompt-adoption): a #PROMPT only on a tt++ with patch 0005 v2 and};
+#NOP {Config[PROMPT_EARLY] on (default off); applied again after the overlay below.};
+class_read {prompt_early} {./pkg/pkg_prompt_early.tin};
+
+#NOP {── overlay (task 10-09-oss-c1-decouple S2) ──────────────────────────────────────────────};
+#NOP {The game adapter: one file, Config[OVERLAY] (set in config.tin), READ once after every engine module as};
+#NOP {class overlay (resident). It READs its modules under their own class names. A missing or truncated};
+#NOP {overlay (no OverlayLoaded) is an Error, never a silent fallback. A loaded overlay must set the busy probe port};
+#NOP {GamePort[BUSY_PROBE] (S8, docs/task-workflow.md "Busy probe port"): unset, the throttle gate never reopens and};
+#NOP {CombatAndBusyCheck never sees a free round.};
+#UNVARIABLE {OverlayLoaded};
+#IF {&{Config[OVERLAY]} == 0 || "$Config[OVERLAY]" == ""} {
+    Error {[core] Config[OVERLAY] 未设置：游戏适配层未加载。};
+} {
+    class_read {overlay} {$Config[OVERLAY]};
+    #IF {&{OverlayLoaded} == 0} {
+        Error {[core] overlay $Config[OVERLAY] 缺失或未读完：游戏适配层未加载。};
+    };
+    #ELSEIF {&{GamePort[BUSY_PROBE]} == 0 || "$GamePort[BUSY_PROBE]" == ""} {
+        Error {[core] overlay $Config[OVERLAY] 未设置 GamePort[BUSY_PROBE]：节流探测与忙碌检测不会发送。};
+    };
+};
+
+#NOP {Game ports (S9, docs/task-workflow.md "Game ports"): the aliases and functions the engine calls by name and only};
+#NOP {the overlay defines (the engine defines no default: a redefined name keeps the class that defined it first, so a};
+#NOP {default in a re-READ engine file would take the adapter's body back). A missing alias would go to the MUD as text,};
+#NOP {a missing function stays literal, so a loaded overlay that lacks any of them is one Error naming each. Optional,};
+#NOP {not checked: @EmergencyExitActive{} (pkg/pkg_fault.tin reads it only behind &{Quit[EMERGENCY]}). The table and};
+#NOP {the #INFO lists are temporary: the check leaves no state behind (info is restored).};
+#IF {&{OverlayLoaded}} {
+    #VARIABLE {_core_ports} {
+        {ALIASES} {travel_ensure;travel_abort;travel_stop;travel_unload;loc_probe;drain_hint_pin}
+        {FUNCTIONS} {Travel;TravelStopping;TravelTransit;TravelBanUntil;IsRoomEqualToCurrentRoom;LocNeedsProbe;DrainRoom}
+    };
+    #NOP {Never copy $info by value: it holds every function body, and the copy evaluates each @call in them (a hot};
+    #NOP {reload replay, where info exists, ran @Travel{} here). Only the keys this block saves are removed after it.};
+    #VARIABLE {_core_info_had} {&{info}};
+    #VARIABLE {_core_info_keys} {{ALIASES}{&{info[ALIASES]}}{FUNCTIONS}{&{info[FUNCTIONS]}}};
+    #VARIABLE {_core_missing} {};
+    #FOREACH {ALIASES;FUNCTIONS} {_core_kind} {
+        #NOP {#INFO does not substitute its list name: a literal per kind.};
+        #IF {"$_core_kind" == "ALIASES"} {
+            #INFO {ALIASES} {SAVE};
+        } {
+            #INFO {FUNCTIONS} {SAVE};
+        };
+        #FOREACH {$_core_ports[$_core_kind]} {_core_name} {
+            #VARIABLE {_core_found} {0};
+            #FOREACH {*info[$_core_kind][]} {_core_i} {
+                #IF {"$info[$_core_kind][$_core_i][arg1]" === "$_core_name"} {
+                    #VARIABLE {_core_found} {1};
+                    #BREAK;
+                };
+            };
+            #IF {$_core_found == 0} {
+                #VARIABLE {_core_missing} {$_core_missing $_core_name};
+            };
+        };
+    };
+    #IF {"$_core_missing" != ""} {
+        Error {[core] overlay $Config[OVERLAY] 未定义游戏端口:$_core_missing（docs/task-workflow.md：Game ports）。};
+    };
+    #IF {$_core_info_had == 0} {
+        #UNVARIABLE {info};
+    } {
+        #IF {$_core_info_keys[ALIASES] == 0} {
+            #UNVARIABLE {info[ALIASES]};
+        };
+        #IF {$_core_info_keys[FUNCTIONS] == 0} {
+            #UNVARIABLE {info[FUNCTIONS]};
+        };
+    };
+    #UNVARIABLE {_core_ports};
+    #UNVARIABLE {_core_info_had};
+    #UNVARIABLE {_core_info_keys};
+    #UNVARIABLE {_core_missing};
+    #UNVARIABLE {_core_kind};
+    #UNVARIABLE {_core_name};
+    #UNVARIABLE {_core_found};
+    #UNVARIABLE {_core_i};
+};
+
+#NOP {Early prompt release: its #PROMPT pattern is the overlay's GamePort[PROMPT_RAW], so decide again now (a fresh boot};
+#NOP {read pkg/pkg_prompt_early.tin before the overlay). No module loaded (a test that runs this block): nothing. Not on a};
+#NOP {hot reload replay: a reload never changes the #PROMPT (pkg/pkg_prompt_early.tin).};
+#IF {&{PromptEarly[PAT]} && !@ReloadActive{}} {
+    _prompt_early_apply;
+};
+
+#NOP {Session UI: on unless state.conf says TTV3_UI=0 (Config[UI] above). Last, so the first status draw sees every module.};
+#NOP {Not on a reload replay: _ui_enable resets the screen, and Ui (restored after the replay) describes what is drawn.};
+#IF {"$Config[UI]" == "1" && !@ReloadActive{}} {
+    _ui_enable;
+};

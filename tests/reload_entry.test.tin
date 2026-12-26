@@ -1,0 +1,84 @@
+#NOP {Hot reload of an entry chain (task 12-10-hot-reload-engine; parent design.md §2 "Chained entry files"): outer ->};
+#NOP {mid -> inner, each with the entry prologue / epilogue, as run_fight.tin -> run.tin -> main.tin. The outermost file};
+#NOP {wins Reload[ENTRY], the chain is one class entry, start commands run once (guarded by @ReloadActive{}), and the};
+#NOP {replay re-reads the entry (boot loads) and then the loads made after boot.};
+
+#CLASS {test_kit} {READ} {./tests/lib/kit.tin};
+#NOP {Working copies live under RleDir (a variable: R005 checks only literal paths, and these exist only at run time).};
+#VARIABLE {RleDir} {./.state/test/reload_entry};
+TestBegin {RELOAD_ENTRY};
+TestStubLog record;
+#VARIABLE {Reload[TEST_NO_EXIT]} {1};
+#VARIABLE {RleStarts} {0};
+#SYSTEM {mkdir -p ./.state/test/reload_entry};
+#ALIAS {rle_use} {#SYSTEM {cp ./tests/fixtures/reload_engine/%1 ./.state/test/reload_entry/%2}};
+#ALIAS {rle_class} {
+    #INFO {ALIASES} {SAVE};
+    #VARIABLE {Test[def]} {-};
+    #FOREACH {*info[ALIASES][]} {rle_i} {
+        #IF {"$info[ALIASES][$rle_i][arg1]" === "%1"} {
+            #VARIABLE {Test[def]} {$info[ALIASES][$rle_i][class]};
+            #BREAK;
+        };
+    };
+};
+#ALIAS {rle_rec} {
+    #VARIABLE {Test[rec]} {-};
+    #FOREACH {*Reload[LOADS][]} {rle_i} {
+        #IF {"$Reload[LOADS][$rle_i][class]" === "%1"} {
+            #VARIABLE {Test[rec]} {$Reload[LOADS][$rle_i][depth]/$Reload[LOADS][$rle_i][boot]};
+        };
+    };
+};
+
+rle_use entry_outer_v1.tin outer.tin;
+rle_use entry_mid.tin mid.tin;
+rle_use entry_inner_v1.tin inner.tin;
+rle_use entry_mod_v1.tin mod.tin;
+rle_use entry_rt_v1.tin late.tin;
+#READ {./.state/test/reload_entry/outer.tin};
+#INFO {SESSION} {SAVE};
+Expect {$Reload[ENTRY]/&{Reload[ENTRY_OPEN]}/$info[SESSION][CLASS]/$RleStarts} {./.state/test/reload_entry/outer.tin/0//2} {E1 the outermost file wins, class entry is closed after, start commands ran};
+rle_class rle_outer;
+Expect {$Test[def]} {entry} {E2 the outer file's alias is in class entry};
+rle_class rle_mid_after;
+Expect {$Test[def]} {entry} {E2 a definition after a nested entry read stays in class entry};
+rle_class rle_inner_gone;
+Expect {$Test[def]} {entry} {E2 the inner file's alias is in class entry};
+rle_class rle_mod;
+Expect {$Test[def]} {rle_mod} {E2 a class_read inside the chain keeps its own class};
+rle_rec rle_mod;
+Expect {$Test[rec]} {0/1} {E3 a load inside the entry read is a boot record};
+class_read {rle_late} {$RleDir/late.tin};
+rle_rec rle_late;
+Expect {$Test[rec]} {0/0} {E3 a load after boot is a post-boot record};
+
+rle_use entry_outer_v2.tin outer.tin;
+rle_use entry_inner_v2.tin inner.tin;
+rle_use entry_mod_v2.tin mod.tin;
+rle_use entry_rt_v2.tin late.tin;
+#VARIABLE {Config[RELOAD_ENABLED]} {1};
+#VARIABLE {Test[log][Error][count]} {0};
+reload_local;
+rle_outer;
+Expect {$RlePing} {outer_v2} {E4 the outer entry file is re-read};
+rle_mod;
+Expect {$RlePing} {mod_v2} {E4 a module of the chain is re-read};
+rle_late;
+Expect {$RlePing} {late_v2} {E4 a post-boot load is replayed};
+rle_class rle_inner_gone;
+Expect {$Test[def]} {-} {E4 an alias removed from a chained entry file is gone};
+rle_class rle_mid_after;
+Expect {$Test[def]} {entry} {E4 the chain is class entry again};
+rle_class reload_local;
+Expect {$Test[def]} {reload} {E4 the engine is re-read by the entry prologue};
+#INFO {SESSION} {SAVE};
+Expect {$RleStarts/$Reload[ENTRY]/&{Reload[ENTRY_OPEN]}/$info[SESSION][CLASS]/$Reload[ACTIVE]} {2/./.state/test/reload_entry/outer.tin/0//0} {E5 start commands do not re-run; entry kept; no class left open};
+rle_rec rle_mod;
+Expect {$Test[rec]} {0/1} {E5 the replayed entry re-records its boot loads};
+rle_rec rle_late;
+Expect {$Test[rec]} {0/0} {E5 the replayed post-boot load stays post-boot};
+Expect {$Test[log][Error][count]} {0} {E6 no Error};
+
+TestEnd;
+#END {\};

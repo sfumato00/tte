@@ -1,0 +1,490 @@
+#NOP {Opt-in connection broker integration (pkg/pkg_connect.tin, config.tin, pkg/event_bus/event_bus.tin).};
+#NOP {Covers default-off gating, @BrokerSessionId / @BrokerEnabled allowlist & port validation, real #SESSION s1};
+#NOP {handshake against a local #PORT listener for FRESH (including post-handshake spoof rejection), ATTACHED};
+#NOP {(watchdog disarmed, Conn[BANNER_SEEN] 1, LOGIN_COMPLETE, RECONNECTED, Session[READY] 1), ERR, proxy URL /};
+#NOP {profile / socks5 formatting, Broker[PROXY] credential wipe, and SEND OUTPUT suppression of BROKER ATTACH.};
+
+#CLASS {test_kit} {READ} {./tests/lib/kit.tin};
+TestBegin {CONNECT_BROKER};
+TestStubLog {record};
+TestStubLoadm;
+TestClock {1000};
+
+#NOP {Load engine modules only (public test: no private adapter files).};
+#CLASS {helper} {READ} {./pkg/pkg_helper.tin};
+#CLASS {hooks} {READ} {./pkg/hooks/hooks.tin};
+#CLASS {event_bus} {READ} {./pkg/event_bus/event_bus.tin};
+#CLASS {session} {READ} {./pkg/pkg_session.tin};
+#CLASS {connect} {READ} {./pkg/pkg_connect.tin};
+
+#FUNCTION {_cb_mccp} {
+    #LINE QUIET {#INFO {CONFIGS} {SAVE}};
+    #FOREACH {*info[CONFIGS][%*]} {_cb_k} {
+        #IF {"$info[CONFIGS][$_cb_k][arg1]" == "MCCP"} {
+            #RETURN {$info[CONFIGS][$_cb_k][arg2]};
+        };
+    };
+    #RETURN {?};
+};
+
+#NOP {==== CB-1: standalone defaults before config.tin (Config[BROKER_*] & SessionEnd[TMUX] unset) ====};
+Expect {@BrokerSessionId{}} {} {CB-1a unset Profile/SessionEnd -> empty BrokerSessionId};
+Expect {@BrokerEnabled{}} {0} {CB-1b unset Config[BROKER_*] -> BrokerEnabled 0};
+Expect {@_cb_mccp{}} {?} {CB-1c default LIST_CONFIG leaves MCCP untouched before broker open};
+
+#NOP {==== CB-2: config.tin declares default-OFF broker settings ====};
+#VARIABLE {Reload[ACTIVE]} {1};
+#CLASS {config} {READ} {./config.tin};
+#VARIABLE {Reload[ACTIVE]} {0};
+Expect {$Config[BROKER_ENABLED]|$Config[BROKER_HOST]|<$Config[BROKER_PORT]>|$Config[BROKER_TTL]|$Config[BROKER_REPLAY]} {0|127.0.0.1|<>|60|0} {CB-2a config.tin broker defaults};
+Expect {@BrokerEnabled{}} {0} {CB-2b BrokerEnabled 0 under config.tin defaults};
+
+#NOP {==== CB-3: @BrokerSessionId validation and fallback ====};
+#VARIABLE {Config[SESSION_ID]} {explicit_sid};
+#VARIABLE {Profile[username]} {bot_a.1-x};
+#VARIABLE {SessionEnd[TMUX]} {tmux_fallback};
+Expect {@BrokerSessionId{}} {explicit_sid} {CB-3a0 prefers valid Config[SESSION_ID]};
+#UNVARIABLE {Config[SESSION_ID]};
+Expect {@BrokerSessionId{}} {bot_a.1-x} {CB-3a prefers valid Profile[username]};
+#VARIABLE {Profile[username]} {bad/id};
+Expect {@BrokerSessionId{}} {tmux_fallback} {CB-3b invalid Profile[username] falls back to SessionEnd[TMUX]};
+#VARIABLE {Profile[username]} {};
+Expect {@BrokerSessionId{}} {tmux_fallback} {CB-3c empty Profile[username] falls back to SessionEnd[TMUX]};
+#VARIABLE {SessionEnd[TMUX]} {bad space};
+Expect {@BrokerSessionId{}} {} {CB-3d invalid SessionEnd[TMUX] -> empty};
+#UNVARIABLE {SessionEnd[TMUX]};
+Expect {@BrokerSessionId{}} {} {CB-3e unset SessionEnd[TMUX] -> empty};
+
+#NOP {==== CB-4: @BrokerEnabled port and allowlist gating ====};
+#VARIABLE {Profile[username]} {beta};
+#VARIABLE {Config[BROKER_ENABLED]} {1};
+#VARIABLE {Config[BROKER_PORT]} {};
+Expect {@BrokerEnabled{}} {0} {CB-4a empty port disables broker};
+#VARIABLE {Config[BROKER_PORT]} {0};
+Expect {@BrokerEnabled{}} {0} {CB-4b port 0 disables broker};
+#VARIABLE {Config[BROKER_PORT]} {65536};
+Expect {@BrokerEnabled{}} {0} {CB-4c port > 65535 disables broker};
+#VARIABLE {Config[BROKER_PORT]} {abc};
+Expect {@BrokerEnabled{}} {0} {CB-4d non-numeric port disables broker};
+#VARIABLE {Config[BROKER_PORT]} {0177};
+Expect {@BrokerEnabled{}} {0} {CB-4e leading-zero port rejected};
+#VARIABLE {Config[BROKER_PORT]} {17700};
+Expect {@BrokerEnabled{}} {1} {CB-4f Config[BROKER_ENABLED]=1 with valid port enables broker};
+#VARIABLE {Config[BROKER_ENABLED]} {0};
+Expect {@BrokerEnabled{}} {0} {CB-4g Config[BROKER_ENABLED]=0 disables broker};
+#VARIABLE {Config[BROKER_ENABLED]} {alpha;beta;gamma};
+Expect {@BrokerEnabled{}} {1} {CB-4h allowlist matches middle item beta};
+#VARIABLE {Profile[username]} {alpha};
+Expect {@BrokerEnabled{}} {1} {CB-4i allowlist matches first item alpha};
+#VARIABLE {Profile[username]} {gamma};
+Expect {@BrokerEnabled{}} {1} {CB-4j allowlist matches last item gamma};
+#VARIABLE {Profile[username]} {bet};
+Expect {@BrokerEnabled{}} {0} {CB-4k allowlist rejects substring bet};
+#VARIABLE {Profile[username]} {};
+Expect {@BrokerEnabled{}} {0} {CB-4l allowlist rejects empty session id};
+
+#NOP {==== Wire-level harness: real #SESSION s1 <-> local #PORT bsrv ====};
+#NOP {Arm SEND OUTPUT observers in gts before creating s1 so s1 inherits them.};
+#VARIABLE {Capture[ACTIVE]} {1};
+#VARIABLE {Command[LEDGER][ON]} {1};
+#VARIABLE {Command[THROTTLE][MAX]} {50};
+#VARIABLE {Config[STEPLOG]} {1};
+#VARIABLE {SteplogDirs} {1};
+#VARIABLE {CbObs} {{cap}{0}{cap_last}{}{ledger}{0}{ledger_last}{}{steplog}{0}{steplog_last}{}{cmd_sent}{0}{leaked}{0}{rx_count}{0}{rx_last}{}};
+#ALIAS {_capture_sent} {
+    #LOCAL {_s} {%1};
+    #REPLACE {_s} {\r} {};
+    #IF {{$_s} == {%*BROKER ATTACH%*} || {$_s} == {%*psec%*}} {
+        #gts #MATH {CbObs[leaked]} {$CbObs[leaked] + 1};
+    };
+    #IF {{$_s} != {%*{\xFF}%*}} {
+        #gts #MATH {CbObs[cap]} {$CbObs[cap] + 1};
+        #gts #VARIABLE {CbObs[cap_last]} {$_s};
+    };
+};
+#ALIAS {_cmd_ledger_push} {
+    #LOCAL {_s} {%2};
+    #IF {{$_s} == {%*BROKER ATTACH%*} || {$_s} == {%*psec%*}} {
+        #gts #MATH {CbObs[leaked]} {$CbObs[leaked] + 1};
+    };
+    #gts #MATH {CbObs[ledger]} {$CbObs[ledger] + 1};
+    #gts #VARIABLE {CbObs[ledger_last]} {$_s};
+};
+#ALIAS {_steplog_sent} {
+    #LOCAL {_s} {%1};
+    #REPLACE {_s} {\r} {};
+    #IF {{$_s} == {%*BROKER ATTACH%*} || {$_s} == {%*psec%*}} {
+        #gts #MATH {CbObs[leaked]} {$CbObs[leaked] + 1};
+    };
+    #gts #MATH {CbObs[steplog]} {$CbObs[steplog] + 1};
+    #gts #VARIABLE {CbObs[steplog_last]} {$_s};
+};
+#EVENT {VARIABLE UPDATED Events[SESSION][COMMAND_SENT]} {
+    #gts #MATH {CbObs[cmd_sent]} {$CbObs[cmd_sent] + 1};
+};
+#ALIAS {_cb_reset_obs} {
+    #VARIABLE {CbObs} {{cap}{0}{cap_last}{}{ledger}{0}{ledger_last}{}{steplog}{0}{steplog_last}{}{cmd_sent}{0}{leaked}{0}{rx_count}{0}{rx_last}{}};
+};
+
+#NOP {Copy s1's state into gts before #ZAP so assertions run cleanly in gts.};
+#VARIABLE {CbSnap} {};
+#ALIAS {_cb_snap_s1} {
+    #LOCAL {_lc} {};
+    #IF {&{Events[SESSION][LOGIN_COMPLETE]}} {#LOCAL {_lc} {$Events[SESSION][LOGIN_COMPLETE]}};
+    #LOCAL {_rc} {};
+    #IF {&{Events[SESSION][RECONNECTED]}} {#LOCAL {_rc} {$Events[SESSION][RECONNECTED]}};
+    #LOCAL {_info} {};
+    #IF {&{Test[log][Info][last]}} {#LOCAL {_info} {$Test[log][Info][last]}};
+    #LOCAL {_warn} {};
+    #IF {&{Test[log][Warn][last]}} {#LOCAL {_warn} {$Test[log][Warn][last]}};
+    #LOCAL {_err} {};
+    #IF {&{Test[log][Error][last]}} {#LOCAL {_err} {$Test[log][Error][last]}};
+    #LOCAL {_mccp} {@_cb_mccp{}};
+    _cb_snap_store {$Broker[ACTIVE]} {$Broker[HANDSHAKE]} {$Broker[PROXY]} {$Session[READY]} {$_lc} {$_rc} {$_info} {$_warn} {$_mccp} {$Broker[FATAL]} {$Broker[FATAL_CODE]} {$_err};
+};
+#ALIAS {_cb_snap_store} {
+    #{gts} {
+        #VARIABLE {CbSnap[active]} {%1};
+        #VARIABLE {CbSnap[handshake]} {%2};
+        #VARIABLE {CbSnap[proxy]} {%3};
+        #VARIABLE {CbSnap[ready]} {%4};
+        #VARIABLE {CbSnap[login_complete]} {%5};
+        #VARIABLE {CbSnap[reconnected]} {%6};
+        #VARIABLE {CbSnap[info]} {%7};
+        #VARIABLE {CbSnap[warn]} {%8};
+        #VARIABLE {CbSnap[mccp]} {%9};
+        #VARIABLE {CbSnap[fatal]} {%10};
+        #VARIABLE {CbSnap[fatal_code]} {%11};
+        #VARIABLE {CbSnap[error]} {%12};
+    };
+};
+
+#FUNCTION {_cb_watchdog_armed} {
+    #INFO {TICKERS} {SAVE};
+    #FOREACH {*info[TICKERS][]} {_cb_i} {
+        #IF {"$info[TICKERS][$_cb_i][arg1]" == "delay_connection_timeout"} {
+            #RETURN {1};
+        };
+    };
+    #RETURN {0};
+};
+
+#SCRIPT {cb_port} {python3 -I -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])'};
+
+#ALIAS {_cb_await} {
+    #VARIABLE {cb_await} {{func}{%1}{next}{%2}{tries}{0}};
+    _cb_poll;
+};
+#ALIAS {_cb_poll} {
+    #LOCAL ok {@$cb_await[func]{}};
+    #IF {"$ok" == "1" || $cb_await[tries] >= 60} {
+        $cb_await[next];
+        #RETURN;
+    };
+    #MATH {cb_await[tries]} {$cb_await[tries] + 1};
+    #DELAY {cb_poll} {_cb_poll} {0.1};
+};
+#FUNCTION {_cb_got_rx1} {
+    #IF {$CbObs[rx_count] >= 1} {#RETURN {1}};
+    #RETURN {0};
+};
+#FUNCTION {_cb_got_rx2} {
+    #IF {$CbObs[rx_count] >= 2} {#RETURN {1}};
+    #RETURN {0};
+};
+#FUNCTION {_cb_s1_gone} {
+    #INFO {SESSIONS} {SAVE};
+    #IF {&{info[SESSIONS][s1]} == 0} {#RETURN {1}};
+    #RETURN {0};
+};
+#FUNCTION {_cb_s1_up} {
+    #INFO {SESSIONS} {SAVE};
+    #IF {&{info[SESSIONS][s1]}} {#RETURN {1}};
+    #RETURN {0};
+};
+#FUNCTION {_cb_hs_done} {
+    #IF {"@s1{$Broker[HANDSHAKE]}" == "0"} {#RETURN {1}};
+    #RETURN {0};
+};
+
+#NOP {Start the local #PORT mock broker listener, then step through FRESH / ATTACHED / ERR / proxy / disabled.};
+#DELAY {0.2} {
+    #gts #PORT {INITIALIZE} {bsrv} {$cb_port[1]};
+    #bsrv {
+        #EVENT {PORT RECEIVED MESSAGE} {
+            #LOCAL {_m} {%4};
+            #REPLACE {_m} {\r} {};
+            #REPLACE {_m} {\n} {};
+            #gts #MATH {CbObs[rx_count]} {$CbObs[rx_count] + 1};
+            #gts #VARIABLE {CbObs[rx_last]} {$_m};
+        };
+    };
+    #gts;
+    #VARIABLE {Profile[username]} {broker_user};
+    #VARIABLE {Config[BROKER_ENABLED]} {broker_user};
+    #VARIABLE {Config[BROKER_HOST]} {127.0.0.1};
+    #VARIABLE {Config[BROKER_PORT]} {$cb_port[1]};
+    #VARIABLE {Config[BROKER_TTL]} {90};
+    #VARIABLE {Config[BROKER_REPLAY]} {128};
+    #VARIABLE {Conn[SERVER]} {{HOST}{127.0.0.1}{PORT}{4000}};
+    #UNVARIABLE {Proxy};
+
+    #NOP {==== CB-5: FRESH handshake + SEND OUTPUT suppression + spoof guard + normal cmd pass-through ====};
+    #LINE QUIET {#CONFIG {MCCP} {ON}};
+    Expect {@_cb_mccp{}} {ON} {CB-5a0 MCCP is ON before brokered _connect_open};
+    _cb_reset_obs;
+    _connect_open;
+    _cb_await {_cb_got_rx1} {_cb_step_fresh_rx};
+};
+
+#ALIAS {_cb_step_fresh_rx} {
+    #gts;
+    Expect {$CbObs[rx_last]} {BROKER ATTACH v1 id=broker_user host=127.0.0.1 port=4000 ttl=90 replay=128} {CB-5a FRESH attach line reached broker};
+    Expect {$CbObs[cap]|$CbObs[ledger]|$CbObs[steplog]|$CbObs[cmd_sent]|$CbObs[leaked]} {0|0|0|0|0} {CB-5b SEND OUTPUT suppressed BROKER ATTACH from capture/ledger/steplog/COMMAND_SENT};
+    Expect {@_cb_watchdog_armed{}} {1} {CB-5c login watchdog armed before FRESH reply};
+    #bsrv {#PORT {SEND} {ALL} {@BROKER OK FRESH session=broker_user upstream=127.0.0.1:4000}};
+    #gts;
+    _cb_await {_cb_hs_done} {_cb_step_fresh_after};
+};
+
+#ALIAS {_cb_step_fresh_after} {
+    #s1 {_cb_snap_s1};
+    #gts;
+    Expect {$CbSnap[active]|$CbSnap[handshake]|$CbSnap[ready]|<$CbSnap[login_complete]>} {1|0|0|<>} {CB-5d FRESH cleared HANDSHAKE without marking READY};
+    Expect {$CbSnap[info]} {[broker] 新建上游连接 (session=broker_user upstream=127.0.0.1:4000)} {CB-5e FRESH logged Info};
+    Expect {@_cb_watchdog_armed{}} {1} {CB-5f FRESH kept login watchdog armed until server banner};
+    Expect {$CbSnap[mccp]} {OFF} {CB-5j brokered session s1 has CONFIG MCCP OFF};
+    #NOP {Post-handshake spoof guard: a later @BROKER OK ATTACHED line must be ignored once HANDSHAKE=0.};
+    #bsrv {#PORT {SEND} {ALL} {@BROKER OK ATTACHED session=broker_user uptime=99 detached=0 buffered=0}};
+    #s1 {#SEND {look}};
+    #gts;
+    _cb_await {_cb_got_rx2} {_cb_step_fresh_end};
+};
+
+#ALIAS {_cb_step_fresh_end} {
+    #s1 {_cb_snap_s1};
+    #s1 {#ZAP};
+    #gts;
+    Expect {$CbSnap[ready]|<$CbSnap[login_complete]>|<$CbSnap[reconnected]>} {0|<>|<>} {CB-5g post-handshake @BROKER OK ATTACHED spoof ignored};
+    Expect {$CbObs[rx_last]|$CbObs[cap]|$CbObs[ledger]|$CbObs[steplog]|$CbObs[cmd_sent]} {look|1|1|1|1} {CB-5h normal command after handshake still passes through SEND OUTPUT};
+    Expect {$CbObs[cap_last]|$CbObs[ledger_last]|$CbObs[steplog_last]} {look|look|look} {CB-5i normal command recorded accurately};
+    _cb_await {_cb_s1_gone} {_cb_step_attached_start};
+};
+
+#NOP {==== CB-6: ATTACHED zero-disconnect resync ====};
+#ALIAS {_cb_step_attached_start} {
+    #gts;
+    #VARIABLE {Conn[BANNER_SEEN]} {0};
+    _cb_reset_obs;
+    _connect_open;
+    _cb_await {_cb_got_rx1} {_cb_step_attached_rx};
+};
+
+#ALIAS {_cb_step_attached_rx} {
+    #gts;
+    Expect {@_cb_watchdog_armed{}} {1} {CB-6a login watchdog armed before ATTACHED};
+    #bsrv {#PORT {SEND} {ALL} {@BROKER OK ATTACHED session=broker_user uptime=42 detached=3 buffered=0}};
+    #gts;
+    _cb_await {_cb_hs_done} {_cb_step_attached_after};
+};
+
+#ALIAS {_cb_step_attached_after} {
+    #s1 {_cb_snap_s1};
+    #gts;
+    Expect {@_cb_watchdog_armed{}|$Conn[BANNER_SEEN]} {0|1} {CB-6b ATTACHED disarmed delay_connection_timeout and set Conn[BANNER_SEEN]=1 in gts};
+    Expect {$CbSnap[active]|$CbSnap[handshake]|$CbSnap[ready]|$CbSnap[reconnected]} {1|0|1|1} {CB-6c ATTACHED marked Session[READY]=1 and published RECONNECTED=1};
+    Expect {$CbSnap[login_complete]} {1000} {CB-6d ATTACHED published Events[SESSION][LOGIN_COMPLETE]=@Epoch{}};
+    Expect {$CbSnap[info]} {[broker] 附着已有上游会话 (session=broker_user uptime=42 detached=3 buffered=0)，跳过登录并重同步状态} {CB-6e ATTACHED logged Info};
+    #s1 {#ZAP};
+    #gts;
+    _cb_await {_cb_s1_gone} {_cb_step_proxy_http_start};
+};
+
+#NOP {==== CB-7: Inline HTTP proxy with credentials + ERR reply + zero credential leak ====};
+#ALIAS {_cb_step_proxy_http_start} {
+    #gts;
+    _cb_reset_obs;
+    #VARIABLE {Proxy} {{HOST}{127.0.0.1}{PORT}{8080}{USERNAME}{puser}{PASSWORD}{psec}}; #NOP {oss-scan: synthetic};
+    _connect_open;
+    _cb_await {_cb_got_rx1} {_cb_step_proxy_http_rx};
+};
+
+#ALIAS {_cb_step_proxy_http_rx} {
+    #s1 {_cb_snap_s1};
+    #gts;
+    Expect {$CbObs[rx_last]} {BROKER ATTACH v1 id=broker_user host=127.0.0.1 port=4000 ttl=90 replay=128 proxy=http://puser:psec@127.0.0.1:8080} {CB-7a HTTP proxy URL formatted into BROKER ATTACH};
+    Expect {$CbObs[cap]|$CbObs[ledger]|$CbObs[steplog]|$CbObs[cmd_sent]|$CbObs[leaked]} {0|0|0|0|0} {CB-7b proxy credentials never entered SEND OUTPUT observers};
+    Expect {<$Broker[PROXY]>|<$CbSnap[proxy]>} {<>|<>} {CB-7c Broker[PROXY] wiped in both gts and s1 after send};
+    #bsrv {#PORT {SEND} {ALL} {@BROKER ERR UPSTREAM_DIAL_FAILED dial refused by target}};
+    #gts;
+    _cb_await {_cb_hs_done} {_cb_step_err_after};
+};
+
+#ALIAS {_cb_step_err_after} {
+    #s1 {_cb_snap_s1};
+    #s1 {#ZAP};
+    #gts;
+    Expect {$CbSnap[handshake]|$CbSnap[fatal]|$Broker[FATAL]} {0|0|0} {CB-7d transient ERR cleared HANDSHAKE without setting FATAL};
+    Expect {$CbSnap[warn]} {[broker] 连接失败 (UPSTREAM_DIAL_FAILED): dial refused by target} {CB-7e ERR logged Warn with code and multi-word reason};
+    _cb_await {_cb_s1_gone} {_cb_step_fatal_err_start};
+};
+
+#NOP {==== CB-7f: Fatal broker ERR codes stop rapid reconnect via max backoff + Error log ====};
+#ALIAS {_cb_step_fatal_err_start} {
+    #gts;
+    #VARIABLE {Conn[BACKOFF]} {0};
+    #VARIABLE {Conn[BANNER_SEEN]} {0};
+    #VARIABLE {Conn[RECONNECTION_DELAY]} {$Conn[RECONNECTION_DELAY_DEFAULT]};
+    _cb_reset_obs;
+    #UNVARIABLE {Proxy};
+    _connect_open;
+    _cb_await {_cb_got_rx1} {_cb_step_fatal_err_rx};
+};
+
+#ALIAS {_cb_step_fatal_err_rx} {
+    #bsrv {#PORT {SEND} {ALL} {@BROKER ERR TARGET_MISMATCH upstream target differs from attached session}};
+    #gts;
+    _cb_await {_cb_hs_done} {_cb_step_fatal_err_after};
+};
+
+#ALIAS {_cb_step_fatal_err_after} {
+    #s1 {_cb_snap_s1};
+    #s1 {#ZAP};
+    #gts;
+    Expect {$CbSnap[handshake]|$CbSnap[fatal]|$CbSnap[fatal_code]} {0|1|TARGET_MISMATCH} {CB-7f1 fatal ERR sets Broker[FATAL] and code in s1};
+    Expect {$Broker[FATAL]|$Broker[FATAL_CODE]|@GetDelay{}} {1|TARGET_MISMATCH|30} {CB-7f2 fatal ERR mirrors to gts and forces max reconnect delay even with BACKOFF=0};
+    Expect {$CbSnap[error]} {[broker] 致命错误 (TARGET_MISMATCH): upstream target differs from attached session — 停止快速重连，退避至 30s} {CB-7f3 fatal ERR logged Error};
+    #FOREACH {BAD_REQUEST;UNKNOWN_POOL;UNKNOWN_PROXY_PROFILE} {_cb_fc} {
+        #VARIABLE {Broker[FATAL]} {0};
+        #VARIABLE {Broker[FATAL_CODE]} {};
+        _broker_on_err {$_cb_fc} {invalid config};
+        Expect {$Broker[FATAL]|$Broker[FATAL_CODE]|@GetDelay{}} {1|$_cb_fc|30} {CB-7f4 fatal code $_cb_fc triggers max backoff};
+    };
+    #UNVARIABLE {_cb_fc};
+    _broker_on_fresh {session=broker_user upstream=127.0.0.1:4000};
+    Expect {$Broker[FATAL]|<$Broker[FATAL_CODE]>|@GetDelay{}} {0|<>|0} {CB-7f5 subsequent FRESH clears Broker[FATAL] and restores delay};
+
+    #NOP {==== CB-7g: POOL_EXHAUSTED / SESSION_LIMIT exponential backoff (2->4->8->16->30->30) and resets ====};
+    #VARIABLE {Conn[BACKOFF]} {0};
+    #VARIABLE {Conn[BANNER_SEEN]} {0};
+    _broker_on_err {POOL_EXHAUSTED} {no available nodes};
+    Expect {$Broker[FATAL]|$Broker[BACKOFF_CODE]|$Broker[BACKOFF_DELAY]|@GetDelay{}} {0|POOL_EXHAUSTED|2|2} {CB-7g1 first POOL_EXHAUSTED starts 2s backoff without FATAL};
+    Expect {$Test[log][Warn][last]} {[broker] 容量已满 (POOL_EXHAUSTED): no available nodes — 退避 2s 后重试} {CB-7g1b POOL_EXHAUSTED logs capacity backoff warning};
+    _broker_on_err {POOL_EXHAUSTED} {still full};
+    Expect {$Broker[BACKOFF_DELAY]|@GetDelay{}} {4|4} {CB-7g2a second capacity error escalates to 4s};
+    _broker_on_err {SESSION_LIMIT} {max sessions reached};
+    Expect {$Broker[BACKOFF_CODE]|$Broker[BACKOFF_DELAY]|@GetDelay{}} {SESSION_LIMIT|8|8} {CB-7g2b SESSION_LIMIT escalates to 8s};
+    _broker_on_err {SESSION_LIMIT} {max sessions reached};
+    Expect {$Broker[BACKOFF_DELAY]|@GetDelay{}} {16|16} {CB-7g2c fourth capacity error escalates to 16s};
+    _broker_on_err {POOL_EXHAUSTED} {pool full};
+    Expect {$Broker[BACKOFF_DELAY]|@GetDelay{}} {30|30} {CB-7g2d fifth capacity error caps at RECONNECTION_DELAY_MAX 30s};
+    _broker_on_err {POOL_EXHAUSTED} {pool full};
+    Expect {$Broker[BACKOFF_DELAY]|@GetDelay{}} {30|30} {CB-7g2e subsequent capacity errors stay capped at 30s};
+    _broker_on_err {UPSTREAM_DIAL_FAILED} {dial refused};
+    Expect {$Broker[BACKOFF_DELAY]|<$Broker[BACKOFF_CODE]>|@GetDelay{}} {0|<>|0} {CB-7g3 non-capacity transient ERR clears capacity backoff};
+    _broker_on_err {POOL_EXHAUSTED} {full again};
+    Expect {$Broker[BACKOFF_DELAY]|@GetDelay{}} {2|2} {CB-7g4a capacity backoff restarts at 2s after clear};
+    _broker_on_fresh {session=broker_user upstream=127.0.0.1:4000};
+    Expect {$Broker[BACKOFF_DELAY]|<$Broker[BACKOFF_CODE]>|@GetDelay{}} {0|<>|0} {CB-7g4b FRESH resets capacity backoff};
+    _broker_on_err {SESSION_LIMIT} {limit again};
+    Expect {$Broker[BACKOFF_DELAY]|@GetDelay{}} {2|2} {CB-7g5a SESSION_LIMIT sets 2s backoff before LOGIN_COMPLETE};
+    #VARIABLE {Hooks[SESSION][LOGIN_COMPLETE][connect]} {1001};
+    Expect {$Broker[BACKOFF_DELAY]|<$Broker[BACKOFF_CODE]>|@GetDelay{}} {0|<>|0} {CB-7g5b LOGIN_COMPLETE hook resets capacity backoff};
+
+    #NOP {==== CB-7h: EventLog broker_err emission (OBS-L1-10) + 60s rate limit & code-change bypass ====};
+    #SYSTEM {rm -rf ./.state/test/connect_broker_events};
+    #VARIABLE {EventLog[DIR]} {./.state/test/connect_broker_events/};
+    #VARIABLE {EventLog[MADE]} {};
+    #CLASS {cb_dt} {READ} {./pkg/pkg_datetime.tin};
+    #CLASS {cb_el} {READ} {./pkg/pkg_eventlog.tin};
+    #VARIABLE {Broker[LAST_ERR_LOG_AT]} {0};
+    #VARIABLE {Broker[LAST_ERR_CODE]} {};
+    TestClock {2000};
+    _broker_on_err {TARGET_MISMATCH} {target changed};
+    #SCRIPT {CbEl} {python3 -I ./tests/lib/jsonl_check.py get ./.state/test/connect_broker_events/broker_user.jsonl broker_err sev code reason delay fatal};
+    Expect {$CbEl[1]} {ERROR|TARGET_MISMATCH|target changed|30|1} {CB-7h1 fatal broker ERR emits ERROR broker_err event};
+    TestClock {2010};
+    _broker_on_err {TARGET_MISMATCH} {same code within 60s};
+    #SCRIPT {CbEl} {python3 -I ./tests/lib/jsonl_check.py count ./.state/test/connect_broker_events/broker_user.jsonl broker_err};
+    Expect {$CbEl[1]} {1} {CB-7h2 identical code within 60s is rate-limited};
+    TestClock {2011};
+    _broker_on_err {POOL_EXHAUSTED} {pool full};
+    #SCRIPT {CbEl} {python3 -I ./tests/lib/jsonl_check.py get ./.state/test/connect_broker_events/broker_user.jsonl broker_err sev code delay fatal};
+    Expect {$CbEl[1]} {WARN|POOL_EXHAUSTED|2|0} {CB-7h3 capacity error emits WARN broker_err immediately on code change};
+    TestClock {2012};
+    _broker_on_err {UPSTREAM_DIAL_FAILED} {dial refused};
+    #SCRIPT {CbEl} {python3 -I ./tests/lib/jsonl_check.py get ./.state/test/connect_broker_events/broker_user.jsonl broker_err sev code delay fatal};
+    Expect {$CbEl[1]} {WARN|UPSTREAM_DIAL_FAILED|0|0} {CB-7h4 generic transient error emits WARN broker_err with delay=0 fatal=0};
+    TestClock {2072};
+    _broker_on_err {UPSTREAM_DIAL_FAILED} {still refused};
+    #SCRIPT {CbEl} {python3 -I ./tests/lib/jsonl_check.py count ./.state/test/connect_broker_events/broker_user.jsonl broker_err};
+    Expect {$CbEl[1]} {4} {CB-7h5 same code emits again once 60s rate-limit window elapses};
+    _broker_on_fresh {session=broker_user upstream=127.0.0.1:4000};
+    #CLASS {cb_el} {KILL};
+    #CLASS {cb_dt} {KILL};
+    #UNVARIABLE {EventLog};
+    #UNVARIABLE {CbEl};
+    #SYSTEM {rm -rf ./.state/test/connect_broker_events};
+    TestClock {1000};
+
+    _cb_await {_cb_s1_gone} {_cb_step_proxy_profile_start};
+};
+
+#NOP {==== CB-8: Named Proxy[BROKER_PROFILE] takes precedence over host/port ====};
+#ALIAS {_cb_step_proxy_profile_start} {
+    #gts;
+    _cb_reset_obs;
+    #VARIABLE {Proxy} {{BROKER_PROFILE}{pool_a}{HOST}{127.0.0.1}{PORT}{8080}};
+    _connect_open;
+    _cb_await {_cb_got_rx1} {_cb_step_proxy_profile_rx};
+};
+
+#ALIAS {_cb_step_proxy_profile_rx} {
+    #s1 {#ZAP};
+    #gts;
+    Expect {$CbObs[rx_last]} {BROKER ATTACH v1 id=broker_user host=127.0.0.1 port=4000 ttl=90 replay=128 proxy=profile:pool_a} {CB-8 Proxy[BROKER_PROFILE] formatted as proxy=profile:pool_a};
+    _cb_await {_cb_s1_gone} {_cb_step_proxy_socks5_start};
+};
+
+#NOP {==== CB-9: SOCKS5 proxy without credentials ====};
+#ALIAS {_cb_step_proxy_socks5_start} {
+    #gts;
+    _cb_reset_obs;
+    #VARIABLE {Proxy} {{SCHEME}{socks5}{HOST}{127.0.0.1}{PORT}{1080}};
+    _connect_open;
+    _cb_await {_cb_got_rx1} {_cb_step_proxy_socks5_rx};
+};
+
+#ALIAS {_cb_step_proxy_socks5_rx} {
+    #s1 {#ZAP};
+    #gts;
+    Expect {$CbObs[rx_last]} {BROKER ATTACH v1 id=broker_user host=127.0.0.1 port=4000 ttl=90 replay=128 proxy=socks5://127.0.0.1:1080} {CB-9 Proxy[SCHEME]=socks5 formatted without auth};
+    _cb_await {_cb_s1_gone} {_cb_step_disabled_start};
+};
+
+#NOP {==== CB-10: Disabled broker clears Broker[ACTIVE] and sends no BROKER ATTACH ====};
+#ALIAS {_cb_step_disabled_start} {
+    #gts;
+    #UNVARIABLE {Proxy};
+    #VARIABLE {Config[BROKER_ENABLED]} {0};
+    #VARIABLE {Conn[SERVER]} {{HOST}{127.0.0.1}{PORT}{$cb_port[1]}};
+    #LINE QUIET {#CONFIG {MCCP} {ON}};
+    _cb_reset_obs;
+    _connect_open;
+    _cb_await {_cb_s1_up} {_cb_step_disabled_wait};
+};
+
+#ALIAS {_cb_step_disabled_wait} {
+    #DELAY {cb_dis_win} {_cb_step_disabled_check} {0.4};
+};
+
+#ALIAS {_cb_step_disabled_check} {
+    #s1 {_cb_snap_s1};
+    #s1 {#ZAP};
+    #bsrv {#ZAP};
+    #gts;
+    Expect {$Broker[ACTIVE]|$CbSnap[active]|$CbObs[rx_count]} {0|0|0} {CB-10 disabled broker clears Broker[ACTIVE] and sends no handshake};
+    Expect {$CbSnap[mccp]} {ON} {CB-10b disabled broker leaves CONFIG MCCP ON};
+    TestEnd;
+    #END {\};
+};

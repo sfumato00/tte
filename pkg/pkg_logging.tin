@@ -1,0 +1,531 @@
+#NOP logging;
+
+class_read {datetime} {./pkg/pkg_datetime.tin};
+class_read {eventlog} {./pkg/pkg_eventlog.tin};
+
+#VARIABLE LOG_BASE_DIR {./log/};
+#IF {&{Config[LOG_ROOT]} && "$Config[LOG_ROOT]" !== ""} {
+    #VARIABLE {_log_root} {$Config[LOG_ROOT]};
+    #REPLACE {_log_root} {{/+$}} {};
+    #IF {"$_log_root" !== ""} {
+        #VARIABLE LOG_BASE_DIR {$_log_root/};
+    };
+    #UNVARIABLE {_log_root};
+};
+
+#ALIAS log {
+    Log {%1} {%2} {%3};
+};
+
+#ALIAS {Log} {
+    #LOCAL msg       {%1};
+    #LOCAL level     {%2};
+    #LOCAL file_path {%3};
+
+    #IF {"$level" == ""} {
+        #LOCAL level {INFO};
+    };
+
+    #NOP {No file: the line goes to the event journal as kind log (it was log/system.log before task 11-08-event-journal).};
+    #IF {"$file_path" == ""} {
+        #FORMAT {level} {%u} {$level};
+        #IF {"$level" != "{^[A-Z]+$}"} {
+            #LOCAL level {INFO};
+        };
+        EventLog {log} {$level} {msg};
+        #RETURN;
+    };
+
+    #LINE LOGMODE PLAIN {#LINE LOG {$file_path} {[$level] @DateTime{} $msg}};
+};
+
+#NOP Incident policy engine.;
+#NOP Every cause has a severity, evidence level and safe directory category.;
+#NOP Every record is one kind=incident line of the event journal (pkg/pkg_eventlog.tin).;
+#NOP BUFFER adds full scrollback and metadata files, TAIL the last TAIL_LINES lines of it,;
+#NOP CONTEXT adds runtime state to the journal line and LINE writes only the event itself.;
+
+#IF {&{Incident[BASE_DIR]} == 0} {
+    #VARIABLE {Incident[BASE_DIR]} {${LOG_BASE_DIR}incidents};
+};
+state_keep {Incident[ExpectedDeath]};
+state_keep {Incident[LAST]};
+state_keep {Incident[LAST_SUPPRESSED_CAUSE]};
+state_keep {Incident[Threat]};
+#IF {&{Incident[BUFFER_KEEP]} == 0} {
+    #VARIABLE {Incident[BUFFER_KEEP]} {20};
+};
+#IF {&{Incident[TAIL_LINES]} == 0} {
+    #VARIABLE {Incident[TAIL_LINES]} {200};
+};
+#IF {&{Incident[PK_WINDOW]} == 0} {
+    #VARIABLE {Incident[PK_WINDOW]} {120};
+};
+#IF {&{Incident[SEQ]} == 0} {
+    state_init {Incident[SEQ]} {0};
+};
+#IF {&{Incident[SUPPRESSED]} == 0} {
+    state_init {Incident[SUPPRESSED]} {0};
+};
+
+state_init {Incident[BUSY]} {0};
+
+#NOP {File-backed class for secret-free curated .state snapshots and BUFFER .char.log sidecars.};
+#LINE QUIET {#CLASS {incident_state_snapshot} {OPEN}};
+state_init {IncidentSnapshot} {};
+#LINE QUIET {#CLASS {incident_state_snapshot} {CLOSE}};
+
+#VARIABLE {Incident[Policy][pk_death][SEVERITY]} {CRITICAL};
+#VARIABLE {Incident[Policy][pk_death][CAPTURE]} {BUFFER};
+#VARIABLE {Incident[Policy][pk_death][CATEGORY]} {death};
+
+#VARIABLE {Incident[Policy][unexpected_death][SEVERITY]} {CRITICAL};
+#VARIABLE {Incident[Policy][unexpected_death][CAPTURE]} {BUFFER};
+#VARIABLE {Incident[Policy][unexpected_death][CATEGORY]} {death};
+
+#VARIABLE {Incident[Policy][death][SEVERITY]} {CRITICAL};
+#VARIABLE {Incident[Policy][death][CAPTURE]} {BUFFER};
+#VARIABLE {Incident[Policy][death][CATEGORY]} {death};
+
+#VARIABLE {Incident[Policy][planned_death][SEVERITY]} {INFO};
+#VARIABLE {Incident[Policy][planned_death][CAPTURE]} {LINE};
+#VARIABLE {Incident[Policy][planned_death][CATEGORY]} {death};
+
+#NOP {A revive walk landed in a living room without its revival line (pkg/pkg_death.tin, task 11-19-revive-missed-line-heal):};
+#NOP {the full buffer keeps the text the revival action did not match.};
+#VARIABLE {Incident[Policy][revive_line_missed][SEVERITY]} {WARN};
+#VARIABLE {Incident[Policy][revive_line_missed][CAPTURE]} {BUFFER};
+#VARIABLE {Incident[Policy][revive_line_missed][CATEGORY]} {death};
+
+#VARIABLE {Incident[Policy][kill_attempt][SEVERITY]} {WARN};
+#VARIABLE {Incident[Policy][kill_attempt][CAPTURE]} {CONTEXT};
+#VARIABLE {Incident[Policy][kill_attempt][CATEGORY]} {security};
+
+#VARIABLE {Incident[Policy][system_crash][SEVERITY]} {CRITICAL};
+#VARIABLE {Incident[Policy][system_crash][CAPTURE]} {BUFFER};
+#VARIABLE {Incident[Policy][system_crash][CATEGORY]} {system};
+
+#VARIABLE {Incident[Policy][system_error][SEVERITY]} {ERROR};
+#VARIABLE {Incident[Policy][system_error][CAPTURE]} {CONTEXT};
+#VARIABLE {Incident[Policy][system_error][CATEGORY]} {system};
+
+#NOP {A game.db query that a migration's columns serve failed at load: game.db lags the code (task};
+#NOP {12-09-game-db-auto-migrate). ERROR, so the operator's journal rules see it; nothing on screen to keep.};
+#VARIABLE {Incident[Policy][game_db_stale][SEVERITY]} {ERROR};
+#VARIABLE {Incident[Policy][game_db_stale][CAPTURE]} {LINE};
+#VARIABLE {Incident[Policy][game_db_stale][CATEGORY]} {system};
+
+#VARIABLE {Incident[Policy][file_not_found][SEVERITY]} {WARN};
+#VARIABLE {Incident[Policy][file_not_found][CAPTURE]} {LINE};
+#VARIABLE {Incident[Policy][file_not_found][CATEGORY]} {system};
+
+#VARIABLE {Incident[Policy][emergency_quit][SEVERITY]} {CRITICAL};
+#VARIABLE {Incident[Policy][emergency_quit][CAPTURE]} {BUFFER};
+#VARIABLE {Incident[Policy][emergency_quit][CATEGORY]} {session};
+
+#VARIABLE {Incident[Policy][quit][SEVERITY]} {INFO};
+#VARIABLE {Incident[Policy][quit][CAPTURE]} {TAIL};
+#VARIABLE {Incident[Policy][quit][CATEGORY]} {session};
+#NOP {quit: a quit was requested (pkg/pkg_session_end.tin, the reason in detail); session_end: a session ended with no};
+#NOP {request (disconnect, external signal). TAIL: the last lines are the context (task 11-08-session-end-reason).};
+#VARIABLE {Incident[Policy][session_end][SEVERITY]} {INFO};
+#VARIABLE {Incident[Policy][session_end][CAPTURE]} {TAIL};
+#VARIABLE {Incident[Policy][session_end][CATEGORY]} {session};
+
+#VARIABLE {Incident[Policy][program_termination][SEVERITY]} {INFO};
+#VARIABLE {Incident[Policy][program_termination][CAPTURE]} {LINE};
+#VARIABLE {Incident[Policy][program_termination][CATEGORY]} {session};
+
+#NOP {An unreachable travel target (pkg/pkg_travel.tin): the scrollback tail shows how the walk got there.};
+#VARIABLE {Incident[Policy][travel_exception][SEVERITY]} {WARN};
+#VARIABLE {Incident[Policy][travel_exception][CAPTURE]} {TAIL};
+#VARIABLE {Incident[Policy][travel_exception][CATEGORY]} {travel};
+
+#VARIABLE {Incident[Policy][dump][SEVERITY]} {WARN};
+#VARIABLE {Incident[Policy][dump][CAPTURE]} {BUFFER};
+#VARIABLE {Incident[Policy][dump][CATEGORY]} {manual};
+
+#VARIABLE {Incident[Policy][unclassified][SEVERITY]} {WARN};
+#VARIABLE {Incident[Policy][unclassified][CAPTURE]} {CONTEXT};
+#VARIABLE {Incident[Policy][unclassified][CATEGORY]} {misc};
+
+#FUNCTION {IncidentUsername} {
+    #LOCAL _sid {@SessionId{}};
+    #IF {"$_sid" == "{^[A-Za-z0-9_-]+$}"} {
+        #RETURN {$_sid};
+    };
+    #IF {&{Profile[username]} == 0} {
+        #RETURN {unknown};
+    };
+
+    #LOCAL username {$Profile[username]};
+    #IF {"$username" == "{^[A-Za-z0-9_-]+$}"} {
+        #RETURN {$username};
+    };
+    #RETURN {unknown};
+};
+
+#FUNCTION {IncidentBaseDirValid} {
+    #LOCAL base_dir {$Incident[BASE_DIR]};
+    #IF {"$base_dir" === "./log/incidents" && &{Config[LOG_ROOT]} && "$Config[LOG_ROOT]" !== "" && "$Config[LOG_ROOT]" !== "./log"} {
+        #LOCAL _lr {$Config[LOG_ROOT]};
+        #REPLACE {_lr} {{/+$}} {};
+        #IF {"$_lr" !== ""} {
+            #LOCAL base_dir {$_lr/incidents};
+        };
+    };
+    #IF {"$base_dir" == "" || "$base_dir" == "/"} {
+        #RETURN {0};
+    };
+    #NOP {#RETURN inside a #REGEXP body does not leave the function (68660b3b): flag, then #IF.};
+    #VARIABLE {_IncidentValidation} {0};
+    #REGEXP {$base_dir} {{(^|/)\.\.(/|$)}} {
+        #VARIABLE {_IncidentValidation} {1};
+    };
+    #LOCAL traversal {$_IncidentValidation};
+    #UNVARIABLE {_IncidentValidation};
+    #IF {$traversal} {
+        #RETURN {0};
+    };
+
+    #VARIABLE {_IncidentValidation} {0};
+    #REGEXP {$base_dir} {{^[A-Za-z0-9_./-]+$}} {
+        #VARIABLE {_IncidentValidation} {1};
+    };
+    #LOCAL valid {$_IncidentValidation};
+    #UNVARIABLE {_IncidentValidation};
+    #RETURN {$valid};
+};
+
+#NOP {@IncidentStatePath{}: prepare 0700 <BASE_DIR>/<user>/session and 0600 <user>_<date>.state via};
+#NOP {scripts/incident_files.sh prepare-state, returning the path or empty on unsafe base dir / prep error.};
+#FUNCTION {IncidentStatePath} {
+    #LOCAL user {@IncidentUsername{}};
+    #LOCAL day {@Date{}};
+    #LOCAL path {};
+    #LOCAL base_dir {$Incident[BASE_DIR]};
+    #IF {"$base_dir" === "./log/incidents" && &{Config[LOG_ROOT]} && "$Config[LOG_ROOT]" !== "" && "$Config[LOG_ROOT]" !== "./log"} {
+        #LOCAL _lr {$Config[LOG_ROOT]};
+        #REPLACE {_lr} {{/+$}} {};
+        #IF {"$_lr" !== ""} {
+            #LOCAL base_dir {$_lr/incidents};
+        };
+    };
+    #IF {!@IncidentBaseDirValid{}} {
+        #RETURN {};
+    };
+    #SCRIPT {_IncidentStatePrep} {bash ./scripts/incident_files.sh prepare-state "$base_dir" "$user" "$day"};
+    #LOCAL _prep_ok {};
+    #IF {&{_IncidentStatePrep[1]}} {
+        #LOCAL _prep_ok {$_IncidentStatePrep[1]};
+    };
+    #UNVARIABLE {_IncidentStatePrep};
+    #IF {"$_prep_ok" !== "OK"} {
+        #RETURN {};
+    };
+    #FORMAT {path} {%s/%s/session/%s_%s.state} {$base_dir} {$user} {$user} {$day};
+    #RETURN {$path};
+};
+
+#NOP {incident_write_state [path]: write a curated, secret-free state snapshot to a 0600 .state file};
+#NOP {(never serializing Profile[password], Proxy[USERNAME], Proxy[PASSWORD], or Broker[PROXY]).};
+#ALIAS {incident_write_state} {
+    #LOCAL path {%1};
+    #IF {"$path" === ""} {
+        #LOCAL path {@IncidentStatePath{}};
+    };
+    #IF {"$path" === ""} {
+        Warn {incident_write_state: unable to prepare state snapshot path};
+        #RETURN;
+    };
+    #VARIABLE {IncidentSnapshot} {};
+    #VARIABLE {IncidentSnapshot[TS]} {@DateTime{}};
+    #VARIABLE {IncidentSnapshot[USER]} {@IncidentUsername{}};
+    #IF {&{Profile[SERVER]}} {#VARIABLE {IncidentSnapshot[PROFILE_SERVER]} {$Profile[SERVER]};};
+    #IF {&{Conn[SERVER]}} {#VARIABLE {IncidentSnapshot[CONN_SERVER]} {$Conn[SERVER]};};
+    #IF {&{Env}} {#VARIABLE {IncidentSnapshot[Env]} {$Env};};
+    #IF {&{Char}} {#VARIABLE {IncidentSnapshot[Char]} {$Char};};
+    #IF {&{Vitals}} {#VARIABLE {IncidentSnapshot[Vitals]} {$Vitals};};
+    #IF {&{Task}} {#VARIABLE {IncidentSnapshot[Task]} {$Task};};
+    #IF {&{Travel}} {#VARIABLE {IncidentSnapshot[Travel]} {$Travel};};
+    #IF {&{Session}} {#VARIABLE {IncidentSnapshot[Session]} {$Session};};
+    #IF {&{Fault}} {#VARIABLE {IncidentSnapshot[Fault]} {$Fault};};
+    #IF {&{Quit[EMERGENCY]}} {#VARIABLE {IncidentSnapshot[Quit]} {$Quit};};
+    #IF {&{Incident[LAST]}} {#VARIABLE {IncidentSnapshot[IncidentLast]} {$Incident[LAST]};};
+    #LINE QUIET {#CLASS {incident_state_snapshot} {WRITE} {$path}};
+    #VARIABLE {IncidentSnapshot} {};
+};
+
+#NOP {_incident_dump_buffer {path}: write scrollback only (never print #VARIABLE Char into scrollback,};
+#NOP {which wiped TAIL evidence and violated the PACKET PATCH hold gate).};
+#ALIAS {_incident_dump_buffer} {
+    #BUFFER WRITE {%1};
+};
+
+#ALIAS _incident_record {
+    #LOCAL cause {%1};
+    #LOCAL summary {%2};
+    #LOCAL detail {%3};
+    #LOCAL capture_override {%4};
+
+    #IF {$Incident[BUSY]} {
+        #MATH {Incident[SUPPRESSED]} {$Incident[SUPPRESSED] + 1};
+        #VARIABLE {Incident[LAST_SUPPRESSED_CAUSE]} {$cause};
+        #RETURN;
+    };
+    #UNVARIABLE {Incident[LAST]};
+
+    #IF {"$cause" == ""} {
+        #LOCAL cause {unclassified};
+    };
+    #VARIABLE {_IncidentValidation} {0};
+    #REGEXP {$cause} {{^[A-Za-z0-9_]+$}} {
+        #VARIABLE {_IncidentValidation} {1};
+    };
+    #IF {!$_IncidentValidation} {
+        Warn {IncidentRecord: unsafe cause token, using unclassified policy};
+        #LOCAL cause {unclassified};
+    };
+    #UNVARIABLE {_IncidentValidation};
+    #IF {&{Incident[Policy][$cause][CAPTURE]} == 0} {
+        Warn {IncidentRecord: unknown cause "$cause", using unclassified policy};
+        #LOCAL cause {unclassified};
+    };
+    #IF {!@IncidentBaseDirValid{}} {
+        #VARIABLE {Incident[LAST][RESULT]} {ERROR};
+        #VARIABLE {Incident[LAST][CAUSE]} {$cause};
+        Warn {IncidentRecord: unsafe or empty incident base directory};
+        #RETURN;
+    };
+
+    #LOCAL severity {$Incident[Policy][$cause][SEVERITY]};
+    #LOCAL capture {$Incident[Policy][$cause][CAPTURE]};
+    #LOCAL category {$Incident[Policy][$cause][CATEGORY]};
+    #REPLACE summary {\n} { };
+    #REPLACE summary {\r} { };
+    #REPLACE detail {\n} { };
+    #REPLACE detail {\r} { };
+    #IF {"$capture_override" != ""} {
+        #LOCAL capture {$capture_override};
+    };
+    #IF {"$capture" != "BUFFER" && "$capture" != "TAIL" && "$capture" != "CONTEXT" && "$capture" != "LINE"} {
+        #VARIABLE {Incident[LAST][RESULT]} {ERROR};
+        #VARIABLE {Incident[LAST][CAUSE]} {$cause};
+        Warn {IncidentRecord: invalid capture policy "$capture"};
+        #RETURN;
+    };
+
+    #VARIABLE {Incident[BUSY]} {1};
+    #LOCAL user {@IncidentUsername{}};
+    #LOCAL stamp {};
+    #FORMAT {stamp} {%t} {%Y%m%d_%H%M%S};
+    #LOCAL micro {@MicroEpoch{}};
+    #MATH {Incident[SEQ]} {$Incident[SEQ] + 1};
+    #LOCAL id_parts {};
+    #LIST id_parts CREATE {$stamp;$micro;$Incident[SEQ];$cause};
+    #LIST id_parts COLLAPSE {_};
+    #LOCAL incident_id {$id_parts};
+
+    #LOCAL base_dir {$Incident[BASE_DIR]};
+    #IF {"$base_dir" === "./log/incidents" && &{Config[LOG_ROOT]} && "$Config[LOG_ROOT]" !== "" && "$Config[LOG_ROOT]" !== "./log"} {
+        #LOCAL _lr {$Config[LOG_ROOT]};
+        #REPLACE {_lr} {{/+$}} {};
+        #IF {"$_lr" !== ""} {
+            #LOCAL base_dir {$_lr/incidents};
+        };
+    };
+
+    #SCRIPT {_IncidentPrepare} {bash ./scripts/incident_files.sh prepare "$base_dir" "$user" "$category" "$incident_id" "$capture" "$Incident[BUFFER_KEEP]"};
+    #IF {"$_IncidentPrepare[1]" != "OK"} {
+        #VARIABLE {Incident[LAST][RESULT]} {ERROR};
+        #VARIABLE {Incident[LAST][CAUSE]} {$cause};
+        #VARIABLE {Incident[BUSY]} {0};
+        Warn {IncidentRecord: unable to prepare incident files for "$cause"};
+        #UNVARIABLE {_IncidentPrepare};
+        #RETURN;
+    };
+    #UNVARIABLE {_IncidentPrepare};
+
+    #LOCAL root {$base_dir/$user};
+    #LOCAL meta_path {$root/$category/$incident_id.meta.log};
+    #LOCAL buffer_path {$root/$category/$incident_id.buffer.log};
+    #LOCAL char_path {$root/$category/$incident_id.char.log};
+    #LOCAL tail_path {$root/$category/$incident_id.tail.log};
+
+    #LOCAL room {};
+    #LOCAL combat {};
+    #LOCAL task_module {};
+    #LOCAL task_state {};
+    #LOCAL hp {};
+    #LOCAL hp_max {};
+    #LOCAL kin {};
+    #LOCAL kin_max {};
+    #LOCAL qi {};
+    #LOCAL qi_max {};
+    #LOCAL exp {};
+    #IF {&{Env[room_key]}} {#LOCAL room {$Env[room_key]};};
+    #IF {&{Char[State][combat]}} {#LOCAL combat {$Char[State][combat]};};
+    #IF {&{Task[MODULE]}} {#LOCAL task_module {$Task[MODULE]};};
+    #IF {&{Task[STATE]}} {#LOCAL task_state {$Task[STATE]};};
+    #IF {&{Vitals[气血]}} {#LOCAL hp {$Vitals[气血]};};
+    #IF {&{Vitals[气血_max]}} {#LOCAL hp_max {$Vitals[气血_max]};};
+    #IF {&{Vitals[精神]}} {#LOCAL kin {$Vitals[精神]};};
+    #IF {&{Vitals[精神_max]}} {#LOCAL kin_max {$Vitals[精神_max]};};
+    #IF {&{Vitals[内力]}} {#LOCAL qi {$Vitals[内力]};};
+    #IF {&{Vitals[内力_max]}} {#LOCAL qi_max {$Vitals[内力_max]};};
+    #IF {&{Vitals[经验]}} {#LOCAL exp {$Vitals[经验]};};
+
+    #LOCAL event_msg {id=$incident_id cause=$cause capture=$capture summary=$summary};
+    #IF {"$detail" != ""} {
+        #CAT event_msg { detail=$detail};
+    };
+    #LOCAL context_msg {id=$incident_id room=$room combat=$combat task=$task_module task_state=$task_state hp=$hp/$hp_max kin=$kin/$kin_max qi=$qi/$qi_max exp=$exp};
+
+    #NOP {Evidence files first, then the journal line that names them. A failed capture still gets its line, with error.};
+    #LOCAL error {};
+    #IF {"$capture" == "BUFFER"} {
+        _log_msg {$meta_path} {$severity} {$event_msg};
+        _log_msg {$meta_path} {CONTEXT} {$context_msg};
+        #VARIABLE {IncidentSnapshot} {};
+        #IF {&{Char}} {
+            #VARIABLE {IncidentSnapshot[Char]} {$Char};
+        };
+        #LINE QUIET {#CLASS {incident_state_snapshot} {WRITE} {$char_path}};
+        #VARIABLE {IncidentSnapshot} {};
+        _incident_dump_buffer {$buffer_path};
+
+        #SCRIPT {_IncidentBufferCheck} {test -s "$buffer_path" && printf 'OK\n' || printf 'ERROR\n'};
+        #IF {"$_IncidentBufferCheck[1]" != "OK"} {
+            #LOCAL error {buffer_empty};
+        };
+        #UNVARIABLE {_IncidentBufferCheck};
+    };
+    #IF {"$capture" == "TAIL"} {
+        _incident_dump_buffer {$tail_path};
+        #SCRIPT {_IncidentTailTrim} {bash ./scripts/incident_files.sh trim "$tail_path" "$Incident[TAIL_LINES]"};
+        #IF {"$_IncidentTailTrim[1]" != "OK"} {
+            #LOCAL error {tail_failed};
+        };
+        #UNVARIABLE {_IncidentTailTrim};
+    };
+
+    #NOP {The journal line: locals named after their fields (EventLog reads values by name, never as arguments).};
+    #LOCAL id {$incident_id};
+    #LOCAL task {$task_module};
+    #LOCAL meta {};
+    #LOCAL buffer {};
+    #LOCAL char_sidecar {};
+    #LOCAL tail {};
+    #LOCAL names {id;cause;category;capture;summary;detail};
+    #IF {"$capture" != "LINE"} {
+        #LOCAL names {$names;room;combat;task;task_state;hp;hp_max;kin;kin_max;qi;qi_max;exp};
+    };
+    #IF {"$capture" == "BUFFER"} {
+        #LOCAL meta {$meta_path};
+        #LOCAL buffer {$buffer_path};
+        #LOCAL char_sidecar {$char_path};
+        #LOCAL names {$names;meta;buffer};
+    };
+    #IF {"$capture" == "TAIL"} {
+        #LOCAL tail {$tail_path};
+        #LOCAL names {$names;tail};
+    };
+    #IF {"$error" != ""} {
+        #LOCAL names {$names;error};
+    };
+    EventLog {incident} {$severity} {$names};
+
+    #IF {"$error" != ""} {
+        #VARIABLE {Incident[LAST][RESULT]} {ERROR};
+        #VARIABLE {Incident[LAST][CAUSE]} {$cause};
+        #VARIABLE {Incident[BUSY]} {0};
+        #IF {"$error" == "buffer_empty"} {
+            Warn {IncidentRecord: buffer capture for "$cause" is empty or missing};
+        };
+        #ELSE {
+            Warn {IncidentRecord: tail capture for "$cause" failed};
+        };
+        #RETURN;
+    };
+
+    #VARIABLE {Incident[LAST][RESULT]} {OK};
+    #VARIABLE {Incident[LAST][ID]} {$incident_id};
+    #VARIABLE {Incident[LAST][CAUSE]} {$cause};
+    #VARIABLE {Incident[LAST][SEVERITY]} {$severity};
+    #VARIABLE {Incident[LAST][CAPTURE]} {$capture};
+    #VARIABLE {Incident[LAST][EVENT_PATH]} {@EventLogPath{}};
+    #VARIABLE {Incident[LAST][META_PATH]} {$meta};
+    #VARIABLE {Incident[LAST][BUFFER_PATH]} {$buffer};
+    #VARIABLE {Incident[LAST][CHAR_PATH]} {$char_sidecar};
+    #VARIABLE {Incident[LAST][TAIL_PATH]} {$tail};
+    #VARIABLE {Incident[BUSY]} {0};
+
+    #SWITCH {"$severity"} {
+        #CASE {"CRITICAL"} {Error {Incident $cause captured as $incident_id};};
+        #CASE {"ERROR"} {Error {Incident $cause recorded as $incident_id};};
+        #CASE {"WARN"} {Warn {Incident $cause recorded as $incident_id};};
+        #DEFAULT {Info {Incident $cause recorded as $incident_id};};
+    };
+};
+
+#ALIAS {IncidentRecord} {
+    _incident_record {%1} {%2} {%3} {};
+};
+
+#ALIAS {incident_expect_death} {
+    #LOCAL cause {%1};
+    #LOCAL ttl {%2};
+    #LOCAL context {%3};
+    #IF {"$cause" == ""} {
+        #LOCAL cause {planned_death};
+    };
+    #IF {"$cause" != "{^planned_[A-Za-z0-9_]+$}"} {
+        Warn {incident_expect_death: unsupported expected cause "$cause"};
+        #RETURN;
+    };
+    #IF {&{Incident[Policy][$cause][CAPTURE]} == 0} {
+        Warn {incident_expect_death: unsupported expected cause "$cause"};
+        #RETURN;
+    };
+    #IF {"$ttl" == ""} {
+        #LOCAL ttl {120};
+    };
+    #VARIABLE {_IncidentValidation} {0};
+    #REGEXP {$ttl} {{^[0-9]+$}} {
+        #VARIABLE {_IncidentValidation} {1};
+    };
+    #IF {!$_IncidentValidation} {
+        #LOCAL ttl {120};
+    };
+    #UNVARIABLE {_IncidentValidation};
+    #IF {$ttl < 1 || $ttl > 600} {
+        #LOCAL ttl {120};
+    };
+    #VARIABLE {Incident[ExpectedDeath][CAUSE]} {$cause};
+    #VARIABLE {Incident[ExpectedDeath][CONTEXT]} {$context};
+    #MATH {Incident[ExpectedDeath][EXPIRES_AT]} {@Epoch{} + $ttl};
+};
+
+#ALIAS {incident_cancel_expected_death} {
+    #UNVARIABLE {Incident[ExpectedDeath]};
+};
+
+#ALIAS buffer_dump {
+    #LOCAL cause {%1};
+    #IF {"$cause" == ""} {
+        #LOCAL cause {dump};
+    };
+    _incident_record {$cause} {manual buffer capture} {%2} {BUFFER};
+} {1};
+
+#ALIAS {_log_msg} {
+    #LOCAL path  {%1};
+    #LOCAL level {%2};
+    #LOCAL msg   {%3};
+
+    #IF {"$path" == ""} {
+        #RETURN;
+    };
+
+    #LINE LOGMODE PLAIN {#LINE LOG {$path} {[$level] @DateTime{} $msg}};
+};

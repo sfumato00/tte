@@ -1,0 +1,177 @@
+# Opt-in connection broker handshake (pkg/pkg_connect.tin, pkg/event_bus/event_bus.tin, broker/).
+# Exercises ERR reconnect, FRESH login, and ATTACHED zero-disconnect resync (watchdog disarmed,
+# LOGIN_COMPLETE + RECONNECTED published, SEND OUTPUT suppression of BROKER ATTACH).
+[meta]
+name = 'broker_attach'
+description = 'opt-in connection broker: ERR reconnect -> FRESH login -> ATTACHED zero-disconnect resync and SEND OUTPUT suppression'
+timeout = 60
+strict = true
+synthetic = true
+synthetic_reason = 'broker attach handshake (@BROKER OK FRESH / ATTACHED / ERR) is a local mud-broker daemon wire protocol, not MUD server text; no real-server capture can be obtained'
+main = './demo/main.tin'
+overlay = './demo/overlay.tin'
+charset = 'utf-8'
+setup = '''
+#VARIABLE {Config[BROKER_ENABLED]} {e2etest};
+#VARIABLE {Config[BROKER_HOST]} {127.0.0.1};
+#VARIABLE {Config[BROKER_PORT]} {$TTE[PORT]};
+#VARIABLE {Config[BROKER_TTL]} {60};
+#VARIABLE {Config[BROKER_REPLAY]} {0};
+'''
+
+# ---- conn1: broker returns ERR and closes TCP -> bot reconnects ----
+[[step]]
+expect = '^BROKER ATTACH v1 id=e2etest host=127\.0\.0\.1 port=\d+ ttl=60 replay=0$'
+label = 'conn1: attach -> ERR'
+send = '\x40BROKER ERR UPSTREAM_DIAL_FAILED simulated dial failure\n'
+disconnect = true
+
+# ---- conn2: broker dials fresh upstream -> normal demo login -> drop ----
+[[step]]
+expect = '^BROKER ATTACH v1 id=e2etest host=127\.0\.0\.1 port=\d+ ttl=60 replay=0$'
+label = 'conn2: attach -> FRESH + Login prompt'
+send = ['\x40BROKER OK FRESH session=e2etest upstream=127.0.0.1:4000\n', 'Login: ']
+
+[[step]]
+expect = '^e2etest$'
+label = 'conn2: username'
+
+[[step]]
+expect = '.+'
+secret = true
+label = 'conn2: password -> welcome -> drop'
+send = '\n你推开小木门，走进了玩具镇。\n> \n'
+disconnect = true
+
+# ---- conn3: broker re-attaches existing upstream -> zero-disconnect resync (no login) ----
+[[step]]
+expect = '^BROKER ATTACH v1 id=e2etest host=127\.0\.0\.1 port=\d+ ttl=60 replay=0$'
+label = 'conn3: attach -> ATTACHED zero-disconnect resync'
+send = '\x40BROKER OK ATTACHED session=e2etest uptime=12 detached=1 buffered=0\n> '
+
+[[assert]]
+kind = 'steps'
+desc = 'every broker handshake step (ERR, FRESH + login, ATTACHED) completed in order'
+covers = [
+    'FUNCTION|pkg/pkg_connect.tin|BrokerSessionId',
+    'FUNCTION|pkg/pkg_connect.tin|BrokerEnabled',
+    'ALIAS|pkg/pkg_connect.tin|_broker_open',
+    'EVENT|pkg/pkg_connect.tin|VARIABLE UPDATED Hooks[SESSION][CONNECTED][connect]',
+    'ALIAS|pkg/pkg_connect.tin|_broker_send_attach',
+]
+
+[[assert]]
+kind = 'connections'
+n = 3
+desc = 'exactly 3 connections (ERR reconnect, FRESH reconnect, ATTACHED stays alive past 10 s login watchdog)'
+
+[[assert]]
+kind = 'session_log'
+op = 'contains'
+value = '[broker] 连接失败 (UPSTREAM_DIAL_FAILED): simulated dial failure'
+desc = '@BROKER ERR triggers Warn log via _broker_on_err'
+covers = [
+    'ACTION|pkg/pkg_connect.tin|^@BROKER ERR %1 %*$',
+    'ALIAS|pkg/pkg_connect.tin|_broker_on_err',
+]
+
+[[assert]]
+kind = 'file'
+path = 'log/events/e2etest.jsonl'
+op = 'matches'
+value = '"kind":"broker_err","sev":"WARN","code":"UPSTREAM_DIAL_FAILED","reason":"simulated dial failure","delay":"0","fatal":"0"'
+desc = '@BROKER ERR emits structured broker_err event into log/events/e2etest.jsonl'
+
+[[assert]]
+kind = 'session_log'
+op = 'contains'
+value = '[broker] 新建上游连接 (session=e2etest upstream=127.0.0.1:4000)'
+desc = '@BROKER OK FRESH triggers Info log via _broker_on_fresh'
+covers = [
+    'ACTION|pkg/pkg_connect.tin|^@BROKER OK FRESH %*$',
+    'ALIAS|pkg/pkg_connect.tin|_broker_on_fresh',
+]
+
+[[assert]]
+kind = 'session_log'
+op = 'contains'
+value = '[broker] 附着已有上游会话 (session=e2etest uptime=12 detached=1 buffered=0)'
+desc = '@BROKER OK ATTACHED triggers Info log and resync via _broker_on_attached'
+covers = [
+    'ACTION|pkg/pkg_connect.tin|^@BROKER OK ATTACHED %*$',
+    'ALIAS|pkg/pkg_connect.tin|_broker_on_attached',
+]
+
+[[assert]]
+kind = 'session_log'
+op = 'not_contains'
+value = 'BROKER ATTACH v1'
+desc = 'SEND OUTPUT suppresses BROKER ATTACH handshake lines from terminal echo and logs'
+
+[[assert]]
+kind = 'session_log'
+op = 'not_contains'
+value = '@BROKER OK'
+desc = '#LINE GAG hides @BROKER OK wire lines while preserving Info logs'
+
+[[assert]]
+kind = 'session_log'
+op = 'not_contains'
+value = '@BROKER ERR'
+desc = '#LINE GAG hides @BROKER ERR wire lines while preserving Warn logs'
+
+[[assert]]
+kind = 'state'
+path = 'Session[READY]'
+op = 'eq'
+value = '1'
+desc = 'ATTACHED publishes LOGIN_COMPLETE which marks Session[READY] = 1'
+
+[[assert]]
+kind = 'state'
+path = 'Events[SESSION][RECONNECTED]'
+op = 'eq'
+value = '1'
+desc = 'ATTACHED publishes Events[SESSION][RECONNECTED] = 1'
+
+[[assert]]
+kind = 'state'
+session = 'gts'
+path = 'Conn[BANNER_SEEN]'
+op = 'eq'
+value = '1'
+desc = 'ATTACHED marks Conn[BANNER_SEEN] = 1 in gts'
+
+[[assert]]
+kind = 'state'
+path = 'Broker[ACTIVE]'
+op = 'eq'
+value = '1'
+desc = 'Broker[ACTIVE] stays 1 on broker-managed session'
+
+[[assert]]
+kind = 'state'
+path = 'Broker[HANDSHAKE]'
+op = 'eq'
+value = '0'
+desc = 'Broker[HANDSHAKE] clears to 0 after handshake completes'
+
+[[assert]]
+kind = 'session_log'
+op = 'not_contains'
+value = '[Error]'
+desc = 'no Error logged during broker handshake lifecycle'
+
+[[assert]]
+kind = 'unmatched'
+op = 'empty'
+desc = 'no unexpected commands sent (ATTACHED skipped login credentials)'
+
+[[assert]]
+kind = 'external_calls'
+op = 'empty'
+desc = 'no blocked network/tool calls'
+
+[end]
+after_step = 5
+settle = 12

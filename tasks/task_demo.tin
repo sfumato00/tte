@@ -1,0 +1,29 @@
+#NOP {TASK demo (`task demo`): the smallest task module of the demo world (demo/overlay.tin). It winds the toy bear once};
+#NOP {and completes when the server's answer arrives. Contract: docs/task-workflow.md "Task module contract".};
+#NOP {LOCAL driver: the framework ticker runs it, with no refresh commands and no KO / combat / busy gates. No};
+#NOP {Task[ROOM]: the task runs where it stands, so it never walks. No Task[DEPENDENCY]: nothing to load or unload.};
+#READ {./tasks/abstract/task_base.tin};
+
+#VARIABLE {Task[DRIVER]} {$TASK_DRIVERS[LOCAL]};
+
+#NOP {One bounded step per pass. The command goes out once (Task[demo][SENT]; task_base wipes Task at every load);};
+#NOP {Task[demo][BASE] is the answer counter (Events[DEMO][WOUND], the overlay's #ACTION) seen when it was sent.};
+#ALIAS {task_run} {
+    #IF {"$Task[demo][SENT]" == "1"} {
+        #RETURN;
+    };
+    #VARIABLE {Task[demo][BASE]} {$Events[DEMO][WOUND]};
+    #VARIABLE {Task[demo][SENT]} {1};
+    CE {wind bear};
+};
+
+#NOP {Complete once the answer counter moved past the value seen at the send; before the send never.};
+#FUNCTION {IsTaskComplete} {
+    #IF {"$Task[demo][SENT]" != "1"} {
+        #RETURN {0};
+    };
+    #IF {$Events[DEMO][WOUND] > $Task[demo][BASE]} {
+        #RETURN {1};
+    };
+    #RETURN {0};
+};

@@ -1,0 +1,8 @@
+#NOP {task_preempt fixture module tpx (copied to tasks/ in the sandbox by tests/task_preempt.test.tin): a LOCAL task that};
+#NOP {never completes on its own. TpX[block] is what it declares to a preempt; TpX[td_done] 0 holds its teardown.};
+#VARIABLE {Task[DRIVER]} {LOCAL};
+#ALIAS {task_run} {#NOP};
+#ALIAS {task_teardown} {#MATH {TpX[teardowns]} {$TpX[teardowns] + 1}};
+#FUNCTION {IsTaskComplete} {#RETURN {0};};
+#FUNCTION {IsTaskTearDownComplete} {#RETURN {$TpX[td_done]};};
+#FUNCTION {TaskPreemptBlocker} {#RETURN {$TpX[block]};};

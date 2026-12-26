@@ -1,0 +1,261 @@
+#NOP {Shared unit-test kit. Nested stub bodies write %%N so the argument survives the outer alias.};
+#NOP { Load it FIRST in every tests/*.test.tin:};
+#NOP {    #CLASS {test_kit} {READ} {./tests/lib/kit.tin};};
+#NOP {    TestBegin {MY_TEST};};
+#NOP {Then call the opt-in stubs the test needs (TestStubLog, TestStubCE, TestClock,};
+#NOP {TestStubLoadm) BEFORE reading real modules, so a real module read later replaces};
+#NOP {the stub. Calling a stub after a real module is read would replace production code.};
+#NOP {Finish with TestEnd and the usual #END line. tte reads the NAME PASS / NAME FAIL lines.};
+#NOP {Timers (tte unit runs on real time; due one-shots fire in name order, not due order; docs/e2e-testing.md};
+#NOP {Timers in unit tests): check a production effect where it happens (stub, callback) and bound real time};
+#NOP {with TestNowUs read before the trigger (W1). A check after a pending production delay waits longer and is};
+#NOP {named zz_TEST_STEP (W2); a step that must run before it waits shorter and is named aa_TEST_STEP (W2b);};
+#NOP {count repeating timers by event, never in a window (W3); keep windows for nothing-pending negatives (W4);};
+#NOP {chain each step from the previous one (W5); re-arm a TestDeadline at each awaited event (W6).};
+
+#NOP {The reload engine (pkg/pkg_reload.tin): modules load their nested modules with class_read, so every test has it.};
+#CLASS {reload} {READ} {./pkg/pkg_reload.tin};
+
+#NOP {The task pump's wakes (pkg/pkg_task.tin _task_arm, task 12-11-task-zero-idle R2) arm no delay in tests: they};
+#NOP {pump by hand and read TaskWake[DUE] / TaskWake[EXT_AT]. A test of a fired wake sets TaskWake[OFF] 0 itself.};
+#VARIABLE {TaskWake[OFF]} {1};
+#NOP {Likewise the CE drain wake (pkg/pkg_command_engine.tin _command_drain_arm, R3): tests call _command_engine_drain.};
+#VARIABLE {CommandWake[OFF]} {1};
+
+#NOP {TestBegin NAME: NAME is the test file name in upper case.};
+#ALIAS {TestBegin} {
+    #VARIABLE {Test[name]} {%1};
+    #VARIABLE {Test[failed]} {0};
+    #VARIABLE {Test[cmd]} {{count}{0}{last}{}{list}{}};
+    #VARIABLE {Test[log]} {};
+};
+
+#ALIAS {Fail} {
+    #MATH {Test[failed]} {$Test[failed] + 1};
+    #SHOWME {$Test[name] FAIL: %1};
+};
+
+#ALIAS {Expect} {
+    #IF {"%1" != "%2"} {
+        Fail {%3 expected='%2' actual='%1'};
+    };
+};
+
+#ALIAS {TestEnd} {
+    #IF {$Test[failed] == 0} {
+        #SHOWME {$Test[name] PASS};
+    };
+    #ELSE {
+        #SHOWME {$Test[name] FAIL: $Test[failed] checks failed};
+    };
+};
+
+#NOP {Assertion helpers. Each records one failure through Expect/Fail, guarded by kit_selftest.};
+#NOP {ExpectFile PATH LABEL, ExpectMissingFile PATH LABEL, ExpectNonEmptyFile PATH LABEL,};
+#NOP {ExpectFileContains PATH TEXT LABEL (fixed-string grep), ExpectGreater ACTUAL BOUND LABEL,};
+#NOP {ExpectAtLeast ACTUAL BOUND LABEL (numeric, actual >= bound),};
+#NOP {ExpectNear ACTUAL EXPECTED TOLERANCE LABEL (numeric, |actual - expected| <= tolerance).};
+#ALIAS {ExpectFile} {
+    #SCRIPT {Test[file_check]} {test -f "%1" && printf present || printf missing};
+    Expect {$Test[file_check][1]} {present} {%2};
+    #UNVARIABLE {Test[file_check]};
+};
+
+#ALIAS {ExpectMissingFile} {
+    #SCRIPT {Test[file_check]} {test -f "%1" && printf present || printf missing};
+    Expect {$Test[file_check][1]} {missing} {%2};
+    #UNVARIABLE {Test[file_check]};
+};
+
+#ALIAS {ExpectFileContains} {
+    #SCRIPT {Test[file_check]} {grep -F "%2" "%1" >/dev/null && printf present || printf missing};
+    Expect {$Test[file_check][1]} {present} {%3};
+    #UNVARIABLE {Test[file_check]};
+};
+
+#ALIAS {ExpectNonEmptyFile} {
+    #SCRIPT {Test[file_check]} {test -s "%1" && printf present || printf missing};
+    Expect {$Test[file_check][1]} {present} {%2};
+    #UNVARIABLE {Test[file_check]};
+};
+
+#ALIAS {ExpectGreater} {
+    #IF {%1 <= %2} {
+        Fail {%3 expected '%1' to be greater than '%2'};
+    };
+};
+
+#ALIAS {ExpectAtLeast} {
+    #IF {%1 < %2} {
+        Fail {%3 expected '%1' to be at least '%2'};
+    };
+};
+
+#ALIAS {ExpectNear} {
+    #LOCAL {diff} {0};
+    #MATH {diff} {%1 - %2};
+    #IF {$diff < 0} {
+        #MATH {diff} {0 - $diff};
+    };
+    #IF {$diff > %3} {
+        Fail {%4 expected=%2 +/-%3 actual=%1};
+    };
+};
+
+#NOP {TestStubLog silent|record: Info/Warn/Error/Debug/System. record keeps, per level,};
+#NOP {Test[log][LEVEL][count] and Test[log][LEVEL][last]. When the output does not matter,};
+#NOP {prefer the real ./pkg/pkg_print.tin (needs @Epoch, e.g. from TestClock).};
+#ALIAS {TestStubLog} {
+    #IF {"%1" == "record"} {
+        #ALIAS {Info} {_test_log_record Info {%%1}};
+        #ALIAS {Warn} {_test_log_record Warn {%%1}};
+        #ALIAS {Error} {_test_log_record Error {%%1}};
+        #ALIAS {Debug} {_test_log_record Debug {%%1}};
+        #ALIAS {System} {_test_log_record System {%%1}};
+    };
+    #ELSE {
+        #ALIAS {Info} {#NOP {%%0}};
+        #ALIAS {Warn} {#NOP {%%0}};
+        #ALIAS {Error} {#NOP {%%0}};
+        #ALIAS {Debug} {#NOP {%%0}};
+        #ALIAS {System} {#NOP {%%0}};
+    };
+};
+
+#ALIAS {_test_log_record} {
+    #MATH {Test[log][%1][count]} {$Test[log][%1][count] + 1};
+    #VARIABLE {Test[log][%1][last]} {%2};
+};
+
+#NOP {TestStubCE: CE and cmd_transient record Test[cmd][count], Test[cmd][last] and the};
+#NOP {ordered list Test[cmd][list]. Nothing is sent. _command_withdraw (the task end's queue};
+#NOP {withdraw, pkg/pkg_command_engine.tin) does nothing: no queue exists. @CommandCanSendNow (the engine's send-now};
+#NOP {check) answers Test[can_send], 1 unless a test sets it: the stubbed cmd_transient always sends.};
+#NOP {TestStateDump {dir}: every variable into dir (one file per class, the unclassed rest in _noclass.tin), the way};
+#NOP {e2e tte_dump writes a scenario's state (a plain #WRITE skips class members). dir must be under ./.state/test/.};
+#NOP {TestStateDiff {before} {after} {root ...}: tests/lib/state_dump_diff.py on two dumps, ignoring what tte};
+#NOP {reloadcheck ignores and the roots given; the answer (SAME <n> | DIFF <count> <paths>) lands in Test[sdd][1].};
+#NOP {Task 12-10-hot-reload-state-init; reused by the hot reload checks of later tasks.};
+#ALIAS {TestStateDump} {
+    #IF {"%1" != "./.state/test/%*"} {
+        Fail {TestStateDump: %1 is not under ./.state/test/};
+    };
+    #ELSE {
+        #SYSTEM {mkdir -p %1};
+        #INFO {CLASSES} {SAVE};
+        #FOREACH {*info[CLASSES][]} {_test_sd} {
+            #CLASS {$info[CLASSES][$_test_sd][arg1]} WRITE {%1/class_$info[CLASSES][$_test_sd][arg1].tin};
+        };
+        #WRITE {%1/_noclass.tin};
+    };
+};
+#ALIAS {TestStateDiff} {
+    #SCRIPT {Test[sdd]} {python3 -I ./tests/lib/state_dump_diff.py %1 %2 %3};
+};
+
+#NOP {_test_issued: what the real CE / cmd_transient count (Command[ISSUED], pkg/pkg_command_engine.tin).};
+#ALIAS {_test_issued} {
+    #IF {&{Command[ISSUED]} == 0} {
+        #VARIABLE {Command[ISSUED]} {0};
+    };
+    #MATH {Command[ISSUED]} {$Command[ISSUED] + 1};
+};
+
+#ALIAS {TestStubCE} {
+    #ALIAS {CE} {_test_issued; _test_cmd_record {%%1}};
+    #ALIAS {cmd_transient} {_test_issued; _test_cmd_record {%%1}};
+    #ALIAS {_command_withdraw} {#NOP {%%0}};
+    #VARIABLE {Test[can_send]} {1};
+    #FUNCTION {CommandCanSendNow} {#RETURN {$Test[can_send]}};
+};
+
+#NOP {TestStubTaskDelay: task_delay (pkg/pkg_task.tin, not loaded) as a plain named #DELAY; Test[task_delay][NAME] records};
+#NOP {the seconds of the last arm, so a module test can assert it used task_delay. The real one: tests/task_ownership OW-D*.};
+#ALIAS {TestStubTaskDelay} {
+    #ALIAS {task_delay} {_test_task_delay {%%1} {%%2} {%%3}};
+};
+
+#ALIAS {_test_task_delay} {
+    #VARIABLE {Test[task_delay][%1]} {%3};
+    #DELAY {%1} {%2} {%3};
+};
+
+#ALIAS {_test_cmd_record} {
+    #MATH {Test[cmd][count]} {$Test[cmd][count] + 1};
+    #VARIABLE {Test[cmd][last]} {%1};
+    #LIST {Test[cmd][list]} {ADD} {{%1}};
+};
+
+#NOP {TestClock START [STEP]: Epoch adds STEP (default 0) to Test[now], then returns it.};
+#NOP {MicroEpoch returns Test[now] in microseconds without advancing. TestTick N adds N.};
+#ALIAS {TestClock} {
+    #VARIABLE {Test[now]} {%1};
+    #VARIABLE {Test[now_step]} {%2};
+    #IF {"$Test[now_step]" == ""} {
+        #VARIABLE {Test[now_step]} {0};
+    };
+    #FUNCTION {Epoch} {
+        #MATH {Test[now]} {$Test[now] + $Test[now_step]};
+        #RETURN {$Test[now]};
+    };
+    #FUNCTION {MicroEpoch} {
+        #LOCAL {us} {};
+        #MATH {us} {$Test[now] * 1000000};
+        #RETURN {$us};
+    };
+};
+
+#ALIAS {TestTick} {
+    #MATH {Test[now]} {$Test[now] + %1};
+};
+
+#NOP {TestNowUs VAR: real wall time in microseconds into VAR, whatever TestClock does to Epoch. Read it};
+#NOP {before the trigger of a production #DELAY: the delay counts from tt++'s clock, which this read advances.};
+#ALIAS {TestNowUs} {
+    #FORMAT {%1} {%U};
+};
+
+#NOP {TestDeadline NAME SECONDS LABEL: arm (or re-arm, UNDELAY first) zz_NAME_deadline; when it fires the test};
+#NOP {fails with LABEL and ends, so a missing event shows as FAIL, not TIMEOUT. TestDeadlineOff NAME cancels it.};
+#ALIAS {TestDeadline} {
+    #LINE QUIET {#UNDELAY {zz_%1_deadline}};
+    #DELAY {zz_%1_deadline} {_test_deadline_fire {%3}} {%2};
+};
+
+#ALIAS {TestDeadlineOff} {
+    #LINE QUIET {#UNDELAY {zz_%1_deadline}};
+};
+
+#ALIAS {_test_deadline_fire} {
+    Fail {%1: the awaited event never came};
+    TestEnd;
+    #END {\};
+};
+
+#NOP {TestStubLoadm: loadm reads nothing. Each skipped package is counted in Test[skipdep][NAME]};
+#NOP {and printed once as SKIPDEP NAME; tte unit lists them per test (results[].skipped_deps).};
+#ALIAS {TestStubLoadm} {
+    #ALIAS {loadm} {_test_skipdep {%%1}};
+};
+
+#NOP {TestStubTravelEnsure: the game port travel_ensure (docs/task-workflow.md "Game ports") as the game adapter defines};
+#NOP {it: loadm travel while TravelLoaded is unset. For tests that load the callback or a walker without the adapter's};
+#NOP {helpers; call it after TestStubLoadm. A later READ of the adapter file replaces the body.};
+#ALIAS {TestStubTravelEnsure} {
+    #ALIAS {travel_ensure} {
+        #IF {&{TravelLoaded} == 0} {
+            loadm travel;
+        };
+    };
+};
+
+#ALIAS {_test_skipdep} {
+    #IF {"%1" == ""} {
+        #RETURN;
+    };
+    #IF {&{Test[skipdep][%1]} == 0} {
+        #VARIABLE {Test[skipdep][%1]} {0};
+        #SHOWME {SKIPDEP %1};
+    };
+    #MATH {Test[skipdep][%1]} {$Test[skipdep][%1] + 1};
+};

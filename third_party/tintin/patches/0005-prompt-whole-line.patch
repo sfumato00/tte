@@ -1,0 +1,53 @@
+prompt whole line
+
+readmud() passed only the current read to detect_prompt(). With a tail
+already held by the packet patch, a #PROMPT anchored with ^ matched at the
+start of the read, not of the line: "某人说道：" held, then a read "> "
+released "某人说道：> " as a prompt and the rest of the line as a line of
+its own.
+
+readmud() now tests the held tail plus the read. detect_prompt() converts
+into a BUFFER_SIZE copy and GBK / BIG5 to UTF-8 grows 2 bytes into 3, so
+the join is tested only when it is shorter than BUFFER_SIZE / 2; a longer
+line is held as before. (A first version joined into a BUFFER_SIZE array
+and overflowed the conversion buffer under ASan on a 36 000-byte GBK line.)
+
+Without a #PROMPT nothing changes: the code sits inside the LIST_PROMPT
+branch.
+
+Marker "TTV3-PATCH prompt-whole-line 2".
+
+---
+ src/net.c | 12 +++++++++++-
+ 1 file changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/src/net.c b/src/net.c
+index 4f45634..3431c48 100644
+--- a/src/net.c
++++ b/src/net.c
+@@ -413,6 +413,8 @@ int read_buffer_mud(struct session *ses)
+ 
+ __attribute__((used)) static const char ttv3_patch_marker_prompt[] = "TTV3-PATCH detect-prompt-copy 1";
+ 
++__attribute__((used)) static const char ttv3_patch_marker_line[] = "TTV3-PATCH prompt-whole-line 2";
++
+ // Convert a copy, as upstream 2.02.62 (src/parse.c detect_prompt) does: the tail is converted
+ // once, by process_more_output / readmud, whether or not it matches.
+ 
+@@ -537,7 +539,15 @@ void readmud(struct session *ses)
+ 					{
+ 						if (ses->list[LIST_PROMPT]->list[0])
+ 						{
+-							if (!detect_prompt(ses, line))
++							// ttv3 patch: test the whole held line (held tail + this read), so that ^ anchors
++							// at the start of the line, not at the start of the read. detect_prompt converts
++							// into a BUFFER_SIZE copy and GBK / BIG5 to UTF-8 grows 2 bytes into 3, so only
++							// a line shorter than BUFFER_SIZE / 2 is tested; a longer one is held as before.
++
++							char whole[BUFFER_SIZE / 2];
++							size_t held = strlen(ses->more_output), size = strlen(line);
++
++							if (held + size >= sizeof(whole) || (memcpy(whole, ses->more_output, held), memcpy(whole + held, line, size + 1), !detect_prompt(ses, whole)))
+ 							{
+ 								str_cat(&ses->more_output, line);
+ 								ses->check_output = gtd->utime + (ses->packet_patch ? ses->packet_patch : 500000ULL);

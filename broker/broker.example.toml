@@ -1,0 +1,103 @@
+# Example configuration for mud-broker
+# Copy to /etc/mud-broker/broker.toml (chmod 0600 if proxy credentials are present).
+
+# Local TCP attach listener (bind loopback only)
+listen_addr = "127.0.0.1:17700"
+
+# Local Unix domain socket for NDJSON control and tap API (created with mode 0600)
+control_sock = "/run/mud-broker/broker.sock"
+
+# Default detached session keepalive TTL in seconds
+default_ttl_secs = 60
+
+# Maximum allowed per-attach TTL in seconds
+max_ttl_secs = 3600
+
+# Per-session circular buffer size for upstream rx bytes (256 KiB default)
+ring_bytes = 262144
+
+# Upstream TCP + proxy handshake timeout in seconds
+connect_timeout_secs = 15
+
+# Client TCP attach header handshake timeout in seconds
+handshake_timeout_secs = 5
+
+# Maximum concurrent sessions
+max_sessions = 512
+
+# Upstream TCP keepalive parameters (0 disables keepalive)
+keepalive_idle_secs = 30
+keepalive_interval_secs = 10
+
+# Bounded broadcast queue slots per session for tap observers
+tap_channel_capacity = 256
+
+# Default text encoding for ready_patterns, tap, and send ("gb18030" or "utf8")
+display_encoding = "gb18030"
+
+# Decline Telnet MCCP1/MCCP2/MCCP3 compression (options 85, 86, 87) by default so
+# re-attaching clients, ready_patterns, and tap observers always see uncompressed streams.
+block_mccp = true
+
+# Max milliseconds to hold a short incomplete trailing line (<= 512 bytes) after a
+# saturated upstream TCP read (>= 1024 bytes) that did not end with `\n` or Telnet
+# `IAC GA`/`IAC EOR`, coalescing MSS-split lines into a single write to local clients.
+# Short packets (< 1024 bytes, such as login prompts) are always forwarded with 0 ms delay.
+# Set to 0 to disable coalescing.
+mss_coalesce_ms = 250
+
+# Optional substrings matched on decoded upstream output to mark a session Ready.
+# When empty and ready_heuristic = true, sessions become Ready once tx_bytes > 0
+# and uptime >= ready_min_secs (or via explicit `mud-broker ctl mark-ready <id>`).
+ready_patterns = []
+ready_heuristic = true
+ready_min_secs = 5
+
+# Named proxy profiles referenced from clients via `proxy=profile:<name>`.
+# Keeping proxy credentials here avoids passing secrets over client attach lines.
+#
+# [proxies.http_example]
+# url = "http://username:password@proxy.example.com:8080"
+#
+# [proxies.socks_example]
+# kind = "socks5"
+# host = "socks.example.com"
+# port = 1080
+# username = "username"
+# password = "password"
+
+# Optional external pools & routes TOML file (relative paths resolve against this file's directory).
+# Reloaded atomically on `mud-broker ctl reload` or `SIGHUP` without dropping live sessions.
+# pools_file = "broker-pools.toml"
+
+# Inline proxy pools and transparent address routes (merged with `pools_file`; duplicate names are rejected).
+#
+# [pools.proxy_chain_example]
+# kind = "proxy_chain"          # "proxy_chain" | "forwarder"
+# connector = "socks5"          # "socks5" | "http" (default "socks5" for proxy_chain)
+# strategy = "round_robin"      # "round_robin" | "least_conn" (default "round_robin" for proxy_chain)
+# nodes_file = "proxies.txt"    # optional; relative to this file; supports host:port[:user:pass] or URLs
+# default_max_conns = 0         # 0 or omitted = unlimited
+# max_fails = 3                 # passive circuit breaker threshold (0 disables)
+# fail_timeout_secs = 30        # cooldown window in seconds
+#
+# [pools.forwarder_example]
+# kind = "forwarder"
+# strategy = "least_conn"       # default "least_conn" for forwarder
+# default_max_conns = 9
+# max_fails = 2
+# fail_timeout_secs = 30
+#
+# [[pools.forwarder_example.nodes]]
+# name = "node-1"
+# addr = "10.0.0.1:8888"
+# max_conns = 9                 # optional per-node override
+#
+# [routes.route_proxy_example]
+# match_addr = "127.0.0.1:10000"
+# pool = "proxy_chain_example"
+# target = "mud.example.com:8888"
+#
+# [routes.route_forwarder_example]
+# match_addr = "127.0.0.1:18888"
+# pool = "forwarder_example"

@@ -1,0 +1,97 @@
+#NOP Event Bus - System;
+
+#VARIABLE {Events[SYSTEM][ERROR][SEQ]} {0};
+#VARIABLE {Events[SYSTEM][CRASH][SEQ]} {0};
+#VARIABLE {Events[SYSTEM][FILE_NOT_FOUND][SEQ]} {0};
+
+#EVENT {READ ERROR} {
+    Warn {Filename: %0, Error: %1};
+    #VARIABLE Events[SYSTEM][FILE_NOT_FOUND][FILE_NAME] {%0};
+    #VARIABLE Events[SYSTEM][FILE_NOT_FOUND][ERROR] {%1};
+    #VARIABLE Events[SYSTEM][FILE_NOT_FOUND][AT] {@Epoch{}};
+    #MATH {Events[SYSTEM][FILE_NOT_FOUND][SEQ]} {$Events[SYSTEM][FILE_NOT_FOUND][SEQ] + 1};
+};
+
+#NOP {SYSTEM CRASH (tt++ syserr_fatal: SIGHUP / SIGTERM / SIGSEGV, or a fatal error) has one argument, "(signal N: name)" or};
+#NOP {"(error N: text" (no closing paren), and fires in gts first, then in every session; only gts gets the argument};
+#NOP {(probed 2026-11-08, task 11-08-session-end-reason research/sighup-spike.md). gts hands it to every session and};
+#NOP {publishes only when it is alone: one record per session, in the session that has the game context.};
+#EVENT {SYSTEM CRASH} {
+    #INFO {SESSION} {SAVE};
+    #IF {"$info[SESSION][NAME]" === "gts"} {
+        #LOCAL others {0};
+        #INFO {SESSIONS} {SAVE};
+        #LOCAL _ses {};
+        #FOREACH {*info[SESSIONS][]} {_ses} {
+            #IF {"$_ses" !== "gts"} {
+                #{$_ses} {#VARIABLE {Events[SYSTEM][CRASH][ARG]} {%0}};
+                #MATH {others} {$others + 1};
+            };
+        };
+        #IF {$others > 0} {
+            #RETURN;
+        };
+    };
+    #LOCAL arg {%0};
+    #IF {"$arg" === "" && &{Events[SYSTEM][CRASH][ARG]}} {
+        #LOCAL arg {$Events[SYSTEM][CRASH][ARG]};
+    };
+    _system_crash_publish {$arg};
+};
+
+#NOP {The outer brace of a #REGEXP pattern is capture &1 (tt++ braces group), so the parenthesised groups are &2, &3.};
+#NOP {_system_crash_publish {arg}: parse the crash argument and publish. SIGNAL = the signal number (empty for an error),};
+#NOP {ERRNO = the error number, MESSAGE = the signal / error text, NAME = the raw argument (CODE / OPERATION kept, empty).};
+#ALIAS {_system_crash_publish} {
+    #LOCAL arg {%1};
+    #VARIABLE {Events[SYSTEM][CRASH][NAME]} {$arg};
+    #VARIABLE {Events[SYSTEM][CRASH][OPERATION]} {};
+    #VARIABLE {Events[SYSTEM][CRASH][CODE]} {};
+    #VARIABLE {Events[SYSTEM][CRASH][SIGNAL]} {};
+    #VARIABLE {Events[SYSTEM][CRASH][ERRNO]} {};
+    #VARIABLE {Events[SYSTEM][CRASH][MESSAGE]} {$arg};
+    #REGEXP {$arg} {{^\(signal ([0-9]+): (.*)\)$}} {
+        #VARIABLE {Events[SYSTEM][CRASH][SIGNAL]} {&2};
+        #VARIABLE {Events[SYSTEM][CRASH][CODE]} {&2};
+        #VARIABLE {Events[SYSTEM][CRASH][MESSAGE]} {&3};
+    };
+    #REGEXP {$arg} {{^\(error ([0-9]+): (.*)$}} {
+        #VARIABLE {Events[SYSTEM][CRASH][ERRNO]} {&2};
+        #VARIABLE {Events[SYSTEM][CRASH][CODE]} {&2};
+        #VARIABLE {Events[SYSTEM][CRASH][MESSAGE]} {&3};
+    };
+    #VARIABLE {Events[SYSTEM][CRASH][AT]} {@Epoch{}};
+    #NOP {SIGHUP / SIGTERM: the session was ended from outside (a restart, a stop), no crash: Info, not Error.};
+    #IF {"$Events[SYSTEM][CRASH][SIGNAL]" == "{1|15}"} {
+        Info {TinTin ended by signal: $arg};
+    };
+    #ELSE {
+        Error {TinTin system crash: $arg};
+    };
+    #MATH {Events[SYSTEM][CRASH][SEQ]} {$Events[SYSTEM][CRASH][SEQ] + 1};
+};
+
+#EVENT {SYSTEM ERROR} {
+    #VARIABLE {Events[SYSTEM][ERROR][NAME]} {%0};
+    #VARIABLE {Events[SYSTEM][ERROR][OPERATION]} {%1};
+    #VARIABLE {Events[SYSTEM][ERROR][CODE]} {%2};
+    #VARIABLE {Events[SYSTEM][ERROR][MESSAGE]} {%3};
+    #VARIABLE {Events[SYSTEM][ERROR][AT]} {@Epoch{}};
+    #MATH {Events[SYSTEM][ERROR][SEQ]} {$Events[SYSTEM][ERROR][SEQ] + 1};
+
+    #LOCAL error_msg {name: %0, system msg: %1, error: %2, error msg: %3, %4};
+    Error {$error_msg};
+};
+
+#EVENT {RECEIVED ERROR} {
+    #VARIABLE {Events[SYSTEM][ERROR][NAME]} {};
+    #VARIABLE {Events[SYSTEM][ERROR][OPERATION]} {receive};
+    #VARIABLE {Events[SYSTEM][ERROR][CODE]} {};
+    #VARIABLE {Events[SYSTEM][ERROR][MESSAGE]} {%0};
+    #VARIABLE {Events[SYSTEM][ERROR][AT]} {@Epoch{}};
+    #MATH {Events[SYSTEM][ERROR][SEQ]} {$Events[SYSTEM][ERROR][SEQ] + 1};
+};
+
+#ACTION {^#COMPRESSION ERROR, Z_BUF_ERROR, DISABLING MCCP2.$} {
+    #ZAP;
+};

@@ -1,0 +1,5 @@
+#NOP Linter fixture -- NOT loadable game code. lint.pl judges this file as models/cases.tin
+#NOP (scope_path). Expected output: selftest/expected.txt.
+
+#NOP ---- R020: must NOT fire in models/, which declares the empty table ----
+#VARIABLE Vitals {};

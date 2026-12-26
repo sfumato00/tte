@@ -1,0 +1,10 @@
+#NOP {reload_engine fixture rl_mod v2: RlConst 2, RlCfg[B] / RlDrop / the RlHooks key / rl_gone / the action / the event};
+#NOP {/ rl_moved removed (rl_moved moved to rl_other), rl_new added, rl_ping and the ticker body changed, a new state key.};
+#VARIABLE {RlConst} {2};
+#VARIABLE {RlCfg} {{A}{1}};
+state_init {RlState} {{n}{0}};
+state_init {RlState[added]} {fresh};
+#ALIAS {rl_ping} {#VARIABLE {RlPing} {v2}};
+#ALIAS {rl_new} {#VARIABLE {RlPing} {new}};
+#TICKER {rl_tick} {#VARIABLE {RlTick} {v2}} {60};
+#MATH {RlReads[mod]} {$RlReads[mod] + 1};

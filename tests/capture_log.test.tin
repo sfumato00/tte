@@ -1,0 +1,93 @@
+#NOP Opt-in capture log (pkg/pkg_capture.tin): arguments, masking, stop, auto-stop.;
+#NOP Server-side rows (RECEIVED LINE / PROMPT, reconnect) need a session: e2e scenario capture_log.;
+
+#CLASS {test_kit} {READ} {./tests/lib/kit.tin};
+TestBegin {CAPTURE_LOG};
+
+TestStubLog {record};
+
+#NOP Count rows of kind %2 whose text equals %3 in file %1.;
+#ALIAS {CountRows} {
+    #SCRIPT {Test[count]} {test -f "%1" && awk -v k="%2" -v x="%3" '{ split($0, f, " ") } f[2] == k && substr($0, length(f[1]) + length(f[2]) + 3) == x { n++ } END { printf "%d", n }' "%1" || printf missing};
+    #VARIABLE {Test[rows]} {$Test[count][1]};
+    #UNVARIABLE {Test[count]};
+};
+
+#SYSTEM {rm -rf log/capture};
+#CLASS {helper} {READ} {./pkg/pkg_helper.tin};
+#CLASS {capture} {READ} {./pkg/pkg_capture.tin};
+
+#NOP Off by default: nothing defined, no file.;
+Expect {&{Capture[ACTIVE]}} {0} {inactive after load};
+#SCRIPT {Test[dir]} {test -d log/capture && printf yes || printf no};
+Expect {$Test[dir][1]} {no} {no capture directory while off};
+
+#NOP Argument validation.;
+capture_start {bad-name};
+Expect {&{Capture[ACTIVE]}} {0} {name with dash rejected};
+capture_start {};
+Expect {&{Capture[ACTIVE]}} {0} {empty name rejected};
+capture_start {t0} {0};
+Expect {&{Capture[ACTIVE]}} {0} {0 minutes rejected};
+capture_start {t0} {721};
+Expect {&{Capture[ACTIVE]}} {0} {721 minutes rejected};
+capture_start {t0} {abc};
+Expect {&{Capture[ACTIVE]}} {0} {non-numeric minutes rejected};
+Expect {$Test[log][Warn][count]} {5} {each rejection warns};
+
+#NOP Start, sent lines, password masking, double start, stop.;
+#VARIABLE {Profile} {{username}{u1}{password}{Secr3t}}; #NOP {oss-scan: synthetic};
+capture_start {t1} {5};
+Expect {$Capture[ACTIVE]} {1} {active after start};
+Expect {$Capture[FILE]} {log/capture/u1_t1.log} {file from Profile[username] and name};
+_capture_sent {look};
+_capture_sent {Secr3t};
+_capture_sent {say Secr3tive};
+capture_start {t1b};
+Expect {$Capture[FILE]} {log/capture/u1_t1.log} {second start ignored};
+Expect {$Test[log][Warn][count]} {6} {second start warns};
+capture_stop;
+Expect {&{Capture[ACTIVE]}} {0} {inactive after stop};
+_capture_sent {after stop};
+
+CountRows {log/capture/u1_t1.log} {M} {capture_start t1 5};
+Expect {$Test[rows]} {1} {start marker};
+CountRows {log/capture/u1_t1.log} {C} {look};
+Expect {$Test[rows]} {1} {command row};
+CountRows {log/capture/u1_t1.log} {C} {<REDACTED>};
+Expect {$Test[rows]} {1} {password line masked};
+CountRows {log/capture/u1_t1.log} {C} {Secr3t};
+Expect {$Test[rows]} {0} {password never written};
+CountRows {log/capture/u1_t1.log} {C} {say Secr3tive};
+Expect {$Test[rows]} {1} {only an exact password line is masked at the source};
+CountRows {log/capture/u1_t1.log} {M} {capture_stop};
+Expect {$Test[rows]} {1} {stop marker};
+CountRows {log/capture/u1_t1.log} {C} {after stop};
+Expect {$Test[rows]} {0} {nothing written after stop};
+#SCRIPT {Test[ts]} {awk '$1 !~ /^[0-9]{16}$/ { bad++ } END { printf "%d", bad }' log/capture/u1_t1.log};
+Expect {$Test[ts][1]} {0} {every row starts with a microsecond epoch};
+
+capture_stop;
+Expect {$Test[log][Warn][count]} {7} {stop while inactive warns};
+
+#NOP Without a username the file falls back to nouser.;
+#VARIABLE {Profile} {};
+#VARIABLE {CaptureOverride[SECONDS]} {1};
+capture_start {t2};
+Expect {$Capture[FILE]} {log/capture/nouser_t2.log} {nouser fallback};
+
+#NOP t3 is stopped by hand before its 1 s auto-stop could fire.;
+#DELAY {test_capture_t2} {
+    Expect {&{Capture[ACTIVE]}} {0} {auto-stop ended t2};
+    CountRows {log/capture/nouser_t2.log} {M} {auto-stop};
+    Expect {$Test[rows]} {1} {auto-stop marker};
+    capture_start {t3};
+    capture_stop;
+    #DELAY {test_capture_t3} {
+        CountRows {log/capture/nouser_t3.log} {M} {auto-stop};
+        Expect {$Test[rows]} {0} {stop cancelled the auto-stop};
+        Expect {&{Capture[ACTIVE]}} {0} {still inactive};
+        TestEnd;
+        #END {\};
+    } {1.5};
+} {1.5};

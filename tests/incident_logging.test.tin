@@ -1,0 +1,426 @@
+#NOP Severity based incident logging regression test.;
+#NOP Run with e2e/tte unit incident_logging.;
+
+#CLASS {test_kit} {READ} {./tests/lib/kit.tin};
+TestBegin {INCIDENT_LOGGING};
+
+#VARIABLE {Test[dumps]} {0};
+#VARIABLE {Test[epoch]} {1000};
+#VARIABLE {Test[micro]} {1000000};
+
+TestStubLog {silent};
+
+#SYSTEM {rm -rf ./.state/test/incident_logging};
+
+#VARIABLE {Profile[username]} {test_user};
+#VARIABLE {Incident[BASE_DIR]} {./.state/test/incident_logging};
+#VARIABLE {Incident[BUFFER_KEEP]} {2};
+#VARIABLE {EventLog[DIR]} {./.state/test/incident_logging/events/};
+#VARIABLE {Test[journal]} {./.state/test/incident_logging/events/test_user.jsonl};
+
+#NOP {ij: read the event journal (tests/lib/jsonl_check.py); the answer lands in Test[ij][1].};
+#ALIAS {ij} {
+    #UNVARIABLE {Test[ij]};
+    #SCRIPT {Test[ij]} {python3 -I ./tests/lib/jsonl_check.py %1 $Test[journal] %2};
+};
+
+#CLASS {hooks} {READ} {./pkg/pkg_hooks.tin};
+#CLASS {log} {READ} {./pkg/pkg_log.tin};
+#CLASS {mortem} {READ} {./pkg/pkg_mortem.tin};
+
+#FUNCTION {Epoch} {
+    #MATH {Test[epoch]} {$Test[epoch] + 1};
+    #RETURN {$Test[epoch]};
+};
+
+#FUNCTION {MicroEpoch} {
+    #MATH {Test[micro]} {$Test[micro] + 1};
+    #RETURN {$Test[micro]};
+};
+
+#ALIAS {_incident_dump_buffer} {
+    #MATH {Test[dumps]} {$Test[dumps] + 1};
+    #LINE LOG {%1} {test buffer content};
+};
+
+#VARIABLE {Env[room_key]} {test_room};
+#VARIABLE {Char[State][combat]} {1};
+#VARIABLE {Task[NAME]} {demo};
+#VARIABLE {Task[MODULE]} {task_demo};
+#VARIABLE {Task[STATE]} {RUNNING};
+#VARIABLE {Vitals[气血]} {123};
+#VARIABLE {Vitals[气血_max]} {456};
+#VARIABLE {Vitals[精神]} {78};
+#VARIABLE {Vitals[精神_max]} {90};
+#VARIABLE {Vitals[内力]} {321};
+#VARIABLE {Vitals[内力_max]} {654};
+#VARIABLE {Vitals[经验]} {9876};
+
+Expect {$Incident[Policy][emergency_quit][CAPTURE]} {BUFFER} {safety exit preserves full evidence};
+
+#NOP Recursive reporting is suppressed and counted in memory.;
+#VARIABLE {Incident[BUSY]} {1};
+IncidentRecord {system_error} {recursive event} {};
+Expect {$Incident[SUPPRESSED]} {1} {recursive incident counted};
+Expect {$Incident[LAST_SUPPRESSED_CAUSE]} {system_error} {recursive cause retained};
+#VARIABLE {Incident[BUSY]} {0};
+
+#NOP {LINE policy writes only the durable event record (program_termination; quit is TAIL since task 11-08-session-end-reason).};
+Expect {$Incident[Policy][quit][CAPTURE]} {TAIL} {a requested quit keeps the last lines as its context};
+IncidentRecord {program_termination} {clean quit} {};
+Expect {$Incident[LAST][CAUSE]} {program_termination} {clean quit cause};
+Expect {$Incident[LAST][CAPTURE]} {LINE} {clean quit policy};
+Expect {$Test[dumps]} {0} {line policy skips buffer};
+Expect {$Incident[LAST][EVENT_PATH]} {$Test[journal]} {event journal path};
+ij {get} {incident cause capture category summary room};
+Expect {$Test[ij][1]} {program_termination|LINE|session|clean quit|MISSING} {line event persisted without context fields};
+ExpectMissingFile {./.state/test/incident_logging/test_user/events.log} {no per-user events.log any more};
+
+#NOP The kill_attempt incident is recorded only while a task of GamePort[KILL_INCIDENT_TASKS] runs (pkg_log.tin, 1599c1f1).;
+#NOP The list is a port since task 10-09-oss-c1-decouple S12c: an adapter lists the tasks that fight.;
+#VARIABLE {GamePort[KILL_INCIDENT_TASKS]} {{fight}{1}};
+#VARIABLE {Events[KILL][FROM]} {passerby};
+#VARIABLE {Events[KILL][RAW]} {看起来passerby想杀死你！};
+#VARIABLE {Events[KILL][ATTEMPT]} {9};
+Expect {$Incident[LAST][CAUSE]} {program_termination} {kill attempt outside the fight task records no incident};
+Expect {$Incident[Threat][FROM]} {passerby} {kill attempt outside the fight task still marks the threat};
+
+#NOP Hook fanout records a kill attempt with runtime context.;
+#VARIABLE {Task[NAME]} {fight};
+#VARIABLE {Task[MODULE]} {task_fight};
+#VARIABLE {Events[KILL][FROM]} {attacker};
+#VARIABLE {Events[KILL][RAW]} {看起来attacker想杀死你！};
+#VARIABLE {Events[KILL][ATTEMPT]} {1};
+Expect {$Incident[LAST][CAUSE]} {kill_attempt} {kill hook cause};
+Expect {$Incident[LAST][CAPTURE]} {CONTEXT} {kill hook policy};
+Expect {$Incident[Threat][FROM]} {attacker} {kill hook correlation};
+Expect {$Test[dumps]} {0} {context policy skips buffer};
+ij {get} {incident cause sev room combat task task_state hp hp_max kin qi_max exp detail};
+Expect {$Test[ij][1]} {kill_attempt|WARN|test_room|1|task_fight|RUNNING|123|456|78|654|9876|from=attacker raw=看起来attacker想杀死你！} {context state persisted in the journal line};
+
+#NOP No KILL_INCIDENT_TASKS port: the fight task records no incident, the threat is still marked.;
+#UNVARIABLE {GamePort[KILL_INCIDENT_TASKS]};
+#VARIABLE {Incident[LAST][CAUSE]} {none};
+#VARIABLE {Events[KILL][FROM]} {nobody};
+#VARIABLE {Events[KILL][ATTEMPT]} {2};
+Expect {$Incident[LAST][CAUSE]|$Incident[Threat][FROM]} {none|nobody} {kill attempt without the port records no incident};
+#VARIABLE {GamePort[KILL_INCIDENT_TASKS]} {{fight}{1}};
+
+#NOP {The journal is rotated by logrotate (config/logrotate.conf.in): incident_files.sh never rotates events.log.};
+IncidentRecord {program_termination} {journal append check} {};
+ExpectMissingFile {./.state/test/incident_logging/test_user/events.1.log} {no self-rotation};
+ij {get} {incident summary};
+Expect {$Test[ij][1]} {journal append check} {journal receives the event};
+
+#NOP Explicit buffer_dump always captures even for a normally light cause.;
+buffer_dump {quit} {operator requested evidence};
+#VARIABLE {Test[first_path]} {$Incident[LAST][BUFFER_PATH]};
+#VARIABLE {Test[first_meta]} {$Incident[LAST][META_PATH]};
+#VARIABLE {Test[first_char]} {$Incident[LAST][CHAR_PATH]};
+#VARIABLE {Test[first_id]} {$Incident[LAST][ID]};
+Expect {$Incident[LAST][CAPTURE]} {BUFFER} {manual override policy};
+Expect {$Test[dumps]} {1} {manual override captures buffer};
+ij {get} {incident capture meta buffer detail};
+Expect {$Test[ij][1]} {BUFFER|$Test[first_meta]|$Test[first_path]|operator requested evidence} {journal line names the evidence files};
+ExpectFile {$Test[first_path]} {first buffer path prepared};
+ExpectFile {$Test[first_char]} {first char sidecar prepared};
+ExpectNonEmptyFile {$Test[first_path]} {first buffer contains captured evidence};
+
+buffer_dump {quit} {second capture in same second};
+#VARIABLE {Test[second_path]} {$Incident[LAST][BUFFER_PATH]};
+#IF {"$Test[first_id]" == "$Incident[LAST][ID]"} {
+    Fail {same second captures must have unique ids};
+};
+Expect {$Test[dumps]} {2} {second buffer captured};
+ExpectFile {$Test[second_path]} {second buffer path prepared};
+
+#NOP Retention removes the oldest full capture, metadata, and char sidecar.;
+buffer_dump {quit} {third retained capture};
+Expect {$Test[dumps]} {3} {third buffer captured};
+ExpectMissingFile {$Test[first_path]} {oldest buffer pruned};
+ExpectMissingFile {$Test[first_meta]} {oldest metadata pruned};
+ExpectMissingFile {$Test[first_char]} {oldest char sidecar pruned};
+ExpectFile {$Test[second_path]} {newer buffer retained};
+
+#NOP Missing profiles use a safe stable directory rather than a literal variable.;
+#UNVARIABLE {Profile};
+IncidentRecord {program_termination} {unknown profile} {};
+Expect {$Incident[LAST][EVENT_PATH]} {./.state/test/incident_logging/events/nouser.jsonl} {missing username fallback};
+#VARIABLE {Profile[username]} {../../unsafe};
+IncidentRecord {program_termination} {unsafe profile} {};
+Expect {$Incident[LAST][EVENT_PATH]} {./.state/test/incident_logging/events/nouser.jsonl} {unsafe username cannot affect path};
+#VARIABLE {Profile[username]} {test_user};
+
+#NOP Unknown causes downgrade to a contextual unclassified event.;
+IncidentRecord {not_registered} {unknown cause} {detail};
+Expect {$Incident[LAST][CAUSE]} {unclassified} {unknown cause fallback};
+Expect {$Incident[LAST][CAPTURE]} {CONTEXT} {unknown cause evidence policy};
+
+IncidentRecord {../../unsafe} {unsafe cause} {detail};
+Expect {$Incident[LAST][CAUSE]} {unclassified} {unsafe cause fallback};
+Expect {$Incident[LAST][CAPTURE]} {CONTEXT} {unsafe cause cannot affect paths};
+
+IncidentRecord {kill_attempt} {dynamic content safety} {raw=../../x;#VARIABLE {Test[injected]} {1}};
+Expect {&{Test[injected]}} {0} {dynamic detail cannot execute commands};
+Expect {$Incident[LAST][CAPTURE]} {CONTEXT} {dynamic detail remains contextual content};
+
+#NOP {TAIL keeps the last TAIL_LINES lines of the scrollback (byte-exact: #BUFFER WRITE, then incident_files.sh trim).};
+#ALIAS {_incident_dump_buffer} {
+    #MATH {Test[dumps]} {$Test[dumps] + 1};
+    #SYSTEM {seq 1 10 > %1};
+};
+#VARIABLE {Test[dumps_before_tail]} {$Test[dumps]};
+#VARIABLE {Incident[TAIL_LINES]} {3};
+IncidentRecord {travel_exception} {travel target unreachable} {from=a to=b};
+Expect {$Incident[LAST][RESULT]|$Incident[LAST][CAPTURE]|$Incident[LAST][BUFFER_PATH]} {OK|TAIL|} {travel exception is a TAIL capture};
+#SCRIPT {Test[tail]} {wc -l < "$Incident[LAST][TAIL_PATH]" | tr -d ' '; tail -n 1 "$Incident[LAST][TAIL_PATH]"};
+Expect {$Test[tail][1]|$Test[tail][2]} {3|10} {tail file holds the last TAIL_LINES lines};
+ij {get} {incident cause category capture tail room};
+Expect {$Test[ij][1]} {travel_exception|travel|TAIL|$Incident[LAST][TAIL_PATH]|test_room} {journal line names the tail file};
+#VARIABLE {Incident[TAIL_LINES]} {200};
+#ALIAS {_incident_dump_buffer} {
+    #MATH {Test[dumps]} {$Test[dumps] + 1};
+    #LINE LOG {%1} {test buffer content};
+};
+#VARIABLE {Test[dumps]} {$Test[dumps_before_tail]};
+
+#NOP {A base dir with a .. path segment is unsafe; dots inside a segment are not.};
+#FOREACH {..;../x;x/..;x/../y;./x/../y} {Test[base]} {
+    #VARIABLE {Incident[BASE_DIR]} {$Test[base]};
+    Expect {@IncidentBaseDirValid{}} {0} {traversal base $Test[base] rejected};
+};
+#FOREACH {./log/incidents;./.state/test/incident_logging;./a..b;./..a} {Test[base]} {
+    #VARIABLE {Incident[BASE_DIR]} {$Test[base]};
+    Expect {@IncidentBaseDirValid{}} {1} {safe base $Test[base] accepted};
+};
+#UNVARIABLE {Test[base]};
+
+#NOP {The base dir guard stops the record before SEQ, the helper script and its Warn.};
+#VARIABLE {Incident[BASE_DIR]} {./.state/test/incident_logging/sub/../escape};
+#VARIABLE {Test[seq]} {$Incident[SEQ]};
+TestStubLog {record};
+IncidentRecord {quit} {unsafe base} {};
+TestStubLog {silent};
+Expect {$Incident[LAST][RESULT]} {ERROR} {nested traversal rejected};
+#NOP {Match the Warn with #REGEXP: Expect cannot compare the script-path Warn, it quotes the cause.};
+#VARIABLE {Test[base_warn]} {0};
+#REGEXP {$Test[log][Warn][last]} {{^IncidentRecord: unsafe or empty incident base directory$}} {
+    #VARIABLE {Test[base_warn]} {1};
+};
+Expect {$Test[base_warn]} {1} {nested traversal stops at the base dir guard Warn};
+#UNVARIABLE {Test[base_warn]};
+Expect {$Incident[SEQ]} {$Test[seq]} {nested traversal leaves the sequence unchanged};
+ExpectMissingFile {./.state/test/incident_logging/escape/test_user/events.log} {nested traversal writes no event file};
+
+#VARIABLE {Incident[BASE_DIR]} {../unsafe-parent};
+IncidentRecord {quit} {unsafe base} {};
+Expect {$Incident[LAST][RESULT]} {ERROR} {parent traversal rejected};
+Expect {&{Incident[LAST][ID]}} {0} {failed record cannot expose stale id};
+#VARIABLE {Incident[BASE_DIR]} {./.state/test/incident_logging};
+
+incident_expect_death {planned_death} {not_numeric} {invalid ttl};
+#MATH {Test[ttl_delta]} {$Incident[ExpectedDeath][EXPIRES_AT] - $Test[epoch]};
+Expect {$Test[ttl_delta]} {120} {invalid expected death ttl defaults safely};
+incident_cancel_expected_death;
+
+#NOP {The pk branch marks the death for the fault package (task 10-29-fault-pk-death-no-repeat-halt): a stub Fault and};
+#NOP {fault_note_pk_death record each call in Test[pk_note]; the planned and unexpected branches never call it.};
+#VARIABLE {Fault} {{STAGE}{}};
+#VARIABLE {Test[pk_note]} {};
+#ALIAS {fault_note_pk_death} {#VARIABLE {Test[pk_note]} {$Test[pk_note]|%1}};
+
+#NOP A declared planned death produces one line and no full dump.;
+#UNVARIABLE {Incident[Threat]};
+incident_expect_death {planned_death} {120} {task=demo};
+_mortem_record;
+Expect {<$Test[pk_note]>} {<>} {planned death: no pk mark for the fault package};
+Expect {$Incident[LAST][CAUSE]} {planned_death} {planned death classification};
+Expect {$Incident[LAST][CAPTURE]} {LINE} {planned death evidence policy};
+Expect {$Test[dumps]} {3} {planned death skips buffer};
+Expect {&{Incident[ExpectedDeath]}} {0} {planned intent consumed};
+
+#NOP Default cause (empty) uses planned_death; custom registered planned_* causes also work.;
+#VARIABLE {Incident[Policy][planned_demo_death][SEVERITY]} {INFO};
+#VARIABLE {Incident[Policy][planned_demo_death][CAPTURE]} {LINE};
+#VARIABLE {Incident[Policy][planned_demo_death][CATEGORY]} {death};
+incident_expect_death {planned_demo_death} {120} {task=demo};
+_mortem_record;
+Expect {$Incident[LAST][CAUSE]} {planned_demo_death} {registered custom planned_* cause classification};
+Expect {$Incident[LAST][CAPTURE]} {LINE} {registered custom planned_* cause policy};
+#UNVARIABLE {Incident[Policy][planned_demo_death]};
+
+#NOP Any unplanned death receives a full post mortem dump.;
+_mortem_record;
+Expect {$Incident[LAST][CAUSE]} {unexpected_death} {unexpected death classification};
+Expect {<$Test[pk_note]>} {<>} {unexpected death: no pk mark for the fault package};
+Expect {$Incident[LAST][CAPTURE]} {BUFFER} {unexpected death evidence policy};
+Expect {$Test[dumps]} {4} {unexpected death captures buffer};
+
+#NOP A recent player threat outranks even a planned death declaration.;
+incident_expect_death {planned_death} {120} {task=demo};
+#VARIABLE {Incident[Threat][AT]} {$Test[epoch]};
+#VARIABLE {Incident[Threat][FROM]} {attacker};
+#VARIABLE {Incident[Threat][RAW]} {kill attacker};
+_mortem_record;
+Expect {$Incident[LAST][CAUSE]} {pk_death} {PK death classification};
+Expect {$Test[pk_note]} {|attacker} {PK death: the fault package is told the attacker once};
+Expect {$Incident[LAST][CAPTURE]} {BUFFER} {PK death evidence policy};
+Expect {$Test[dumps]} {5} {PK death captures buffer};
+Expect {&{Incident[Threat]}} {0} {threat correlation consumed};
+
+#NOP System errors are contextual rather than full buffer captures.;
+#VARIABLE {Events[SYSTEM][ERROR][NAME]} {s1};
+#VARIABLE {Events[SYSTEM][ERROR][OPERATION]} {receive};
+#VARIABLE {Events[SYSTEM][ERROR][CODE]} {61};
+#VARIABLE {Events[SYSTEM][ERROR][MESSAGE]} {connection refused};
+#VARIABLE {Events[SYSTEM][ERROR][SEQ]} {1};
+Expect {$Incident[LAST][CAUSE]} {system_error} {system error hook cause};
+Expect {$Incident[LAST][CAPTURE]} {CONTEXT} {system error evidence policy};
+Expect {$Test[dumps]} {5} {system error skips buffer};
+
+#NOP Missing files and routine termination are one line facts.;
+#VARIABLE {Events[SYSTEM][FILE_NOT_FOUND][FILE_NAME]} {missing.tin};
+#VARIABLE {Events[SYSTEM][FILE_NOT_FOUND][ERROR]} {not found};
+#VARIABLE {Events[SYSTEM][FILE_NOT_FOUND][SEQ]} {1};
+Expect {$Incident[LAST][CAUSE]} {file_not_found} {read error hook cause};
+Expect {$Incident[LAST][CAPTURE]} {LINE} {read error evidence policy};
+Expect {$Test[dumps]} {5} {read error skips buffer};
+
+#NOP A TinTin crash receives full evidence through the system hook.;
+#VARIABLE {Events[SYSTEM][CRASH][NAME]} {s1};
+#VARIABLE {Events[SYSTEM][CRASH][OPERATION]} {receive};
+#VARIABLE {Events[SYSTEM][CRASH][CODE]} {99};
+#VARIABLE {Events[SYSTEM][CRASH][MESSAGE]} {fatal};
+#VARIABLE {Events[SYSTEM][CRASH][SEQ]} {1};
+Expect {$Incident[LAST][CAUSE]} {system_crash} {system crash hook cause};
+Expect {$Incident[LAST][CAPTURE]} {BUFFER} {system crash evidence policy};
+Expect {$Test[dumps]} {6} {system crash captures buffer};
+
+#VARIABLE {Events[PROGRAM][TERMINATION]} {1};
+Expect {$Incident[LAST][CAUSE]} {program_termination} {termination hook cause};
+Expect {$Incident[LAST][CAPTURE]} {LINE} {termination evidence policy};
+Expect {$Test[dumps]} {6} {termination skips buffer};
+
+#NOP Exercise the real un-stubbed _incident_dump_buffer, Char sidecar, and incident_write_state.;
+#CLASS {logging} {READ} {./pkg/pkg_logging.tin};
+#FUNCTION {Epoch} {
+    #MATH {Test[epoch]} {$Test[epoch] + 1};
+    #RETURN {$Test[epoch]};
+};
+#FUNCTION {MicroEpoch} {
+    #MATH {Test[micro]} {$Test[micro] + 1};
+    #RETURN {$Test[micro]};
+};
+
+#NOP Seed a large Char[Skills] table (50 entries -> >250 lines if dumped into scrollback).;
+#LOOP {1} {50} {Test[sk]} {
+    #VARIABLE {Char[Skills][skill_$Test[sk]][level]} {$Test[sk]};
+    #VARIABLE {Char[Skills][skill_$Test[sk]][exp]} {5000};
+};
+#UNVARIABLE {Test[sk]};
+
+#NOP Write 25 genuine scrollback lines before capturing TAIL and BUFFER.;
+#LOOP {1} {25} {Test[li]} {
+    #SHOWME {incident_tail_probe_line_$Test[li]};
+};
+#UNVARIABLE {Test[li]};
+
+#NOP Real _incident_dump_buffer emits zero terminal output (PACKET PATCH hold-gate safe).;
+#VARIABLE {Incident[TAIL_LINES]} {20};
+#UNVARIABLE {Test[cap]};
+#LINE CAPTURE {Test[cap]} {IncidentRecord {travel_exception} {verify real tail preserves scrollback} {}};
+Expect {$Incident[LAST][RESULT]} {OK} {real tail capture succeeds};
+Expect {&{Test[cap][]}} {0} {real tail capture emits zero raw scrollback lines};
+ExpectNonEmptyFile {$Incident[LAST][TAIL_PATH]} {real tail contains scrollback};
+#SCRIPT {Test[tail_chk]} {python3 -I -c 'import os,stat,sys; p=sys.argv[1]; m=stat.S_IMODE(os.stat(p).st_mode); dm=stat.S_IMODE(os.stat(os.path.dirname(p)).st_mode); txt=open(p,encoding="utf-8",errors="replace").read(); ok=(m==0o600 and dm==0o700 and "incident_tail_probe_line_25" in txt and "incident_tail_probe_line_10" in txt and "skill_50" not in txt and "#VARIABLE {Char}" not in txt); print("OK" if ok else f"m={oct(m)} dm={oct(dm)} len={len(txt)}")' "$Incident[LAST][TAIL_PATH]"};
+Expect {$Test[tail_chk][1]} {OK} {real tail keeps genuine scrollback (0600/0700) without Char dump bloat};
+#UNVARIABLE {Test[tail_chk]};
+
+#NOP {W2-3: TAIL per-category retention prunes oldest *.tail.log to buffer_keep (2).};
+#VARIABLE {Test[tail_1]} {$Incident[LAST][TAIL_PATH]};
+IncidentRecord {travel_exception} {tail cap second} {};
+#VARIABLE {Test[tail_2]} {$Incident[LAST][TAIL_PATH]};
+IncidentRecord {travel_exception} {tail cap third} {};
+#VARIABLE {Test[tail_3]} {$Incident[LAST][TAIL_PATH]};
+ExpectMissingFile {$Test[tail_1]} {oldest TAIL pruned once category exceeds tail_keep};
+ExpectFile {$Test[tail_2]} {second-newest TAIL retained};
+ExpectFile {$Test[tail_3]} {newest TAIL retained};
+#VARIABLE {Incident[TAIL_LINES]} {200};
+
+buffer_dump {emergency_quit} {verify real buffer writer and char sidecar};
+Expect {$Incident[LAST][RESULT]} {OK} {real buffer capture succeeds};
+ExpectNonEmptyFile {$Incident[LAST][BUFFER_PATH]} {real buffer contains scrollback};
+ExpectNonEmptyFile {$Incident[LAST][CHAR_PATH]} {real buffer writes lossless Char sidecar};
+#SCRIPT {Test[buf_chk]} {python3 -I -c 'import os,stat,sys; bp,mp,cp=sys.argv[1:4]; modes=[stat.S_IMODE(os.stat(x).st_mode) for x in (bp,mp,cp)]; btxt=open(bp,encoding="utf-8",errors="replace").read(); ctxt=open(cp,encoding="utf-8",errors="replace").read(); ok=(modes==[0o600,0o600,0o600] and "incident_tail_probe_line_25" in btxt and "skill_50" not in btxt and "skill_50" in ctxt); print("OK" if ok else f"modes={[oct(m) for m in modes]}")' "$Incident[LAST][BUFFER_PATH]" "$Incident[LAST][META_PATH]" "$Incident[LAST][CHAR_PATH]"};
+Expect {$Test[buf_chk][1]} {OK} {real buffer keeps clean scrollback, writes Char to 0600 sidecar};
+#UNVARIABLE {Test[buf_chk]};
+
+#NOP Safety-quit incident_write_state writes 0600 curated state in 0700 dir with zero credentials.;
+#VARIABLE {Profile[password]} {SynthStatePw99!}; #NOP {oss-scan: synthetic};
+#VARIABLE {Proxy} {{HOST}{127.0.0.1}{PORT}{1080}{USERNAME}{proxy_u1}{PASSWORD}{SynthProxyPw88!}}; #NOP {oss-scan: synthetic};
+#VARIABLE {Broker[PROXY]} {socks5://proxy_u1:SynthProxyPw88!@127.0.0.1:1080}; #NOP {oss-scan: synthetic};
+#VARIABLE {Test[state_path]} {@IncidentStatePath{}};
+ExpectFile {$Test[state_path]} {state path pre-created};
+#IF {"$Test[state_path]" === ""} {
+    Fail {IncidentStatePath returned empty for valid base dir};
+};
+incident_write_state {$Test[state_path]};
+ExpectNonEmptyFile {$Test[state_path]} {state snapshot written};
+#SCRIPT {Test[st_chk]} {python3 -I -c 'import os,stat,sys; p=sys.argv[1]; m=stat.S_IMODE(os.stat(p).st_mode); dm=stat.S_IMODE(os.stat(os.path.dirname(p)).st_mode); rm=stat.S_IMODE(os.stat(os.path.dirname(os.path.dirname(p))).st_mode); txt=open(p,encoding="utf-8",errors="replace").read(); ok=(m==0o600 and dm==0o700 and rm==0o700 and "test_room" in txt and "skill_50" in txt and "SynthStatePw99!" not in txt and "SynthProxyPw88!" not in txt and "proxy_u1" not in txt); print("OK" if ok else f"m={oct(m)} dm={oct(dm)} rm={oct(rm)}")' "$Test[state_path]"};
+Expect {$Test[st_chk][1]} {OK} {incident_write_state writes 0600/0700 curated state with zero secrets};
+#UNVARIABLE {Test[st_chk]};
+#UNVARIABLE {Profile[password]};
+#UNVARIABLE {Proxy};
+#UNVARIABLE {Broker[PROXY]};
+
+#NOP Unsafe Incident[BASE_DIR] fails closed for IncidentStatePath (empty path, no fallback write).;
+#VARIABLE {Incident[BASE_DIR]} {./.state/test/incident_logging/../escape};
+Expect {@IncidentStatePath{}} {} {traversal base dir returns empty state path};
+#VARIABLE {Incident[BASE_DIR]} {./.state/test/incident_logging};
+
+#NOP incident_files.sh trim refuses pre-planted .tmp symlinks and leading-hyphen paths.;
+#SYSTEM {mkdir -p ./.state/test/incident_logging/sym && printf 'line1\nline2\n' > ./.state/test/incident_logging/sym/a.tail.log && printf 'KEEP\n' > ./.state/test/incident_logging/sym/victim.txt && ln -sf victim.txt ./.state/test/incident_logging/sym/a.tail.log.tmp};
+#SCRIPT {Test[trim_sym]} {bash ./scripts/incident_files.sh trim ./.state/test/incident_logging/sym/a.tail.log 1 || true};
+#VARIABLE {Test[trim_sym_err]} {0};
+#REGEXP {$Test[trim_sym][1]} {{^ERROR }} {#VARIABLE {Test[trim_sym_err]} {1};};
+Expect {$Test[trim_sym_err]} {1} {trim refuses symlinked .tmp target};
+ExpectFileContains {./.state/test/incident_logging/sym/victim.txt} {KEEP} {symlink victim left untouched};
+#SCRIPT {Test[trim_dash]} {bash ./scripts/incident_files.sh trim -bad.tail.log 1 || true};
+#VARIABLE {Test[trim_dash_err]} {0};
+#REGEXP {$Test[trim_dash][1]} {{^ERROR }} {#VARIABLE {Test[trim_dash_err]} {1};};
+Expect {$Test[trim_dash_err]} {1} {trim refuses leading-hyphen tail path};
+#UNVARIABLE {Test[trim_sym]};
+#UNVARIABLE {Test[trim_sym_err]};
+#UNVARIABLE {Test[trim_dash]};
+#UNVARIABLE {Test[trim_dash_err]};
+
+#NOP An empty or missing buffer is not reported as a successful capture.;
+#ALIAS {_incident_dump_buffer} {
+    #LOCAL ignored {%1};
+    #MATH {Test[dumps]} {$Test[dumps] + 1};
+};
+buffer_dump {emergency_quit} {simulate failed buffer write};
+Expect {$Incident[LAST][RESULT]} {ERROR} {empty buffer capture fails};
+Expect {&{Incident[LAST][ID]}} {0} {failed buffer cannot expose a successful id};
+ij {get} {incident summary detail error};
+Expect {$Test[ij][1]} {manual buffer capture|simulate failed buffer write|buffer_empty} {a failed capture still leaves its journal line};
+
+#NOP {Every journal line is strict JSON.};
+ij {valid};
+#VARIABLE {Test[valid]} {0};
+#REGEXP {$Test[ij][1]} {{^OK [0-9]+$}} {#VARIABLE {Test[valid]} {1};};
+Expect {$Test[valid]} {1} {journal is strict JSON lines: $Test[ij][1]};
+
+#NOP {Without the fault package (no Fault) a pk death calls nothing: no unknown alias reaches the MUD.};
+#UNVARIABLE {Fault};
+#VARIABLE {Test[pk_note]} {};
+#VARIABLE {Incident[Threat][AT]} {$Test[epoch]};
+#VARIABLE {Incident[Threat][FROM]} {attacker};
+#VARIABLE {Incident[Threat][RAW]} {kill attacker};
+_mortem_record;
+Expect {$Incident[LAST][CAUSE]|<$Test[pk_note]>} {pk_death|<>} {PK death without the fault package: no call};
+
+TestEnd;
+
+#SYSTEM {rm -rf ./.state/test/incident_logging};
+#END {\};

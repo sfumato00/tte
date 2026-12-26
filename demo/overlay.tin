@@ -1,0 +1,100 @@
+#NOP {Demo overlay: the game adapter of a fictional toy town (玩具镇). core/core.tin READs this file once, as the};
+#NOP {resident class overlay, after every engine module (Config[OVERLAY]). Everything here belongs to class overlay, so};
+#NOP {no task load or engine re-READ resets it. A real adapter keeps the same shape, usually split into files it #READs:};
+#NOP {the server charset, the server-text #ACTIONs that publish Events, the GamePort table, the game ports, OverlayLoaded.};
+
+#NOP {The demo server speaks UTF-8 (config.tin sets the charset of the engine's default game; this overrides it).};
+#CONFIG {CHARSET} {UTF-8};
+
+#NOP {── server text → Events (an #ACTION only publishes Events[...]; hooks and state handlers react) ──};
+
+#NOP {Login: the server asks for the name; the [session] hook answers with Profile[username] and Profile[password].};
+#ACTION {^Login:} {
+    #VARIABLE {Events[SESSION][LOGIN]} {1};
+} {1};
+
+#NOP {The welcome after a good password: the session is ready (Session[READY], pkg/pkg_session.tin).};
+#ACTION {^你推开小木门，走进了玩具镇。$} {
+    #VARIABLE {Events[SESSION][LOGIN_COMPLETE]} {@Epoch{}};
+} {1};
+
+#NOP {The prompt ends every answer: it disarms the prompt watchdog (pkg/pkg_session.tin).};
+#ACTION {^>} {
+    #VARIABLE {Events[SYSTEM][PROMPT]} {1};
+} {1};
+
+#NOP {The server refuses a command sent too fast: the command engine closes its gate and probes (GamePort[BUSY_PROBE]).};
+#ACTION {^广播喇叭：慢点儿说，镇长记不过来啦。$} {
+    #VARIABLE {Events[SYSTEM][THROTTLE]} {1};
+};
+
+#NOP {The answer to GamePort[BUSY_PROBE]: the server accepts commands again, so the gate reopens.};
+#ACTION {^你低头看看自己：发条满满，随时可以出发。$} {
+    #VARIABLE {Events[SYSTEM][THROTTLE_PROBE_ANSWER]} {1};
+};
+
+#NOP {The answer to the demo task's command (tasks/task_demo.tin): a counter, so a task compares it with the value};
+#NOP {it saw when it sent the command and an earlier answer never completes a later task.};
+#VARIABLE {Events[DEMO][WOUND]} {0};
+#ACTION {^你给发条小熊上紧发条，它摇摇摆摆地走了三步。$} {
+    #MATH {Events[DEMO][WOUND]} {$Events[DEMO][WOUND] + 1};
+};
+
+#NOP {── game command ports (docs/task-workflow.md "Busy probe port") ──};
+#NOP {BUSY_PROBE: a harmless command the server always answers; the answer above reopens the throttle gate. The other};
+#NOP {ports stay unset: no KEEPALIVE (an empty queue sends nothing), no LOGIN_PREFIX (the name is the first answer),};
+#NOP {no LOGIN_MODULE (nothing is loaded at login), no SURRENDER / REFRESH_PROBE / BUSY_NUDGE (no fights, no EVENT tasks).};
+#VARIABLE {GamePort} {
+    {BUSY_PROBE} {status}
+};
+
+#NOP {── game ports (docs/task-workflow.md "Game ports"): no-op stubs ──};
+#NOP {The toy town has no map, so nothing walks. core/core.tin checks that all nine are defined. Semantics of the stubs:};
+#NOP {@Travel{} 0 refuses every walk (a callback logs its Error and is dropped); @IsRoomEqualToCurrentRoom{} 0: no room};
+#NOP {is ever current, so a task with Task[ROOM] cannot reach it and ends ABORT (demo tasks set no Task[ROOM]);};
+#NOP {@LocNeedsProbe{} 0 and @TravelStopping{} 0: nothing to probe or stop. Travel[started] is never 1, so the engine};
+#NOP {never calls travel_stop / travel_abort / travel_unload / loc_probe; they are #NOP. travel_ensure has nothing to load.};
+#ALIAS {travel_ensure} {
+    #NOP {No walker to load.};
+};
+#ALIAS {travel_abort} {
+    #NOP {No walk to abort.};
+};
+#ALIAS {travel_stop} {
+    #NOP {No walk to stop.};
+};
+#ALIAS {travel_unload} {
+    #NOP {No walk state to drop.};
+};
+#ALIAS {loc_probe} {
+    #NOP {No room to locate.};
+};
+#FUNCTION {Travel} {
+    #RETURN {0};
+};
+#FUNCTION {TravelStopping} {
+    #RETURN {0};
+};
+#NOP {@TravelTransit{} 0: no walk, so no room is passed in transit (no pipelined walker).};
+#FUNCTION {TravelTransit} {
+    #RETURN {0};
+};
+#NOP {@TravelBanUntil{from;to} 0: no edge bans, so no route is ever cut by one.};
+#FUNCTION {TravelBanUntil} {
+    #RETURN {0};
+};
+#FUNCTION {IsRoomEqualToCurrentRoom} {
+    #RETURN {0};
+};
+#FUNCTION {LocNeedsProbe} {
+    #RETURN {0};
+};
+#NOP {No room to place: a drain's cold-start hint is dropped (pkg/pkg_drain.tin).};
+#ALIAS {drain_hint_pin} {#NOP};
+#NOP {No room to tell: a drain always stops the work first (pkg/pkg_drain.tin).};
+#FUNCTION {DrainRoom} {
+    #RETURN {{KIND}{NONE}{NODE}{}{WALK}{0}};
+};
+
+#NOP {Last line: core/core.tin reports a missing or truncated overlay when this is unset.};
+#VARIABLE {OverlayLoaded} {1};

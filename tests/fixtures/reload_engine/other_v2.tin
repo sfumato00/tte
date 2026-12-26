@@ -1,0 +1,3 @@
+#NOP {reload_engine fixture rl_other v2: rl_moved now lives here.};
+#ALIAS {rl_other} {#NOP};
+#ALIAS {rl_moved} {#VARIABLE {RlPing} {moved_v2}};

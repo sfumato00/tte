@@ -1,0 +1,503 @@
+#NOP {Preempt / resume API (task 10-23-fh-preempt-api, C4 of 10-21-framework-hardening). A preempter (a module that};
+#NOP {needs the character for its own job, an orchestrator) stops the current work, waits until that generation is torn down and the};
+#NOP {character stands still (Events[TASK][CLEAN]), runs its own job, then restarts what it stopped. It never reads};
+#NOP {another module's private state (lint R018): it asks @TaskPreemptRefusal{}; a module declares why it cannot be};
+#NOP {stopped now with @TaskPreemptBlocker{} (tasks/abstract/task_base.tin, default empty). Contract and flows:};
+#NOP {docs/task-workflow.md "Preempt and resume".};
+#NOP {Resident (core/core.tin, TASK_KEEP_CLASSES): _task_load KILLs and re-reads class task on every load, so the};
+#NOP {hold and its delays (delay_preempt_clean, delay_preempt_resume, both created in class preempt_rt) live here.};
+#NOP {Preempt: one holder at a time. OWNER / REASON / ON_CLEAN / ON_ABANDON of the holder; STAGE '' (none), TEARDOWN};
+#NOP {(waiting for GEN's end), CLEAN (on_clean ran) or a holder stage (preempt_stage); SINCE / TTL: the stage is stale};
+#NOP {once older than TTL and the holder's own task (OWN_GEN, task_preempt_run) is not live; GEN the generation it};
+#NOP {stopped ('' when idle); RESULT that generation's end result; CLEAN_AT the end time (walk wait); RESUME the record};
+#NOP {of the hold; RESUME_PENDING / FALLBACK belong to an armed delay_preempt_resume; FORCED 1 for a hold taken by};
+#NOP {_task_preempt_force (a fault, C5). Public read-only: OWNER, STAGE, OWN_GEN; RESUME for the holder itself (the};
+#NOP {fault package stamps what it resumes and leaves it to a reconnect).};
+
+#IF {&{Preempt} == 0} {
+    state_init {Preempt} {
+        {OWNER} {} {REASON} {} {STAGE} {} {SINCE} {0} {TTL} {300} {GEN} {} {OWN_GEN} {} {RESULT} {}
+        {RESUME} {} {RESUME_PENDING} {} {FALLBACK} {} {ON_CLEAN} {} {ON_ABANDON} {} {CLEAN_AT} {0} {FORCED} {}
+    };
+};
+#IF {&{PreemptSeq} == 0} {
+    state_init {PreemptSeq} {0};
+};
+#NOP {Default stage TTL: a preempter's usual claim lease (300 s). A stage that waits longer passes its own.};
+#VARIABLE {PREEMPT_TTL_DEFAULT} {300};
+
+#NOP {@_TaskPreemptStale{}: 1 when the hold's stage is older than its TTL, unless the holder's own task still runs};
+#NOP {(the teardown deadline ends a stuck one first).};
+#FUNCTION {_TaskPreemptStale} {
+    #IF {"$Preempt[OWNER]" == ""} {
+        #RETURN {0};
+    };
+    #IF {"$Preempt[OWN_GEN]" != "" && &{Task[MODULE]} && "$Task[GEN]" === "$Preempt[OWN_GEN]"} {
+        #RETURN {0};
+    };
+    #LOCAL {age} {0};
+    #MATH {age} {@Epoch{} - $Preempt[SINCE]};
+    #IF {$age >= $Preempt[TTL]} {
+        #RETURN {1};
+    };
+    #RETURN {0};
+};
+
+#NOP {@TaskPreemptRefusal{owner}: '' when task_preempt {owner} would go on, else its refusal code (the};
+#NOP {fleet refusal vocabulary). HALTED the session is halted (@FaultHalted{}, pkg/pkg_fault.tin, task};
+#NOP {10-24-fault-halt-across-reconnect E10; first); HELD a live hold; FOREIGN_CHECK another owner's combat / busy check (a waiter the forced end does not reclaim); FOREIGN_WALK};
+#NOP {a walk or callback with no live task (a module's own walk, go); BLOCKED:<code> the live module's @TaskPreemptBlocker{}.};
+#NOP {Pure: reads only, so a fleet request handler can answer before it stops anything (C6 contract).};
+#FUNCTION {TaskPreemptRefusal} {
+    #IF {"@FaultHalted{}" == "1"} {
+        #RETURN {HALTED};
+    };
+    #NOP {DRAINING: a pre-restart drain (pkg/pkg_drain.tin) holds the work; the drain itself is not refused by its latch.};
+    #IF {"@DrainLatched{}" == "1" && "%1" !== "drain"} {
+        #RETURN {DRAINING};
+    };
+    #IF {"$Preempt[OWNER]" != "" && @_TaskPreemptStale{} == 0} {
+        #RETURN {HELD};
+    };
+    #NOP {The live task's own gate (T<gen>) and the pause of its walk (W<walk>) are reclaimed by the forced end; any};
+    #NOP {other waiter of the shared check is foreign (task 10-25-fh-combat-gate).};
+    #IF {&{CombatBusyCheck[OWNER]} && "$CombatBusyCheck[OWNER]" != ""} {
+        #LOCAL {cbc_owners} {$CombatBusyCheck[OWNER]};
+        #LIST {cbc_owners} {EXPLODE} {;};
+        #LOCAL {cbc_own} {};
+        #FOREACH {$cbc_owners[%*]} {cbc_own} {
+            #IF {"$cbc_own" === "%1"} {
+                #CONTINUE;
+            };
+            #IF {&{Task[MODULE]} && "$Task[GEN]" != "" && "$cbc_own" === "T$Task[GEN]"} {
+                #CONTINUE;
+            };
+            #IF {&{Task[MODULE]} && "$Task[GEN]" != "" && "$cbc_own" === "W$Travel[WALK]" && "$Travel[GEN]" === "$Task[GEN]"} {
+                #CONTINUE;
+            };
+            #RETURN {FOREIGN_CHECK};
+        };
+    };
+    #IF {&{Task[MODULE]} == 0} {
+        #IF {"$Travel[started]" == "1" || &{Callback[ON_ARRIVE]}} {
+            #RETURN {FOREIGN_WALK};
+        };
+        #RETURN {};
+    };
+    #LOCAL {code} {@TaskPreemptBlocker{}};
+    #IF {"$code" != ""} {
+        #RETURN {BLOCKED:$code};
+    };
+    #RETURN {};
+};
+
+#NOP {task_preempt_reap: drop a stale hold. The old holder hears on_abandon {STALE}; its resume record stays (D18:};
+#NOP {the next preempt carries it on). A preempter calls it before its claim, task_preempt before its query.};
+#ALIAS {task_preempt_reap} {
+    #IF {"$Preempt[OWNER]" == "" || @_TaskPreemptStale{} == 0} {
+        #RETURN;
+    };
+    #LOCAL {owner} {$Preempt[OWNER]};
+    #LOCAL {abandon} {$Preempt[ON_ABANDON]};
+    #LOCAL {kept} {$Preempt[RESUME]};
+    #LOCAL {age} {0};
+    #MATH {age} {@Epoch{} - $Preempt[SINCE]};
+    Warn {[preempt] $owner 停在 $Preempt[STAGE] 已 $age 秒，作废。};
+    task_preempt_release {$owner};
+    #VARIABLE {Preempt[RESUME]} {$kept};
+    #IF {"$abandon" != ""} {
+        $abandon {STALE};
+    };
+};
+
+#NOP {task_preempt_refused {owner} {code}: a refusal was answered (task_preempt's own, or a consumer that answered from};
+#NOP {@TaskPreemptRefusal{}). A live module that blocked gets Task[PREEMPT_HURRY] = owner: it dies with the task, and};
+#NOP {the module reads it at its own decision points (e.g. take the shortest walk; B2a).};
+#ALIAS {task_preempt_refused} {
+    Debug {[preempt] %1 的抢占被拒绝：%2};
+    #IF {"%2" == "BLOCKED:%*" && &{Task[MODULE]}} {
+        #IF {"$Task[PREEMPT_HURRY]" == ""} {
+            Info {[preempt] $Task[NAME] 拒绝了 %1（%2），请它尽快结束。};
+        };
+        #VARIABLE {Task[PREEMPT_HURRY]} {%1};
+    };
+};
+
+#NOP {task_preempt {owner} {reason} {on_clean} {on_refused} {on_abandon}: stop the current work for owner. Refused: nothing};
+#NOP {stops, on_refused {code} runs. Otherwise owner holds: the resume record is taken (mi FILE > mi NAME > plan NAME >};
+#NOP {task SPEC of a live task not already ending > a pending resume this preempt cancels > the record a reap kept),};
+#NOP {the live task is latched PREEMPTED (reason = owner) before the selectors are suspended (mission_unload, not mi off:};
+#NOP {its task off would only add a second end request; plan_stop), and one synchronous pump runs the first teardown};
+#NOP {pass at once (CE withdraw, callback cancel, task_teardown, the generation's walk stopped at its edge end). The};
+#NOP {[preempt] subscriber below arms CLEAN when that generation ends; with no live task CLEAN comes 0.1 s later.};
+#NOP {on_clean / on_refused / on_abandon are alias names (arguments appended).};
+#ALIAS {task_preempt} {
+    #LOCAL {owner} {%1};
+    #LOCAL {reason} {%2};
+    #IF {"$owner" == ""} {
+        Error {[preempt] task_preempt 缺少 owner。};
+        #RETURN;
+    };
+    task_preempt_reap;
+    #LOCAL {code} {@TaskPreemptRefusal{$owner}};
+    #IF {"$code" != ""} {
+        task_preempt_refused {$owner} {$code};
+        #IF {"%4" != ""} {
+            %4 {$code};
+        };
+        #RETURN;
+    };
+
+    #NOP {A resume the last holder armed is cancelled; its record is not lost (it becomes this one's, D18).};
+    #LOCAL {pending} {$Preempt[RESUME_PENDING]};
+    #LINE QUIET {#UNDELAY {delay_preempt_resume}};
+    #VARIABLE {Preempt[RESUME_PENDING]} {};
+    #VARIABLE {Preempt[FALLBACK]} {};
+    #LOCAL {rec} {};
+    #LOCAL {live} {0};
+    #IF {&{Task[MODULE]}} {
+        #LOCAL {live} {1};
+    };
+    #IF {&{Mission[FILE]} && "$Mission[FILE]" != ""} {
+        #LOCAL {rec} {mi $Mission[FILE]};
+    };
+    #ELSEIF {&{Mission[NAME]} && "$Mission[NAME]" != ""} {
+        #LOCAL {rec} {mi $Mission[NAME]};
+    };
+    #ELSEIF {&{Plan[NAME]} && "$Plan[NAME]" != ""} {
+        #LOCAL {rec} {plan $Plan[NAME]};
+    };
+    #IF {"$rec" == "" && $live} {
+        #NOP {A task already ending is not resurrected.};
+        #IF {@TaskEnding{} == 0 && "$Task[SPEC]" != ""} {
+            #LOCAL {rec} {task $Task[SPEC]};
+        };
+    };
+    #IF {"$rec" == ""} {
+        #IF {"$pending" != ""} {
+            #LOCAL {rec} {$pending};
+        } {
+            #LOCAL {rec} {$Preempt[RESUME]};
+        };
+    };
+
+    #VARIABLE {Preempt[OWNER]} {$owner};
+    #VARIABLE {Preempt[REASON]} {$reason};
+    #VARIABLE {Preempt[ON_CLEAN]} {%3};
+    #VARIABLE {Preempt[ON_ABANDON]} {%5};
+    #VARIABLE {Preempt[FORCED]} {};
+    #VARIABLE {Preempt[TTL]} {$PREEMPT_TTL_DEFAULT};
+    #VARIABLE {Preempt[OWN_GEN]} {};
+    #VARIABLE {Preempt[RESULT]} {};
+    #VARIABLE {Preempt[RESUME]} {$rec};
+    #VARIABLE {Preempt[SINCE]} {@Epoch{}};
+    #VARIABLE {Preempt[CLEAN_AT]} {@Epoch{}};
+    #VARIABLE {Preempt[STAGE]} {TEARDOWN};
+    #IF {$live} {
+        #VARIABLE {Preempt[GEN]} {$Task[GEN]};
+    } {
+        #VARIABLE {Preempt[GEN]} {};
+    };
+    #IF {"$rec" == ""} {
+        Info {[preempt] $owner（$reason）抢占：停下当前工作，之后无可恢复。};
+    } {
+        Info {[preempt] $owner（$reason）抢占：停下当前工作，之后恢复：$rec};
+    };
+
+    #NOP {The hold is written first: a teardown that completes inside the pump below publishes its end now.};
+    #IF {$live} {
+        _task_end {PREEMPTED} {$owner};
+    };
+    #LINE QUIET {#UNDELAY {delay_mission_new_round}};
+    #IF {&{Mission[NAME]}} {
+        mission_unload;
+    };
+    #IF {&{Plan[NAME]}} {
+        plan_stop;
+    };
+    #IF {$live} {
+        _task_pump {PREEMPT};
+        #RETURN;
+    };
+    #CLASS {preempt_rt} {ASSIGN} {
+        #LINE QUIET {#UNDELAY {delay_preempt_clean}};
+        #DELAY {delay_preempt_clean} {_task_preempt_clean} {0.1};
+    };
+};
+
+#NOP {_task_preempt_force {owner} {result} {reason} {on_clean} (task 10-23-fh-fault-tolerance E3, C5): a fault stops};
+#NOP {the current work; nothing can refuse it (a ghost cannot fight or carry), so no refusal or blocker is asked. A holder};
+#NOP {other than owner is abandoned first: Warn, release, its on_abandon {result}; its record is carried on (D18), its own};
+#NOP {job (OWN_GEN) is never the record. owner already holding (the fault re-entering from its own stage, fault_halt):};
+#NOP {the hold and its record stay, REASON / ON_CLEAN change and it waits for CLEAN again. Then as task_preempt: a live};
+#NOP {task is latched <result> <reason> before the selectors are suspended, and one synchronous _task_pump {FAULT} tears};
+#NOP {it down (DEAD / DISCONNECTED skip the module wait and hard-stop its walk, pkg/pkg_task.tin); a walk left with no};
+#NOP {live task is aborted too (travel_abort {<result>}); idle: CLEAN 0.1 s later. FORCED marks the hold, so the [preempt]};
+#NOP {subscriber below gives CLEAN for its DEAD / DISCONNECTED end. TTL 600 s (C5 D3: two 120 s revives and the settle).};
+#ALIAS {_task_preempt_force} {
+    #LOCAL {owner} {%1};
+    #LOCAL {res} {%2};
+    #LOCAL {reason} {%3};
+    #LOCAL {live} {0};
+    #IF {&{Task[MODULE]}} {
+        #LOCAL {live} {1};
+    };
+    #IF {"$Preempt[OWNER]" !== "$owner"} {
+        #LOCAL {kept} {$Preempt[RESUME]};
+        #LOCAL {own_gen} {};
+        #IF {"$Preempt[OWNER]" != ""} {
+            #LOCAL {old} {$Preempt[OWNER]};
+            #LOCAL {abandon} {$Preempt[ON_ABANDON]};
+            #LOCAL {own_gen} {$Preempt[OWN_GEN]};
+            Warn {[preempt] $owner（$res）强制停下 $old（$Preempt[STAGE]），$old 放弃。};
+            task_preempt_release {$old};
+            #IF {"$abandon" != ""} {
+                $abandon {$res};
+            };
+        };
+        #LOCAL {pending} {$Preempt[RESUME_PENDING]};
+        #LINE QUIET {#UNDELAY {delay_preempt_resume}};
+        #VARIABLE {Preempt[RESUME_PENDING]} {};
+        #VARIABLE {Preempt[FALLBACK]} {};
+        #LOCAL {rec} {};
+        #IF {&{Mission[FILE]} && "$Mission[FILE]" != ""} {
+            #LOCAL {rec} {mi $Mission[FILE]};
+        };
+        #ELSEIF {&{Mission[NAME]} && "$Mission[NAME]" != ""} {
+            #LOCAL {rec} {mi $Mission[NAME]};
+        };
+        #ELSEIF {&{Plan[NAME]} && "$Plan[NAME]" != ""} {
+            #LOCAL {rec} {plan $Plan[NAME]};
+        };
+        #IF {"$rec" == "" && $live && @TaskEnding{} == 0 && "$Task[SPEC]" != "" && "$Task[GEN]" !== "$own_gen"} {
+            #LOCAL {rec} {task $Task[SPEC]};
+        };
+        #IF {"$rec" == ""} {
+            #IF {"$pending" != ""} {
+                #LOCAL {rec} {$pending};
+            } {
+                #LOCAL {rec} {$kept};
+            };
+        };
+        #VARIABLE {Preempt[OWNER]} {$owner};
+        #VARIABLE {Preempt[ON_ABANDON]} {};
+        #VARIABLE {Preempt[OWN_GEN]} {};
+        #VARIABLE {Preempt[RESUME]} {$rec};
+        #VARIABLE {Preempt[FORCED]} {1};
+    };
+    #VARIABLE {Preempt[REASON]} {$reason};
+    #VARIABLE {Preempt[ON_CLEAN]} {%4};
+    #VARIABLE {Preempt[TTL]} {600};
+    #VARIABLE {Preempt[RESULT]} {};
+    #VARIABLE {Preempt[SINCE]} {@Epoch{}};
+    #VARIABLE {Preempt[CLEAN_AT]} {@Epoch{}};
+    #VARIABLE {Preempt[STAGE]} {TEARDOWN};
+    #IF {$live} {
+        #VARIABLE {Preempt[GEN]} {$Task[GEN]};
+    } {
+        #VARIABLE {Preempt[GEN]} {};
+    };
+    Info {[preempt] $owner（$res $reason）强制停下当前工作，记录：$Preempt[RESUME]};
+
+    #IF {$live} {
+        _task_end {$res} {$reason};
+    };
+    #LINE QUIET {#UNDELAY {delay_mission_new_round}};
+    #IF {&{Mission[NAME]}} {
+        mission_unload;
+    };
+    #IF {&{Plan[NAME]}} {
+        plan_stop;
+    };
+    #IF {$live} {
+        _task_pump {FAULT};
+    };
+    #IF {"$Travel[started]" == "1"} {
+        #LOCAL {by} {};
+        #FORMAT {by} {%l} {$res};
+        travel_abort {$by};
+    };
+    #IF {$live == 0} {
+        #CLASS {preempt_rt} {ASSIGN} {
+            #LINE QUIET {#UNDELAY {delay_preempt_clean}};
+            #DELAY {delay_preempt_clean} {_task_preempt_clean} {0.1};
+        };
+    };
+};
+
+#NOP {The end of the generation the holder stopped (any result but REPLACED: PREEMPTED, an ABORT / COMPLETE latched};
+#NOP {before, TIMEOUT) arms CLEAN 0.1 s later, outside this fan-out (on_clean may load a task). REPLACED of that};
+#NOP {generation or of the holder's own task (OWN_GEN): someone else took the character over, the holder abandons};
+#NOP {without resuming. A fault end (DEAD / DISCONNECTED, task 10-23-fh-fault-tolerance E3) is clean only for the hold};
+#NOP {that forced it (FORCED); for any other holder it is an abandon like REPLACED (a ghost must not run a preempter's job).};
+#NOP {Every other end, or no hold: nothing (this fires on every teardown).};
+#NOP {hook-leaf Events[TASK][TEARDOWN][COMPLETED] Hooks[TASK][TEARDOWN][COMPLETED][preempt] 50 after:planner -- the preempt API (pkg/pkg_preempt.tin) matches the end of the generation a holder stopped and arms Events[TASK][CLEAN] 0.1 s later, outside this fan-out: a REPLACED of it abandons the hold};
+#EVENT {VARIABLE UPDATED Hooks[TASK][TEARDOWN][COMPLETED][preempt]} {
+    #IF {"$Preempt[OWNER]" == "" || "$Events[TASK][TEARDOWN][GEN]" == ""} {
+        #RETURN;
+    };
+    #LOCAL {why} {$Events[TASK][TEARDOWN][RESULT]};
+    #LOCAL {replaced} {0};
+    #IF {"$why" === "REPLACED"} {
+        #LOCAL {replaced} {1};
+    };
+    #ELSEIF {("$why" === "DEAD" || "$why" === "DISCONNECTED") && "$Preempt[FORCED]" != "1"} {
+        #LOCAL {replaced} {1};
+    };
+    #IF {"$Preempt[STAGE]" == "TEARDOWN" && "$Preempt[GEN]" != "" && "$Events[TASK][TEARDOWN][GEN]" === "$Preempt[GEN]"} {
+        #IF {$replaced == 0} {
+            #VARIABLE {Preempt[RESULT]} {$Events[TASK][TEARDOWN][RESULT]};
+            #VARIABLE {Preempt[CLEAN_AT]} {@Epoch{}};
+            #CLASS {preempt_rt} {ASSIGN} {
+                #LINE QUIET {#UNDELAY {delay_preempt_clean}};
+                #DELAY {delay_preempt_clean} {_task_preempt_clean} {0.1};
+            };
+            #RETURN;
+        };
+    };
+    #ELSEIF {$replaced == 0 || "$Preempt[OWN_GEN]" == "" || "$Events[TASK][TEARDOWN][GEN]" !== "$Preempt[OWN_GEN]"} {
+        #RETURN;
+    };
+    #LOCAL {owner} {$Preempt[OWNER]};
+    #LOCAL {abandon} {$Preempt[ON_ABANDON]};
+    #IF {"$why" === "REPLACED"} {
+        Warn {[preempt] $owner 的工作被替换（$Events[TASK][TEARDOWN][NAME] → $Task[NAME]），放弃，不恢复。};
+    } {
+        Warn {[preempt] $owner 的工作以 $why 结束（$Events[TASK][TEARDOWN][NAME]），放弃，不恢复。};
+    };
+    task_preempt_release {$owner};
+    #IF {"$abandon" != ""} {
+        $abandon {$why};
+    };
+};
+
+#NOP {delay_preempt_clean body: publish Events[TASK][CLEAN] and run on_clean once the character stands still. A walk};
+#NOP {left after the end (the TIMEOUT path's loc_probe, a walk without Travel[GEN]) is waited for, re-checked each};
+#NOP {second; past 90 s (more than travel's 60 s timeout) it Warns and publishes anyway, keeping the resume.};
+#ALIAS {_task_preempt_clean} {
+    #IF {"$Preempt[OWNER]" == "" || "$Preempt[STAGE]" != "TEARDOWN"} {
+        #RETURN;
+    };
+    #IF {"$Travel[started]" == "1"} {
+        #LOCAL {waited} {0};
+        #MATH {waited} {@Epoch{} - $Preempt[CLEAN_AT]};
+        #IF {$waited < 90} {
+            #CLASS {preempt_rt} {ASSIGN} {
+                #LINE QUIET {#UNDELAY {delay_preempt_clean}};
+                #DELAY {delay_preempt_clean} {_task_preempt_clean} {1};
+            };
+            #RETURN;
+        };
+        Warn {[preempt] $Preempt[OWNER] 等行走结束已 $waited 秒，照常继续。};
+    };
+    #LOCAL {res} {$Preempt[RESULT]};
+    #IF {"$Preempt[GEN]" == ""} {
+        #LOCAL {res} {IDLE};
+    };
+    #MATH {PreemptSeq} {$PreemptSeq + 1};
+    #VARIABLE {Preempt[STAGE]} {CLEAN};
+    #VARIABLE {Preempt[SINCE]} {@Epoch{}};
+    #VARIABLE {Events[TASK][CLEAN]} {{OWNER}{$Preempt[OWNER]}{GEN}{$Preempt[GEN]}{RESULT}{$res}{SEQ}{$PreemptSeq}};
+    Info {[preempt] $Preempt[OWNER]：已停下（$res），继续。};
+    #LOCAL {next} {$Preempt[ON_CLEAN]};
+    #IF {"$next" != ""} {
+        $next;
+    };
+};
+
+#NOP {preempt_stage {owner} {stage} [{ttl}]: the holder names its stage; SINCE restarts, TTL is ttl or the default.};
+#ALIAS {preempt_stage} {
+    #IF {"%1" == "" || "$Preempt[OWNER]" !== "%1"} {
+        Debug {[preempt] %1 不是持有者，忽略阶段 %2。};
+        #RETURN;
+    };
+    #VARIABLE {Preempt[STAGE]} {%2};
+    #VARIABLE {Preempt[SINCE]} {@Epoch{}};
+    #IF {"%3" != ""} {
+        #VARIABLE {Preempt[TTL]} {%3};
+    } {
+        #VARIABLE {Preempt[TTL]} {$PREEMPT_TTL_DEFAULT};
+    };
+};
+
+#NOP {task_preempt_run {owner} {spec}: the holder runs its own task (stage RUN). OWN_GEN is recorded after the load: a};
+#NOP {REPLACED the load itself publishes carries the old task's GEN. While OWN_GEN is live the hold is never stale.};
+#ALIAS {task_preempt_run} {
+    #IF {"%1" == "" || "$Preempt[OWNER]" !== "%1"} {
+        Warn {[preempt] %1 不是持有者，不运行 task %2。};
+        #RETURN;
+    };
+    preempt_stage {%1} {RUN};
+    #VARIABLE {Preempt[OWN_GEN]} {};
+    task %2;
+    #IF {"$Preempt[OWNER]" === "%1" && &{Task[MODULE]}} {
+        #VARIABLE {Preempt[OWN_GEN]} {$Task[GEN]};
+    };
+};
+
+#NOP {task_preempt_release {owner}: the holder drops its hold and its resume record (no-op for anyone else).};
+#ALIAS {task_preempt_release} {
+    #IF {"%1" == "" || "$Preempt[OWNER]" !== "%1"} {
+        Debug {[preempt] %1 不是持有者，无需释放。};
+        #RETURN;
+    };
+    #LINE QUIET {#UNDELAY {delay_preempt_clean}};
+    #VARIABLE {Preempt[OWNER]} {};
+    #VARIABLE {Preempt[REASON]} {};
+    #VARIABLE {Preempt[STAGE]} {};
+    #VARIABLE {Preempt[SINCE]} {0};
+    #VARIABLE {Preempt[TTL]} {$PREEMPT_TTL_DEFAULT};
+    #VARIABLE {Preempt[GEN]} {};
+    #VARIABLE {Preempt[OWN_GEN]} {};
+    #VARIABLE {Preempt[RESULT]} {};
+    #VARIABLE {Preempt[RESUME]} {};
+    #VARIABLE {Preempt[ON_CLEAN]} {};
+    #VARIABLE {Preempt[ON_ABANDON]} {};
+    #VARIABLE {Preempt[CLEAN_AT]} {0};
+    #VARIABLE {Preempt[FORCED]} {};
+};
+
+#NOP {task_resume {owner} [{fallback}]: the holder is done. The hold is released now; the record (else the fallback)};
+#NOP {runs 0.1 s later in class preempt, outside the teardown fan-out that may have called this.};
+#ALIAS {task_resume} {
+    #IF {"%1" == "" || "$Preempt[OWNER]" !== "%1"} {
+        Warn {[preempt] %1 不是持有者，不能恢复。};
+        #RETURN;
+    };
+    #VARIABLE {Preempt[RESUME_PENDING]} {$Preempt[RESUME]};
+    #VARIABLE {Preempt[FALLBACK]} {%2};
+    task_preempt_release {%1};
+    #CLASS {preempt_rt} {ASSIGN} {
+        #LINE QUIET {#UNDELAY {delay_preempt_resume}};
+        #DELAY {delay_preempt_resume} {_task_preempt_resume} {0.1};
+    };
+};
+
+#NOP {delay_preempt_resume body. Work the operator started meanwhile (a task, mission or plan) is never replaced.};
+#ALIAS {_task_preempt_resume} {
+    #LOCAL {rec} {$Preempt[RESUME_PENDING]};
+    #LOCAL {fallback} {$Preempt[FALLBACK]};
+    #VARIABLE {Preempt[RESUME_PENDING]} {};
+    #VARIABLE {Preempt[FALLBACK]} {};
+    #LOCAL {idle} {0};
+    #IF {"$rec" == ""} {
+        #LOCAL {idle} {1};
+        #LOCAL {rec} {$fallback};
+    };
+    #IF {&{Task[MODULE]} || &{Mission[NAME]} || &{Plan[NAME]}} {
+        #IF {"$rec" != ""} {
+            Info {[preempt] 已有其他工作在运行，不再恢复：$rec};
+        };
+        #RETURN;
+    };
+    #IF {"$rec" == ""} {
+        Info {[preempt] 原本空闲，保持空闲。};
+        #RETURN;
+    };
+    #IF {$idle} {
+        Info {[preempt] 原本空闲，运行：$rec};
+    } {
+        Info {[preempt] 恢复：$rec};
+    };
+    $rec;
+};

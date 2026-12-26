@@ -1,0 +1,143 @@
+#NOP Reactive Planner Module;
+#NOP {Usage: planner <priority> {<condition>} {<action>} (same as planner_add_rule), planner on|off|run|clear.};
+#NOP {Rules are evaluated highest numeric priority first (INDEXATE + ORDER sort numerically: 120 > 20 > 9 > 5).};
+#NOP {The first rule whose condition is non-zero runs its action; at most one action per evaluation.};
+#NOP {CONDITIONS: tt++ substitutes $var and @func{} in alias arguments when the planner line is parsed,};
+#NOP {so an unescaped reference is frozen at add time. Escape every reference that must be read live:};
+#NOP {    planner 100 {\@ToSell{}} {task shop sell df};};
+#NOP {    planner 50 {\$Inventory[weight_load] < 80} {task scavenge};};
+#NOP {planner_eval removes the escapes and substitutes once more at evaluation time (tests/planner.test.tin).};
+#NOP {No rule fires while Task[NAME] exists, nor while halted (@FaultHalted{}, task 10-24-fault-halt-across-reconnect E3:};
+#NOP {silent, so the 2 s ticker logs nothing). COOLDOWN is the minimum interval between two fired actions:};
+#NOP {LAST_EVAL is stamped only when a rule fires, so an evaluation where nothing fires delays nothing.};
+#NOP {Evaluation runs on planner on, planner run, the 2 s ticker, and shortly after a task teardown};
+#NOP {(Hooks[TASK][TEARDOWN][COMPLETED][planner]); a task shorter than COOLDOWN is re-planned by the ticker.};
+
+#NOP {Hot reload: version of this module's state shape. Raise it when a reload must convert live state, with};
+#NOP {reload_migrate_planner {old} {new} (docs/hot-reload.md, State versions).};
+#VARIABLE {StateVersion[planner]} {1};
+
+#VARIABLE {Planner} {
+    {STATE} {0}
+    {RULES} {}
+    {COOLDOWN} {5}
+    {LAST_EVAL} {0}
+};
+#NOP {Hot reload: STATE and LAST_EVAL are kept; RULES is rebuilt by the replay of the plan file, so edited rules};
+#NOP {apply at once (rules typed by hand are lost); COOLDOWN is a constant.};
+state_keep {Planner[STATE]};
+state_keep {Planner[LAST_EVAL]};
+state_rebuilt {Planner[RULES]};
+
+#ALIAS planner {
+    #SWITCH {"%1"} {
+        #CASE {"on"} {
+            #VARIABLE Planner[STATE] {1};
+            Info {Planner is now ON.};
+            planner_eval;
+        };
+        #CASE {"off"} {
+            #VARIABLE Planner[STATE] {0};
+            Info {Planner is now OFF.};
+        };
+        #CASE {"run"} {
+            planner_eval;
+        };
+        #CASE {"clear"} {
+            #VARIABLE Planner[RULES] {};
+            Info {Planner rules cleared.};
+        };
+        #DEFAULT {
+            #IF {"%1" == ""} {
+                #VARIABLE Planner;
+            } {
+                planner_add_rule %0;
+            };
+        };
+    };
+};
+
+#ALIAS planner_add_rule {
+    #LOCAL priority {%1};
+    #LOCAL condition {%2};
+    #LOCAL action {%3};
+    #IF {"%3" == ""} {
+        Error {Usage: planner_add_rule <priority> {<condition>} {<action>}};
+        #RETURN;
+    };
+
+    #LIST Planner[RULES] ADD {
+        {
+            {PRIORITY} {$priority}
+            {CONDITION} {$condition}
+            {ACTION} {$action}
+        }
+    };
+    #LIST Planner[RULES] INDEXATE PRIORITY;
+    #LIST Planner[RULES] ORDER;
+    #LIST Planner[RULES] REVERSE;
+    Info {Added Planner Rule: Priority $priority, Condition {$condition}};
+};
+
+#ALIAS planner_eval {
+    #IF {$Planner[STATE] == 0} { #RETURN; };
+    #IF {&{Config[INTERACTIVE_MODE]} && "$Config[INTERACTIVE_MODE]" == "1"} {
+        #RETURN;
+    };
+    #IF {"@FaultHalted{}" == "1" || "@DrainLatched{}" == "1"} {
+        #RETURN;
+    };
+    #NOP {Not during a reload replay: the plan file ends with planner on, and plan_load's Task[NAME] placeholder};
+    #NOP {is not there; the ticker evaluates after the reload.};
+    #IF {@ReloadActive{}} {
+        #RETURN;
+    };
+    #NOP Don't start new tasks if one is already running;
+    #IF {&{Task[NAME]} != 0} {
+        #RETURN;
+    };
+
+    #LOCAL epoch @Epoch{};
+    #IF {$epoch < $Planner[LAST_EVAL] + $Planner[COOLDOWN]} {
+        #RETURN;
+    };
+
+    #LOCAL count {&Planner[RULES]};
+    #IF {$count == 0} { #RETURN; };
+
+    #FOREACH $Planner[RULES][%*] {rule} {
+        Debug {Evaluating Planner Rule: Priority $rule[PRIORITY], Condition: {$rule[CONDITION]}, Action: {$rule[ACTION]}};
+        #LOCAL met {0};
+        #NOP {Second pass: drop the \$ / \@ escapes, then #MATH reads the referenced values now.};
+        #LINE SUBSTITUTE {VARIABLES;ESCAPES} {#MATH {met} {$rule[CONDITION]}};
+        Debug {Checking Planner Rule: Priority $rule[PRIORITY], Condition: {$rule[CONDITION]}, Action: {$rule[ACTION]}, Evaluated to: $met};
+        #IF {$met} {
+            #VARIABLE Planner[LAST_EVAL] {$epoch};
+            Info {Planner Triggered: Priority $rule[PRIORITY], Action: $rule[ACTION]};
+            $rule[ACTION];
+            #RETURN;
+        };
+    };
+};
+
+#TICKER ticker_planner {
+    planner_eval;
+} 2;
+
+#NOP {Defer like the mission consumer: the teardown that published the hook is still on the stack.};
+#NOP {The delay belongs to class planner_rt, so killm planner (class_kill) cancels it (else planner_eval goes to the MUD).};
+#NOP {A REPLACED end leaves a live successor: nothing to plan (planner_eval would refuse anyway).};
+#NOP {hook-leaf Events[TASK][TEARDOWN][COMPLETED] Hooks[TASK][TEARDOWN][COMPLETED][planner] 40};
+#EVENT {VARIABLE UPDATED Hooks[TASK][TEARDOWN][COMPLETED][planner]} {
+    #IF {"$Events[TASK][TEARDOWN][RESULT]" === "REPLACED"} {
+        #RETURN;
+    };
+    #IF {$Planner[STATE]} {
+        #CLASS planner_rt ASSIGN {
+            #UNDELAY {delay_planner_after_teardown};
+            #DELAY {delay_planner_after_teardown} {
+                planner_eval;
+            } {0.1};
+        };
+    };
+};

@@ -1,0 +1,11 @@
+# State root: copy to ./state.conf (not tracked) and adjust per host.
+# core/core.tin reads it once at startup.
+#
+# Everything mutable lives under this root:
+#   $TTV3_STATE_ROOT/state/      #CLASS WRITE state files
+#   $TTV3_STATE_ROOT/state.db    ephemeral shared SQLite state (Config[STATE_DB])
+#
+# Linux: /dev/shm is a RAM-backed tmpfs, a good place for state that may be lost on reboot:
+#TTV3_STATE_ROOT=/dev/shm/ttv3
+# Portable default:
+TTV3_STATE_ROOT=./.state

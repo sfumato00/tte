@@ -1,0 +1,52 @@
+#NOP {_CmdPrintable (pkg/event_bus/event_bus.tin), the SEND OUTPUT guard: a send with nothing printable};
+#NOP {(empty, control characters only) is dropped, every other one kept, CJK included. The former};
+#NOP {printf | tr guard returned nothing for an all-Chinese command in a GBK / GB18030 / Big5 locale (tr:};
+#NOP {Illegal byte sequence) and in C/POSIX; this test fails against it with LC_ALL=zh_CN.GBK (4 checks) or};
+#NOP {LC_ALL=C (3); the harness runs C.UTF-8, where tr kept CJK. Task 10-18-printable-cjk-empty.};
+
+#CLASS {test_kit} {READ} {./tests/lib/kit.tin};
+TestBegin {CMD_PRINTABLE};
+#CLASS {event_bus} {READ} {./pkg/event_bus/event_bus.tin};
+
+#FORMAT {T[esc]} {%a} {27};
+#FORMAT {T[tab]} {%a} {9};
+#FORMAT {T[del]} {%a} {127};
+#FORMAT {T[ctl]} {%s%s%s} {$T[esc]} {$T[tab]} {$T[del]};
+#FORMAT {T[escm]} {%s[0m} {$T[esc]};
+#VARIABLE {T[semi]} {say a\;b};
+#NOP {tt++'s telnet replies at login, as SEND OUTPUT sees them (session.log of login_basic): IAC WILL NAWS,};
+#NOP {IAC DO ECHO, IAC SB NAWS 0 200 0 50 IAC SE.};
+#FORMAT {T[will]} {%a%a%a} {255} {251} {31};
+#FORMAT {T[do]} {%a%a%a} {255} {253} {1};
+#FORMAT {T[sb]} {%a%a%a%a%a%a%a%a%a} {255} {250} {31} {0} {200} {0} {50} {255} {240};
+
+Expect {@_CmdPrintable{{look}}} {look} {ASCII command kept};
+Expect {@_CmdPrintable{{看}}} {看} {all-Chinese command kept};
+Expect {@_CmdPrintable{{ask 柜台 about 价格}}} {ask 柜台 about 价格} {mixed command kept};
+Expect {@_CmdPrintable{{}}} {} {empty line stays empty};
+Expect {@_CmdPrintable{{$T[ctl]}}} {} {control characters only: empty};
+Expect {@_CmdPrintable{{$T[escm]}}} {[0m} {control character removed, the printable rest kept};
+Expect {@_CmdPrintable{{a$T[tab]b}}} {ab} {embedded tab removed};
+Expect {@_CmdPrintable{{$T[will]}}} {} {IAC WILL NAWS: telnet negotiation, empty};
+Expect {@_CmdPrintable{{$T[do]}}} {} {IAC DO ECHO: telnet negotiation, empty};
+Expect {@_CmdPrintable{{$T[sb]}}} {} {IAC SB NAWS ... IAC SE: telnet negotiation, empty};
+#NOP {Expect interpolates both sides into an #IF expression, where a ; breaks it: compare literally here.};
+#VARIABLE {T[got]} {@_CmdPrintable{{$T[semi]}}};
+#VARIABLE {T[same]} {0};
+#IF {{$T[got]} === {$T[semi]}} {
+    #VARIABLE {T[same]} {1};
+};
+Expect {$T[same]} {1} {a semicolon-bearing line passes whole, as SEND OUTPUT calls it};
+
+#NOP {The guard as SEND OUTPUT uses it.};
+#VARIABLE {T[kept]} {0};
+#FOREACH {看;$T[ctl];$T[will];} {c} {
+    #LOCAL _printable {@_CmdPrintable{{$c}}};
+    #IF {"$_printable" != ""} {
+        #MATH {T[kept]} {$T[kept] + 1};
+    };
+};
+Expect {$T[kept]} {1} {the guard keeps 看 and drops the control-only, telnet and empty sends};
+
+TestEnd;
+#END {\};

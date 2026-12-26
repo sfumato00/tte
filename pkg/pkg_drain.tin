@@ -1,0 +1,575 @@
+#NOP {Drain before a restart (task 11-19-graceful-restart-drain): scripts/run.sh types `drain <by>` into the bot before};
+#NOP {it kills the session, then waits (bounded) for the answer in the marker file. The bot answers once per request:};
+#NOP {READY (a fresh tt++ can go on from here), TIMEOUT (Drain[DEADLINE] passed), NOT_CONNECTED (gts in front) or};
+#NOP {UNLOCATED (no node: unmapped, maze, LOST). Never quits, never disconnects. Contract: docs/task-workflow.md "Drain};
+#NOP {before restart". Resident (core/core.tin, TASK_KEEP_CLASSES): its latch and delays outlive every task load.};
+#NOP {Room verdict: the game port @DrainRoom{} (docs/task-workflow.md "Game ports") returns a table {KIND}{…}{NODE}{…},};
+#NOP {KIND READY (a fresh process locates the room from one look), HINT (a twin key the walk history told apart: the node};
+#NOP {goes into the marker for the next process), PARK (a random road: NODE is the road end to walk to) or NONE, and};
+#NOP {{WALK}{1} while a walk runs (this file never reads Travel[ / Callback[, lint R018). An answer other than these is};
+#NOP {NONE with a walk assumed. Self-recovering work: GamePort[DRAIN_SELF_RECOVER] (a table of task names the};
+#NOP {overlay fills) is READY at once, untouched.};
+#NOP {Drain: ON 1 while the latch refuses starts (only once work was stopped); PHASE '' | STOP (preempt pending) | PARK};
+#NOP {(walk to a road end) | DONE; BY the requester token; AT the request epoch; RESULT / NODE the answer; ANSWERED_AT;};
+#NOP {DEADLINE (s, below run.sh's TTV3_DRAIN_SECS 180, so the bot's own TIMEOUT lands first); EXPIRE_T (s after the};
+#NOP {answer: a kill that never came clears the latch and resumes the stopped work); RETRY_T (s between refused preempts).};
+#NOP {Cold-start hint (task 11-19-graceful-restart-cold-hint): HINT '' | LOADED (the marker the previous process left was};
+#NOP {read at boot) | TAKEN (the first room scan used it); HINT_NODE the node it offers; HINT_AGE (s) the oldest marker};
+#NOP {trusted (scripts/drain_marker.sh MAX_AGE).};
+
+#IF {&{Drain} == 0} {
+    #VARIABLE {Drain} {
+        {ON} {0} {PHASE} {} {BY} {} {MODE} {} {BLOCKER} {} {AT} {0} {RESULT} {} {NODE} {} {ANSWERED_AT} {0}
+        {DEADLINE} {150} {EXPIRE_T} {600} {RETRY_T} {2} {BLOCK_POLL_T} {1} {HINT} {} {HINT_NODE} {} {HINT_AGE} {900}
+    };
+    state_keep {Drain[ANSWERED_AT]};
+    state_keep {Drain[AT]};
+    state_keep {Drain[BLOCKER]};
+    state_keep {Drain[BY]};
+    state_keep {Drain[HINT]};
+    state_keep {Drain[HINT_NODE]};
+    state_keep {Drain[MODE]};
+    state_keep {Drain[NODE]};
+    state_keep {Drain[ON]};
+    state_keep {Drain[PARK_TOKEN]};
+    state_keep {Drain[PHASE]};
+    state_keep {Drain[RESULT]};
+};
+
+#NOP {@DrainLatched{}: 1 while the drain refuses starts. Gates compare it literally ("@DrainLatched{}" == "1"), so a};
+#NOP {build without this module stays open.};
+#FUNCTION {DrainLatched} {
+    #IF {"$Drain[ON]" == "1"} {
+        #RETURN {1};
+    };
+    #RETURN {0};
+};
+
+#NOP {@DrainActive{}: 1 from a request to its answer (WAIT_BLOCKER / STOP / PARK pending).};
+#FUNCTION {DrainActive} {
+    #IF {"$Drain[PHASE]" == "STOP" || "$Drain[PHASE]" == "PARK" || "$Drain[PHASE]" == "WAIT_BLOCKER"} {
+        #RETURN {1};
+    };
+    #RETURN {0};
+};
+
+#NOP {@_DrainTaskBlocker{}: the live task's @TaskPreemptBlocker{} code, else '' (safe when task_base is unloaded).};
+#FUNCTION {_DrainTaskBlocker} {
+    #IF {&{Task[MODULE]} == 0} {
+        #RETURN {};
+    };
+    #LOCAL {blk} {@TaskPreemptBlocker{}};
+    #IF {"$blk" != "{^[A-Z0-9_]+$}"} {
+        #RETURN {};
+    };
+    #RETURN {$blk};
+};
+
+#NOP {@_DrainSelfRecover{}: the live task's name when the overlay lists it in GamePort[DRAIN_SELF_RECOVER], else ''.};
+#NOP {Keyed on the task, never the mission or plan around it: their other steps (a walk to the instance) drain.};
+#FUNCTION {_DrainSelfRecover} {
+    #IF {&{Task[NAME]} && "$Task[NAME]" !== "" && &{GamePort[DRAIN_SELF_RECOVER][$Task[NAME]]}} {
+        #RETURN {$Task[NAME]};
+    };
+    #RETURN {};
+};
+
+#NOP {@_DrainConnected{}: 0 when gts is in front (between reconnects: no socket, nothing to drain).};
+#FUNCTION {_DrainConnected} {
+    #INFO {SESSION} {SAVE};
+    #IF {"$info[SESSION][NAME]" === "gts"} {
+        #RETURN {0};
+    };
+    #RETURN {1};
+};
+
+#NOP {@_DrainVerdict{}: the port's table, NONE when the port is missing or answers something else.};
+#FUNCTION {_DrainVerdict} {
+    #LOCAL {v} {@DrainRoom{}};
+    #IF {"$v[KIND]" == "{READY|HINT|PARK|NONE}"} {
+        #RETURN {$v};
+    };
+    #RETURN {{KIND}{NONE}{NODE}{}{WALK}{1}};
+};
+
+#NOP {@DrainMarkerPath{}: <state root>/drain/<session>, the session run.sh started (SessionEnd[TMUX]) or, without one (the};
+#NOP {harness), the login. Empty without a state root. scripts/drain_marker.sh reads the same path.};
+#FUNCTION {DrainMarkerPath} {
+    #IF {&{Config[STATE_ROOT]} == 0 || "$Config[STATE_ROOT]" == ""} {
+        #RETURN {};
+    };
+    #LOCAL {name} {@EventLogLogin{}};
+    #IF {&{SessionEnd[TMUX]} && "$SessionEnd[TMUX]" != ""} {
+        #LOCAL {name} {$SessionEnd[TMUX]};
+    };
+    #ELSEIF {"$name" === "nouser"} {
+        #LOCAL {name} {};
+    };
+    #IF {"$name" != "{^[A-Za-z0-9_]+$}"} {
+        #RETURN {};
+    };
+    #RETURN {$Config[STATE_ROOT]/drain/$name};
+};
+
+#NOP {drain {by} [rollout] | drain rollout | drain off: the operator / run.sh / rollout entry.};
+#NOP {by: a token ([a-z][a-z0-9_]*), else restart. rollout mode waits for @TaskPreemptBlocker{} (1 s poll up to};
+#NOP {DEADLINE) instead of preempting/killing mid-flight, answering DEFERRED blocker=<code> on timeout while blocked.};
+#ALIAS {drain} {
+    #IF {"%1" == "off"} {
+        drain_off;
+        #RETURN;
+    };
+    #LOCAL {by} {restart};
+    #LOCAL {mode} {};
+    #IF {"%1" === "rollout"} {
+        #LOCAL {by} {rollout};
+        #LOCAL {mode} {rollout};
+    };
+    #ELSE {
+        #IF {"%1" == "{^[a-z][a-z0-9_]*$}"} {
+            #LOCAL {by} {%1};
+        };
+        #IF {"%2" === "rollout"} {
+            #LOCAL {mode} {rollout};
+        };
+    };
+    #IF {@DrainActive{}} {
+        Info {[drain] 排空已在进行（$Drain[BY]），本次 $by 并入。};
+        #RETURN;
+    };
+    #VARIABLE {Drain[BY]} {$by};
+    #VARIABLE {Drain[MODE]} {$mode};
+    #VARIABLE {Drain[BLOCKER]} {};
+    #VARIABLE {Drain[AT]} {@Epoch{}};
+    #VARIABLE {Drain[RESULT]} {};
+    #VARIABLE {Drain[NODE]} {};
+    #LINE QUIET {#UNDELAY {delay_drain_expire}};
+    #LINE QUIET {#UNDELAY {delay_drain_wait_blocker}};
+    Info {[drain] 收到重启前排空请求（$by）。};
+
+    #IF {@_DrainConnected{} == 0} {
+        _drain_answer {NOT_CONNECTED} {};
+        #RETURN;
+    };
+    #NOP {Already holding (an earlier request stopped the work): only the room is checked again.};
+    #IF {"$Preempt[OWNER]" === "drain"} {
+        _drain_arm_deadline;
+        #VARIABLE {Drain[PHASE]} {STOP};
+        _drain_room {0};
+        #RETURN;
+    };
+    #IF {"$Drain[MODE]" === "rollout"} {
+        #LOCAL {blk} {@_DrainTaskBlocker{}};
+        #IF {"$blk" != ""} {
+            #VARIABLE {Drain[PHASE]} {WAIT_BLOCKER};
+            #VARIABLE {Drain[BLOCKER]} {$blk};
+            #IF {&{Task[MODULE]}} {
+                #VARIABLE {Task[PREEMPT_HURRY]} {drain};
+            };
+            Info {[drain] 任务阻塞（$blk），等待解除后再排空。};
+            _drain_arm_deadline;
+            _drain_arm_blocker_poll;
+            #RETURN;
+        };
+    };
+    _drain_proceed;
+};
+
+#ALIAS {_drain_arm_blocker_poll} {
+    #CLASS {drain_rt} {ASSIGN} {
+        #LINE QUIET {#UNDELAY {delay_drain_wait_blocker}};
+        #DELAY {delay_drain_wait_blocker} {_drain_wait_blocker} {$Drain[BLOCK_POLL_T]};
+    };
+};
+
+#ALIAS {_drain_wait_blocker} {
+    #IF {"$Drain[PHASE]" != "WAIT_BLOCKER"} {
+        #RETURN;
+    };
+    #LOCAL {blk} {@_DrainTaskBlocker{}};
+    #IF {"$blk" != ""} {
+        #VARIABLE {Drain[BLOCKER]} {$blk};
+        #IF {&{Task[MODULE]} && "$Task[PREEMPT_HURRY]" == ""} {
+            #VARIABLE {Task[PREEMPT_HURRY]} {drain};
+        };
+        _drain_arm_blocker_poll;
+        #RETURN;
+    };
+    Info {[drain] 任务阻塞已解除，继续排空。};
+    #VARIABLE {Drain[BLOCKER]} {};
+    _drain_proceed;
+};
+
+#ALIAS {_drain_proceed} {
+    #LOCAL {v} {@_DrainVerdict{}};
+    #IF {"$Drain[MODE]" !== "rollout"} {
+        #LOCAL {self} {@_DrainSelfRecover{}};
+        #IF {"$self" != ""} {
+            Info {[drain] $self 重启后可自行恢复，不停止。};
+            _drain_answer {READY} {$v[NODE]};
+            #RETURN;
+        };
+    };
+    #NOP {Standing (no walk) in a room one look tells: the work runs on until the kill (~0.5 s). Stopping it would run};
+    #NOP {its teardown (surrender, lease release, end journals) that a bare kill never ran. A HINT room is stopped first:};
+    #NOP {its node goes to the next process, and one move in that window would make it name the wrong twin.};
+    #IF {"$v[WALK]" != "1" && "$v[KIND]" == "READY"} {
+        _drain_answer {READY} {$v[NODE]};
+        #RETURN;
+    };
+    #VARIABLE {Drain[ON]} {1};
+    #VARIABLE {Drain[PHASE]} {STOP};
+    #IF {"@ResumeReady{}" == "1"} {
+        resume_drain_capture;
+    };
+    _drain_arm_deadline;
+    _drain_preempt;
+};
+
+#ALIAS {_drain_arm_deadline} {
+    #LOCAL {rem} {$Drain[DEADLINE]};
+    #IF {$Drain[AT] > 0} {
+        #LOCAL {elapsed} {0};
+        #MATH {elapsed} {@Epoch{} - $Drain[AT]};
+        #IF {$elapsed > 0} {
+            #MATH {rem} {$Drain[DEADLINE] - $elapsed};
+        };
+    };
+    #IF {$rem < 0.1} {
+        #LOCAL {rem} {0.1};
+    };
+    #CLASS {drain_rt} {ASSIGN} {
+        #LINE QUIET {#UNDELAY {delay_drain_deadline}};
+        #DELAY {delay_drain_deadline} {_drain_deadline} {$rem};
+    };
+};
+
+#NOP {_drain_preempt: stop the current work (the task's walk ends at its edge end, docs/task-workflow.md "Graceful stop").};
+#ALIAS {_drain_preempt} {
+    #IF {"$Drain[PHASE]" != "STOP"} {
+        #RETURN;
+    };
+    task_preempt {drain} {restart} {_drain_clean} {_drain_refused} {_drain_abandon};
+};
+
+#NOP {_drain_refused {code}: HALTED: the character stands still, check the room. FOREIGN_WALK (a walk with no task):};
+#NOP {stop it gracefully. HELD (a revive walk, another preempter), BLOCKED:* (PREEMPT_HURRY is set), FOREIGN_CHECK: wait.};
+#ALIAS {_drain_refused} {
+    #IF {"$Drain[PHASE]" != "STOP"} {
+        #RETURN;
+    };
+    #IF {"%1" == "HALTED"} {
+        _drain_room {0};
+        #RETURN;
+    };
+    #IF {"%1" == "FOREIGN_WALK" && "@TravelStopping{}" != "1"} {
+        #LOCAL {v} {@_DrainVerdict{}};
+        #IF {"$v[WALK]" == "1"} {
+            travel_stop {drain};
+        };
+    };
+    #IF {"$Drain[MODE]" === "rollout"} {
+        #IF {"%1" == "BLOCKED:%*"} {
+            #LOCAL {blk} {%1};
+            #REPLACE {blk} {^BLOCKED:} {};
+            #VARIABLE {Drain[BLOCKER]} {$blk};
+        } {
+            #VARIABLE {Drain[BLOCKER]} {};
+        };
+    };
+    Debug {[drain] 抢占被拒（%1），$Drain[RETRY_T] 秒后重试。};
+    #CLASS {drain_rt} {ASSIGN} {
+        #LINE QUIET {#UNDELAY {delay_drain_retry}};
+        #DELAY {delay_drain_retry} {_drain_preempt} {$Drain[RETRY_T]};
+    };
+};
+
+#NOP {_drain_abandon {why}: the hold was reaped (stale): ask again.};
+#ALIAS {_drain_abandon} {
+    #IF {"$Drain[PHASE]" != "STOP"} {
+        #RETURN;
+    };
+    Warn {[drain] 抢占被收回（%1），重新请求。};
+    _drain_refused {ABANDONED};
+};
+
+#NOP {_drain_clean: the work is torn down and the character stands still. The hold is kept (its resume record) for longer};
+#NOP {than the answer can wait plus the expiry.};
+#ALIAS {_drain_clean} {
+    #VARIABLE {Drain[BLOCKER]} {};
+    #LOCAL {ttl} {0};
+    #MATH {ttl} {$Drain[DEADLINE] + $Drain[EXPIRE_T] + 60};
+    preempt_stage {drain} {DRAIN} {$ttl};
+    _drain_room {0};
+};
+
+#NOP {_drain_room {parked}: READY / HINT answer READY. PARK walks once to the road end (parked 0), then checks again.};
+#ALIAS {_drain_room} {
+    #IF {"$Drain[PHASE]" != "STOP" && "$Drain[PHASE]" != "PARK"} {
+        #RETURN;
+    };
+    #LOCAL {v} {@_DrainVerdict{}};
+    #IF {"$v[KIND]" == "{READY|HINT}"} {
+        _drain_answer {READY} {$v[NODE]};
+        #RETURN;
+    };
+    #IF {"$v[KIND]" == "PARK" && "%1" != "1" && "$v[NODE]" != ""} {
+        #VARIABLE {Drain[PHASE]} {PARK};
+        Info {[drain] 在随机路上，先走到路口 $v[NODE]。};
+        callback {$v[NODE]} {_drain_parked} {_drain_park_failed};
+        #VARIABLE {Drain[PARK_TOKEN]} {@CallbackToken{}};
+        #RETURN;
+    };
+    _drain_answer {UNLOCATED} {$v[NODE]};
+};
+
+#ALIAS {_drain_parked} {
+    #IF {"$Drain[PHASE]" != "PARK"} {
+        #RETURN;
+    };
+    _drain_room {1};
+};
+
+#ALIAS {_drain_park_failed} {
+    #IF {"$Drain[PHASE]" != "PARK"} {
+        #RETURN;
+    };
+    Warn {[drain] 走到路口失败（%0）。};
+    _drain_answer {UNLOCATED} {};
+};
+
+#ALIAS {_drain_deadline} {
+    #IF {@DrainActive{} == 0} {
+        #RETURN;
+    };
+    #LOCAL {v} {@_DrainVerdict{}};
+    #IF {"$Drain[MODE]" === "rollout"} {
+        #LOCAL {blk} {@_DrainTaskBlocker{}};
+        #IF {"$blk" == ""} {
+            #LOCAL {blk} {$Drain[BLOCKER]};
+        };
+        #IF {"$Drain[PHASE]" == "WAIT_BLOCKER" || "$blk" != ""} {
+            #IF {"$blk" == ""} {
+                #LOCAL {blk} {BLOCKED};
+            };
+            #VARIABLE {Drain[ON]} {0};
+            #IF {"@ResumeReady{}" == "1"} {
+                resume_drain_release;
+            };
+            Warn {[drain] $Drain[DEADLINE] 秒内阻塞未解除（$blk），延迟重启（DEFERRED）。};
+            _drain_answer {DEFERRED} {$v[NODE]} {$blk};
+            #RETURN;
+        };
+    };
+    Warn {[drain] $Drain[DEADLINE] 秒内未能排空（$Drain[PHASE]）。};
+    _drain_answer {TIMEOUT} {$v[NODE]};
+};
+
+#NOP {_drain_answer {result} {node} [{blocker}]: the one answer of a request: marker file (line 1 for run.sh / rollout,};
+#NOP {line 2 the node for the next process), journal row drain, Info. On READY, flushes ResumeCkpt before writing READY.};
+#ALIAS {_drain_answer} {
+    #IF {"$Drain[RESULT]" != ""} {
+        #RETURN;
+    };
+    #LOCAL {rslt} {%1};
+    #LOCAL {node} {%2};
+    #LOCAL {blocker} {%3};
+    #LOCAL {phase} {$Drain[PHASE]};
+    #VARIABLE {Drain[RESULT]} {$rslt};
+    #VARIABLE {Drain[NODE]} {$node};
+    #VARIABLE {Drain[PHASE]} {DONE};
+    #VARIABLE {Drain[ANSWERED_AT]} {@Epoch{}};
+    #LINE QUIET {#UNDELAY {delay_drain_deadline}};
+    #LINE QUIET {#UNDELAY {delay_drain_retry}};
+    #LINE QUIET {#UNDELAY {delay_drain_wait_blocker}};
+    #IF {"$rslt" === "READY" && "@ResumeReady{}" == "1"} {
+        resume_drain_flush;
+    };
+    _drain_marker_write {$rslt} {$node} {$blocker};
+    #LOCAL {by} {$Drain[BY]};
+    #LOCAL {latched} {$Drain[ON]};
+    #LOCAL {secs} {0};
+    #MATH {secs} {$Drain[ANSWERED_AT] - $Drain[AT]};
+    #LOCAL {answer} {$rslt};
+    #IF {"$blocker" != ""} {
+        EventLog {drain} {INFO} {answer;node;by;phase;latched;secs;blocker};
+    } {
+        EventLog {drain} {INFO} {answer;node;by;phase;latched;secs};
+    };
+    #IF {"$node" == ""} {
+        Info {[drain] 排空完成：$rslt（$secs 秒）。};
+    } {
+        Info {[drain] 排空完成：$rslt，房间 $node（$secs 秒）。};
+    };
+    #IF {"$Drain[ON]" == "1"} {
+        #CLASS {drain_rt} {ASSIGN} {
+            #LINE QUIET {#UNDELAY {delay_drain_expire}};
+            #DELAY {delay_drain_expire} {_drain_expire} {$Drain[EXPIRE_T]};
+        };
+    };
+};
+
+#NOP {_drain_marker_write {result} {node} [{blocker}]: one synchronous #SYSTEM writes a temp file and renames it over};
+#NOP {the marker, so run.sh / rollout never reads half a file. Not #LINE LOG: tt++ keeps its handle open within a second};
+#NOP {(a marker run.sh removed is then written into the removed file) and may stamp each line.};
+#ALIAS {_drain_marker_write} {
+    #LOCAL {path} {@DrainMarkerPath{}};
+    #IF {"$path" == ""} {
+        #RETURN;
+    };
+    #IF {"$path" == "%*'%*"} {
+        Warn {[drain] 标记路径含引号，不写标记。};
+        #RETURN;
+    };
+    #LOCAL {mk_node} {%2};
+    #IF {"$mk_node" == "%*'%*"} {
+        Warn {[drain] 房间名含引号，标记不写房间。};
+        #LOCAL {mk_node} {};
+    };
+    #IF {"%1" === "DEFERRED"} {
+        #LOCAL {mk_blk} {%3};
+        #IF {"$mk_blk" != "{^[A-Z0-9_]+$}"} {
+            #LOCAL {mk_blk} {BLOCKED};
+        };
+        #SYSTEM {mkdir -p '$Config[STATE_ROOT]/drain' && printf 'result=DEFERRED blocker=%s by=%s at=%s\nnode=%s\n' '$mk_blk' '$Drain[BY]' '$Drain[ANSWERED_AT]' '$mk_node' > '$path.tmp' && mv -f '$path.tmp' '$path'};
+        #RETURN;
+    };
+    #SYSTEM {mkdir -p '$Config[STATE_ROOT]/drain' && printf 'result=%s by=%s at=%s\nnode=%s\n' '%1' '$Drain[BY]' '$Drain[ANSWERED_AT]' '$mk_node' > '$path.tmp' && mv -f '$path.tmp' '$path'};
+};
+
+#NOP {_drain_expire: the kill never came; resume as on drain off (Warn: run.sh should have killed long ago).};
+#ALIAS {_drain_expire} {
+    #IF {"$Drain[ON]" != "1"} {
+        #RETURN;
+    };
+    Warn {[drain] 排空后 $Drain[EXPIRE_T] 秒仍未重启：解除排空，恢复工作。};
+    _drain_release;
+};
+
+#NOP {drain off: the operator ends a drain (pending or answered): the latch goes, a park walk is cancelled, the stopped};
+#NOP {work resumes from the preempt's record (task_resume).};
+#ALIAS {drain_off} {
+    #IF {"$Drain[ON]" != "1" && @DrainActive{} == 0} {
+        Info {[drain] 当前没有排空。};
+        #RETURN;
+    };
+    Info {[drain] 手动解除排空。};
+    _drain_release;
+};
+
+#ALIAS {_drain_release} {
+    #LINE QUIET {#UNDELAY {delay_drain_deadline}};
+    #LINE QUIET {#UNDELAY {delay_drain_retry}};
+    #LINE QUIET {#UNDELAY {delay_drain_expire}};
+    #LINE QUIET {#UNDELAY {delay_drain_wait_blocker}};
+    #IF {"$Drain[PHASE]" == "PARK" && "$Drain[PARK_TOKEN]" != "{|0}" && "@CallbackToken{}" === "$Drain[PARK_TOKEN]"} {
+        callback_cancel;
+    };
+    #VARIABLE {Drain[ON]} {0};
+    #VARIABLE {Drain[MODE]} {};
+    #VARIABLE {Drain[BLOCKER]} {};
+    #IF {@DrainActive{}} {
+        #VARIABLE {Drain[PHASE]} {};
+    };
+    #NOP {The work moves on: the answer no longer says where a next process stands.};
+    #VARIABLE {Drain[NODE]} {};
+    _drain_marker_remove;
+    #IF {"@ResumeReady{}" == "1"} {
+        resume_drain_release;
+    };
+    #IF {"$Preempt[OWNER]" === "drain"} {
+        task_resume {drain};
+    };
+};
+
+#ALIAS {_drain_marker_remove} {
+    #LOCAL {path} {@DrainMarkerPath{}};
+    #IF {"$path" == "" || "$path" == "%*'%*"} {
+        #RETURN;
+    };
+    #SYSTEM {rm -f '$path'};
+};
+
+#NOP {==== Cold-start hint (task 11-19-graceful-restart-cold-hint, docs/task-workflow.md "Drain before restart") ====};
+#NOP {At boot (this file's load in gts: no server text yet) the marker the previous process left is read and removed, so};
+#NOP {nothing reads it twice; a READY answer within HINT_AGE that names a node keeps it in HINT_NODE (else one Debug).};
+#NOP {s1 starts as a copy of gts: its first room scan offers the node to the game port drain_hint_pin {node} (docs/};
+#NOP {task-workflow.md "Game ports"), which places the room there if it can tell it is that room, and clears the hint in};
+#NOP {s1 and gts (a reconnect's s1 never sees it). The scan path never forks a shell: it runs on every room.};
+#NOP {After this process answered with a node, a scan whose verdict (@DrainRoom{}) names another node voids the node in the};
+#NOP {marker, so a kill that comes late never hands the next process a room the bot left. Two compares while idle.};
+#NOP {hook-leaf Events[ROOM_SCAN][COMPLETE] Hooks[ROOM_SCAN][COMPLETE][drain_hint] 15 -- after the room is placed (the game's subscriber runs first), before the room display and the task's room check read it};
+#EVENT {VARIABLE UPDATED Hooks[ROOM_SCAN][COMPLETE][drain_hint]} {
+    #IF {"$Drain[HINT]" !== "TAKEN"} {
+        _drain_hint_take;
+    };
+    #IF {"$Drain[NODE]" != "" && "$Drain[RESULT]" == "READY"} {
+        #LOCAL {v} {@_DrainVerdict{}};
+        #IF {"$v[NODE]" !== "$Drain[NODE]"} {
+            Info {[drain] 已离开排空时的房间 $Drain[NODE]，作废记录的位置。};
+            #VARIABLE {Drain[NODE]} {};
+            _drain_marker_write {READY} {};
+        };
+    };
+};
+
+#ALIAS {_drain_hint_take} {
+    #IF {"$Env[room_key]" == ""} {
+        #RETURN;
+    };
+    #LOCAL {n} {$Drain[HINT_NODE]};
+    #VARIABLE {Drain[HINT]} {TAKEN};
+    #VARIABLE {Drain[HINT_NODE]} {};
+    #gts {#VARIABLE {Drain[HINT]} {TAKEN};#VARIABLE {Drain[HINT_NODE]} {}};
+    #IF {"$n" != ""} {
+        drain_hint_pin {$n};
+    };
+};
+
+#NOP {_drain_hint_load: the boot read (also what a scenario calls after it wrote a marker). Without a marker path (no tmux};
+#NOP {session, no login yet) nothing is read and HINT stays ''.};
+#ALIAS {_drain_hint_load} {
+    #LOCAL {path} {@DrainMarkerPath{}};
+    #IF {"$path" == "" || "$path" == "%*'%*"} {
+        #RETURN;
+    };
+    #VARIABLE {Drain[HINT]} {LOADED};
+    #VARIABLE {Drain[HINT_NODE]} {};
+    #SCRIPT {_drain_sh} {test -f '$path' && cat '$path' && rm -f '$path'; echo __end__};
+    #LOCAL {l1} {$_drain_sh[1]};
+    #LOCAL {l2} {$_drain_sh[2]};
+    #UNVARIABLE {_drain_sh};
+    #IF {"$l1" === "__end__"} {
+        Debug {[drain] 没有重启前的位置记录。};
+        #RETURN;
+    };
+    #NOP {Line 1 as scripts/drain_marker.sh read validates it, READY only (the others carry no trustworthy node).};
+    #IF {"$l1" != "{^result=READY by=[a-z][a-z0-9_]* at=[0-9]+$}"} {
+        Debug {[drain] 重启前记录不是 READY，不用：$l1};
+        #RETURN;
+    };
+    #LOCAL {at} {$l1};
+    #REPLACE {at} {^%* at=} {};
+    #LOCAL {age} {0};
+    #MATH {age} {@Epoch{} - $at};
+    #IF {$age > $Drain[HINT_AGE] || $age < -60} {
+        Debug {[drain] 重启前记录已过期（$age 秒），不用。};
+        #RETURN;
+    };
+    #LOCAL {n} {};
+    #IF {"$l2" == "node=%*"} {
+        #LOCAL {n} {$l2};
+        #REPLACE {n} {^node=} {};
+    };
+    #IF {"$n" == ""} {
+        Debug {[drain] 重启前记录没有房间。};
+        #RETURN;
+    };
+    #VARIABLE {Drain[HINT_NODE]} {$n};
+};
+
+#NOP {Boot: read the marker once per process (a re-READ keeps what the first read found).};
+#NOP {Not on a reload replay: Drain[HINT] holds its default there, and the read deletes the marker.};
+#IF {"$Drain[HINT]" == "" && !@ReloadActive{}} {
+    _drain_hint_load;
+};

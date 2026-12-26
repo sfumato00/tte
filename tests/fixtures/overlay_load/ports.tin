@@ -1,0 +1,14 @@
+#NOP {overlay_load fixture: the game ports an overlay defines (task 10-09-oss-c1-decouple S9b, core/core.tin "Game ports").};
+#ALIAS {travel_ensure} {#NOP};
+#ALIAS {travel_abort} {#NOP};
+#ALIAS {travel_stop} {#NOP};
+#ALIAS {travel_unload} {#NOP};
+#ALIAS {loc_probe} {#NOP};
+#ALIAS {drain_hint_pin} {#NOP};
+#FUNCTION {Travel} {#RETURN {0}};
+#FUNCTION {TravelStopping} {#RETURN {0}};
+#FUNCTION {TravelTransit} {#RETURN {0}};
+#FUNCTION {TravelBanUntil} {#RETURN {0}};
+#FUNCTION {IsRoomEqualToCurrentRoom} {#RETURN {0}};
+#FUNCTION {LocNeedsProbe} {#RETURN {0}};
+#FUNCTION {DrainRoom} {#RETURN {{KIND}{NONE}{NODE}{}{WALK}{0}}};

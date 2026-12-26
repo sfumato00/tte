@@ -1,0 +1,15 @@
+#NOP Linter fixture -- NOT loadable game code. lint.pl judges this file as tests/cases.tin
+#NOP (scope_path). Expected output: selftest/expected.txt.
+
+#NOP ---- R015 / R016: must NOT fire in a test, which drives state on purpose ----
+#DELAY {t_st_step} {
+    #VARIABLE {Task[STATE]} {$TASK_STATES[COMPLETE]};
+    #VARIABLE {Char[State][busy]} {1};
+} {0.1};
+
+#NOP ---- R020: must NOT fire in a test, which seeds Vitals on purpose ----
+#VARIABLE {Vitals[内力]} {1000};
+
+#NOP ---- R023: must NOT fire in a test, which reads fixtures raw ----
+#CLASS {st_fixture} {READ} {./pkg/pkg_db.tin};
+#CLASS {st_fixture} {KILL};

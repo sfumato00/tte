@@ -1,0 +1,297 @@
+#!/usr/bin/env python3
+"""logq: read the tt-v3 event journal (log/events/<login>.jsonl, task 11-08-event-journal).
+
+  logq timeline --login L [--server S | --log-dir D] [--since T] [--until T] [--kind K ...] [--with-monitor] [--json]
+  logq ends [--login L] [--server S | --log-dir D] [--since T] [--until T] [--reason R ...] [--source S ...] [--json]
+
+timeline: one character's events in time order, merged from the live journal and its rotated
+archives (<login>.jsonl.N and <login>.jsonl.N.gz from config/logrotate.conf.in).
+--with-monitor adds the monitor state lines (log/monitor/<login>.jsonl*) as kind monitor.
+
+ends: why sessions ended (kind session_end, task 11-08-session-end-reason), every character
+when --login is left out. One row per end: each phase=complete line, plus a phase=requested
+line that no complete line followed (the process died without one: SIGKILL, power loss).
+--reason / --source (game, external, crash) filter, repeatable or comma-separated.
+
+T: an epoch (1762600000), a local date or time (2026-11-08, "2026-11-08 03:00[:05]"),
+or an age (90s, 30m, 2h, 7d: that long before now). --since is inclusive, --until exclusive.
+
+Output: a table "ts  kind  sev  fields", or with --json the original lines. Lines that are
+not a JSON object (a torn copytruncate write, a hand edit) are skipped; their count goes
+to stderr. Read-only; python3 standard library only. Formats written before the journal
+(log/system.log, incident events.log, ...) are not read.
+"""
+import argparse
+import datetime as dt
+import gzip
+import json
+import os
+import re
+import sys
+import time
+
+ENVELOPE = ("v", "ts", "epoch", "us", "login", "kind", "sev")
+LOGIN_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+SERVER_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+AGE_RE = re.compile(r"^(\d+)([smhd])$")
+AGE_UNIT = {"s": 1, "m": 60, "h": 3600, "d": 86400}
+
+
+def repo_root():
+    return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def resolve_log_dir(log_dir, server, root=None):
+    """Resolve the log root from --log-dir or --server (<repo>/log-<server>)."""
+    if log_dir is not None and server is not None:
+        raise ValueError("--log-dir and --server cannot be used together")
+    base = repo_root() if root is None else root
+    if server is not None:
+        if not SERVER_RE.fullmatch(server):
+            raise ValueError("invalid server %r" % server)
+        return os.path.join(base, "log-" + server)
+    return log_dir if log_dir is not None else os.path.join(base, "log")
+
+
+def parse_time(text, now=None):
+    """Seconds since the epoch for a --since / --until value; ValueError when unreadable."""
+    text = text.strip()
+    if re.fullmatch(r"\d{9,}", text):
+        return int(text)
+    m = AGE_RE.fullmatch(text)
+    if m:
+        return int((time.time() if now is None else now) - int(m.group(1)) * AGE_UNIT[m.group(2)])
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d"):
+        try:
+            return int(time.mktime(dt.datetime.strptime(text, fmt).timetuple()))
+        except ValueError:
+            continue
+    raise ValueError("unreadable time: %r" % text)
+
+
+def journal_files(directory, login):
+    """The files of one stream, oldest first: <login>.jsonl.N(.gz) by descending N, then the live file."""
+    base = login + ".jsonl"
+    try:
+        names = os.listdir(directory)
+    except FileNotFoundError:
+        return []
+    archives = []
+    for name in names:
+        m = re.fullmatch(re.escape(base) + r"\.(\d+)(\.gz)?", name)
+        if m:
+            archives.append((int(m.group(1)), name))
+    files = [os.path.join(directory, n) for _, n in sorted(archives, reverse=True)]
+    if base in names:
+        files.append(os.path.join(directory, base))
+    return files
+
+
+def read_lines(path):
+    opener = gzip.open if path.endswith(".gz") else open
+    with opener(path, "rt", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            line = line.rstrip("\n")
+            if line:
+                yield line
+
+
+def collect(paths, since, until, kinds, as_monitor, stats, order_base):
+    """(sort key, record, raw line) for the lines of paths inside the window."""
+    out = []
+    for file_no, path in enumerate(paths):
+        if since is not None:
+            try:
+                if os.path.getmtime(path) < since:
+                    continue  # nothing newer than the last write of the file
+            except OSError:
+                continue
+        for line_no, line in enumerate(read_lines(path)):
+            try:
+                rec = json.loads(line)
+                if not isinstance(rec, dict):
+                    raise ValueError
+                epoch = int(rec["epoch"])
+            except (ValueError, KeyError, TypeError):
+                stats["bad"] += 1
+                continue
+            if as_monitor:
+                rec = dict(rec)
+                rec["kind"] = "monitor"
+            kind = rec.get("kind")
+            if kinds and kind not in kinds:
+                continue
+            if since is not None and epoch < since:
+                continue
+            if until is not None and epoch >= until:
+                continue
+            try:
+                us = int(rec.get("us", 0))
+            except (ValueError, TypeError):
+                us = 0
+            out.append(((epoch, us, order_base, file_no, line_no), rec, line))
+    return out
+
+
+def show_value(value):
+    text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+    return text.replace("\\", "\\\\").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+
+
+def format_row(rec):
+    ts = rec.get("ts")
+    if not ts:
+        ts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(int(rec["epoch"])))
+    skip = ENVELOPE + (("src",) if rec.get("kind") == "monitor" else ())
+    fields = " ".join("%s=%s" % (k, show_value(v)) for k, v in rec.items() if k not in skip)
+    if rec.get("kind") == "monitor" and "src" in rec:
+        fields = ("src=%s " % show_value(rec["src"]) + fields).rstrip()
+    return "%s  %-12s %-8s %s" % (ts, rec.get("kind", ""), rec.get("sev", ""), fields)
+
+
+def cmd_timeline(args):
+    if not LOGIN_RE.fullmatch(args.login):
+        print("logq: invalid login %r" % args.login, file=sys.stderr)
+        return 2
+    try:
+        log_dir = resolve_log_dir(args.log_dir, args.server)
+        since = parse_time(args.since) if args.since else None
+        until = parse_time(args.until) if args.until else None
+    except ValueError as err:
+        print("logq: %s" % err, file=sys.stderr)
+        return 2
+    kinds = set()
+    for k in args.kind or []:
+        kinds.update(x for x in k.split(",") if x)
+    stats = {"bad": 0}
+    rows = collect(journal_files(os.path.join(log_dir, "events"), args.login),
+                   since, until, kinds, False, stats, 0)
+    if args.with_monitor:
+        rows += collect(journal_files(os.path.join(log_dir, "monitor"), args.login),
+                        since, until, None, True, stats, 1)
+    rows.sort(key=lambda r: r[0])
+    for _, rec, line in rows:
+        print(line if args.json else format_row(rec))
+    if stats["bad"]:
+        print("logq: skipped %d bad line(s)" % stats["bad"], file=sys.stderr)
+    return 0
+
+
+END_FIELDS = ("phase", "source", "reason", "detail", "by", "signal", "how", "pending", "attempts",
+              "room", "task", "incident", "tail", "buffer", "incident_error")
+
+
+def stream_logins(directory):
+    """The logins with a journal (live or archived) in directory, sorted."""
+    try:
+        names = os.listdir(directory)
+    except FileNotFoundError:
+        return []
+    out = set()
+    for name in names:
+        m = re.fullmatch(r"([A-Za-z0-9_-]+)\.jsonl(?:\.\d+(?:\.gz)?)?", name)
+        if m:
+            out.add(m.group(1))
+    return sorted(out)
+
+
+def end_rows(rows):
+    """The ends of one login's time-ordered session_end rows: complete lines, and a requested
+    line when the next session_end line is not a complete one (or there is none)."""
+    out = []
+    for i, row in enumerate(rows):
+        phase = row[1].get("phase")
+        if phase == "complete":
+            out.append(row)
+        elif phase == "requested":
+            nxt = rows[i + 1][1].get("phase") if i + 1 < len(rows) else None
+            if nxt != "complete":
+                out.append(row)
+    return out
+
+
+def format_end(rec):
+    ts = rec.get("ts") or time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(int(rec["epoch"])))
+    fields = " ".join("%s=%s" % (k, show_value(rec[k])) for k in END_FIELDS[3:]
+                      if rec.get(k) not in (None, ""))
+    return "%s  %-14s %-9s %-8s %-20s %s" % (ts, rec.get("login", ""), rec.get("phase", ""),
+                                             rec.get("source", ""), rec.get("reason", ""), fields)
+
+
+def split_values(values):
+    out = set()
+    for v in values or []:
+        out.update(x for x in v.split(",") if x)
+    return out
+
+
+def cmd_ends(args):
+    if args.login is not None and not LOGIN_RE.fullmatch(args.login):
+        print("logq: invalid login %r" % args.login, file=sys.stderr)
+        return 2
+    try:
+        log_dir = resolve_log_dir(args.log_dir, args.server)
+        since = parse_time(args.since) if args.since else None
+        until = parse_time(args.until) if args.until else None
+    except ValueError as err:
+        print("logq: %s" % err, file=sys.stderr)
+        return 2
+    reasons = split_values(args.reason)
+    sources = split_values(args.source)
+    events = os.path.join(log_dir, "events")
+    logins = [args.login] if args.login is not None else stream_logins(events)
+    stats = {"bad": 0}
+    ends = []
+    for order, login in enumerate(logins):
+        # The pairing needs the line after the window's last one: --until is applied after it.
+        rows = collect(journal_files(events, login), since, None, {"session_end"}, False, stats, order)
+        rows.sort(key=lambda r: r[0])
+        ends += end_rows(rows)
+    ends.sort(key=lambda r: r[0])
+    for key, rec, line in ends:
+        if until is not None and key[0] >= until:
+            continue
+        if reasons and rec.get("reason") not in reasons:
+            continue
+        if sources and rec.get("source") not in sources:
+            continue
+        print(line if args.json else format_end(rec))
+    if stats["bad"]:
+        print("logq: skipped %d bad line(s)" % stats["bad"], file=sys.stderr)
+    return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="logq", description=__doc__.split("\n\n")[0])
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--log-dir", default=None,
+                        help="the log root (default: <repo>/log)")
+    common.add_argument("--server", default=None,
+                        help="server name: resolves log root to <repo>/log-<server>")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    tl = sub.add_parser("timeline", parents=[common], help="one character's events in time order")
+    tl.add_argument("--login", required=True)
+    tl.add_argument("--since")
+    tl.add_argument("--until")
+    tl.add_argument("--kind", action="append", help="repeatable or comma-separated")
+    tl.add_argument("--with-monitor", action="store_true")
+    tl.add_argument("--json", action="store_true", help="print the original lines")
+    tl.set_defaults(func=cmd_timeline)
+    en = sub.add_parser("ends", parents=[common], help="why sessions ended (session_end lines)")
+    en.add_argument("--login", help="one character (default: every journal)")
+    en.add_argument("--since")
+    en.add_argument("--until")
+    en.add_argument("--reason", action="append", help="repeatable or comma-separated")
+    en.add_argument("--source", action="append",
+                    help="game, external or crash; repeatable or comma-separated")
+    en.add_argument("--json", action="store_true", help="print the original lines")
+    en.set_defaults(func=cmd_ends)
+    args = parser.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except BrokenPipeError:
+        sys.exit(0)

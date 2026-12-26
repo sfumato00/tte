@@ -1,0 +1,25 @@
+#NOP {R018 fixture, judged as pkg/preempter/cases.tin: a file that calls task_preempt (or task_preempt_run) must not};
+#NOP {read another module's private state: Task[CONTEXT], a <NAME>_CONTEXT table, Callback[ or Travel[ (task 10-23-fh-preempt-api E17).};
+
+#ALIAS {st_preempt} {
+    task_preempt {st} {test} {st_clean} {st_refused} {st_abandon};
+};
+
+#ALIAS {st_run} {
+    task_preempt_run {st} {sample step xx};
+};
+
+#NOP ---- R018: each pattern fires once ----
+#ALIAS {st_peek} {
+    #IF {&{Task[CONTEXT][CARRYING]}} {#NOP};
+    #IF {"$MODULE_CONTEXT[TARGET][READY]" == "1"} {#NOP};
+    #IF {&{Callback[ON_ARRIVE]}} {#NOP};
+    #IF {"$Travel[started]" == "1"} {#NOP};
+};
+
+#NOP ---- R018: must NOT fire in a #NOP, block or mid-line ----
+#NOP {Travel[started] and Callback[OWNER] are named here only};
+#ALIAS {st_peek_text} {
+    #NOP {Task[CONTEXT][CARRYING] is the module's own};
+    @TaskPreemptRefusal{st}; #NOP {MODULE_CONTEXT is not read};
+};

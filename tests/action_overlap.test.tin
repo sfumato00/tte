@@ -1,0 +1,207 @@
+#NOP {ACTION_OVERLAP: tt++ fires only one #ACTION per line, so an overlapping pattern shadows another.};
+#NOP {tte unit writes tests/generated/action_overlap.fixture.tin from every #ACTION in pkg/ tasks/ core/};
+#NOP {missions/ (e2e/ttekit/actions.py): sample lines, and one verbatim replica per distinct pattern whose};
+#NOP {body only records its id. No bot code is loaded. Each sample line is shown, the replica that fired is};
+#NOP {killed and the line is shown again until nothing fires, so tt++ itself yields every matcher in winner};
+#NOP {order (no #REGEXP: it ignores ~ and colour codes, research/probes.md P1). Allow-list (winner beats};
+#NOP {loser, by pattern text): tests/fixtures/action_overlap.allow.tsv. Hand samples for patterns the};
+#NOP {generator cannot sample: tests/fixtures/action_overlap.samples.tsv. Guide: docs/e2e-testing.md.};
+
+#CLASS {test_kit} {READ} {./tests/lib/kit.tin};
+TestBegin {ACTION_OVERLAP};
+#CONFIG {WORDWRAP} {OFF};
+
+#VARIABLE {AO[ok]} {0};
+#VARIABLE {AO[n]} {{actions}{0}{patterns}{0}{samples}{0}{allow}{0}{dups}{0}{problems}{0}};
+#VARIABLE {AO[armed]} {0};
+#VARIABLE {AO[nrep]} {0};
+#VARIABLE {AO[npairs]} {0};
+
+#NOP {Replica body: record the id and gag the replayed line, only while a sample is being replayed.};
+#ALIAS {_ao_hit} {
+    #IF {$AO[armed] == 1} {
+        #VARIABLE {AO[last]} {%1};
+        #LINE GAG;
+    };
+};
+
+#NOP {_ao_note: queue AO[msg] as a failure. Messages are printed by _ao_report through a variable, never};
+#NOP {through an alias argument, so $ % \ and <...> in patterns reach the output unchanged.};
+#ALIAS {_ao_note} {
+    #MATH {AO[nrep]} {$AO[nrep] + 1};
+    #VARIABLE {AO[rep][$AO[nrep]]} {$AO[msg]};
+};
+
+#NOP {_ao_matchers SID: AO[seq] = ids of all replicas that fire on AO[line][SID], winner first (a;b;c),};
+#NOP {AO[nf] = their count. Killed replicas are re-read afterwards. A replica that fires twice for one line};
+#NOP {means KILL did not remove it: the oracle is broken and the test fails.};
+#ALIAS {_ao_matchers} {
+    #VARIABLE {AO[seq]} {};
+    #VARIABLE {AO[nf]} {0};
+    #VARIABLE {AO[rounds]} {0};
+    #UNVARIABLE {AO[seen]};
+    #VARIABLE {AO[armed]} {1};
+    #VARIABLE {AO[go]} {1};
+    #WHILE {$AO[go] == 1} {
+        #VARIABLE {AO[last]} {0};
+        #MATH {AO[rounds]} {$AO[rounds] + 1};
+        #LINE GAG;
+        #SHOWME {$AO[line][%1]};
+        #IF {$AO[last] == 0} {
+            #VARIABLE {AO[go]} {0};
+        };
+        #ELSEIF {&AO[seen][$AO[last]] || $AO[rounds] > $AO[n][patterns]} {
+            #VARIABLE {AO[msg]} {oracle broken: replica $AO[pat][$AO[last]][where] fired again after #CLASS KILL on line [$AO[line][%1]] ($AO[src][%1])};
+            _ao_note;
+            #VARIABLE {AO[go]} {0};
+        };
+        #ELSE {
+            #VARIABLE {AO[seen][$AO[last]]} {1};
+            #IF {$AO[nf] == 0} {
+                #VARIABLE {AO[seq]} {$AO[last]};
+            };
+            #ELSE {
+                #CAT {AO[seq]} {;$AO[last]};
+            };
+            #MATH {AO[nf]} {$AO[nf] + 1};
+            #CLASS {ao_$AO[last]} {KILL};
+        };
+    };
+    #VARIABLE {AO[armed]} {0};
+    #FOREACH {$AO[seq]} {k} {
+        #CLASS {ao_$k} {READ} {$AO[dir]/r$k.tin};
+    };
+};
+
+#NOP {_ao_pair SID WINNER LOSER, mode count: count lines per pair. Mode judge: judge each pair once, at its};
+#NOP {first line: allowed (entry WINNER beats LOSER), wrong winner (entry LOSER beats WINNER) or unlisted.};
+#ALIAS {_ao_pair} {
+    #IF {"$AO[mode]" == "count"} {
+        #IF {&AO[pc][%2][%3] == 0} {
+            #VARIABLE {AO[pc][%2][%3]} {1};
+            #MATH {AO[npairs]} {$AO[npairs] + 1};
+        };
+        #ELSE {
+            #MATH {AO[pc][%2][%3]} {$AO[pc][%2][%3] + 1};
+        };
+    };
+    #ELSEIF {&AO[judged][%2][%3] == 0} {
+        #VARIABLE {AO[judged][%2][%3]} {1};
+        #IF {&AO[allow][%2][%3]} {
+            #VARIABLE {AO[used][$AO[allow][%2][%3]]} {1};
+        };
+        #ELSEIF {&AO[allow][%3][%2]} {
+            #VARIABLE {AO[used][$AO[allow][%3][%2]]} {1};
+            #VARIABLE {AO[msg]} {wrong winner: $AO[pat][%2][where] {$AO[pat][%2][text]} wins over $AO[pat][%3][where] {$AO[pat][%3][text]} on [$AO[line][%1]] ($AO[src][%1], $AO[pc][%2][%3] line(s)), but $AO[allowtxt][$AO[allow][%3][%2]]};
+            _ao_note;
+        };
+        #ELSE {
+            #VARIABLE {AO[msg]} {unlisted overlap: $AO[pat][%2][where] {$AO[pat][%2][text]} shadows $AO[pat][%3][where] {$AO[pat][%3][text]} on [$AO[line][%1]] ($AO[src][%1], $AO[pc][%2][%3] line(s))};
+            _ao_note;
+        };
+    };
+};
+
+#NOP {_ao_walk: call _ao_pair for every (winner, other matcher) of every sample line with 2+ matchers.};
+#ALIAS {_ao_walk} {
+    #LOOP {1} {$AO[n][samples]} {s} {
+        #IF {$AO[mn][$s] > 1} {
+            #VARIABLE {AO[w]} {0};
+            #FOREACH {$AO[m][$s]} {k} {
+                #IF {$AO[w] == 0} {
+                    #VARIABLE {AO[w]} {$k};
+                };
+                #ELSE {
+                    _ao_pair $s $AO[w] $k;
+                };
+            };
+        };
+    };
+};
+
+#ALIAS {_ao_run} {
+    #NOP {Pass 1: the matchers of every sample line.};
+    #LOOP {1} {$AO[n][samples]} {s} {
+        _ao_matchers $s;
+        #VARIABLE {AO[m][$s]} {$AO[seq]};
+        #VARIABLE {AO[mn][$s]} {$AO[nf]};
+        #FOREACH {$AO[seq]} {k} {
+            #VARIABLE {AO[in][$k][$s]} {1};
+        };
+    };
+    #NOP {Pass 2 (oracle guard): replaying each pattern's own sample after everything else must give the};
+    #NOP {same matchers, otherwise a killed replica was not restored and later lines were judged blind.};
+    #LOOP {1} {$AO[n][patterns]} {p} {
+        #VARIABLE {AO[s]} {$AO[pat][$p][own]};
+        _ao_matchers $AO[s];
+        #IF {"$AO[seq]" !== "$AO[m][$AO[s]]"} {
+            #VARIABLE {AO[msg]} {oracle broken: matchers of [$AO[line][$AO[s]]] changed from $AO[m][$AO[s]] to $AO[seq] between passes};
+            _ao_note;
+        };
+    };
+    #NOP {Self-check: every pattern fires on its own sample, so every #ACTION is really covered.};
+    #LOOP {1} {$AO[n][patterns]} {p} {
+        #VARIABLE {AO[s]} {$AO[pat][$p][own]};
+        #IF {&AO[in][$p][$AO[s]] == 0} {
+            #VARIABLE {AO[msg]} {no sample for $AO[pat][$p][where] {$AO[pat][$p][text]}: its sample [$AO[line][$AO[s]]] ($AO[src][$AO[s]]) does not fire it; add one to tests/fixtures/action_overlap.samples.tsv};
+            _ao_note;
+        };
+    };
+    #VARIABLE {AO[mode]} {count};
+    _ao_walk;
+    #VARIABLE {AO[mode]} {judge};
+    _ao_walk;
+    #IF {$AO[n][allow] > 0} {
+        #LOOP {1} {$AO[n][allow]} {k} {
+            #VARIABLE {AO[ln]} {$AO[allowline][$k]};
+            #IF {&AO[used][$AO[ln]] == 0} {
+                #VARIABLE {AO[msg]} {stale allow entry: $AO[allowtxt][$AO[ln]]: neither pattern wins over the other on any sample line; remove it};
+                _ao_note;
+            };
+        };
+    };
+    #IF {$AO[n][dups] > 0} {
+        #LOOP {1} {$AO[n][dups]} {k} {
+            #VARIABLE {AO[msg]} {$AO[dup][$k]};
+            _ao_note;
+        };
+    };
+    #IF {$AO[n][problems] > 0} {
+        #LOOP {1} {$AO[n][problems]} {k} {
+            #VARIABLE {AO[msg]} {$AO[problem][$k]};
+            _ao_note;
+        };
+    };
+};
+
+#NOP {_ao_report: drop the replicas first so report lines reach the screen untouched, then print.};
+#ALIAS {_ao_report} {
+    #IF {$AO[ok] == 1} {
+        #LOOP {1} {$AO[n][patterns]} {p} {
+            #CLASS {ao_$p} {KILL};
+        };
+    };
+    #IF {$AO[nrep] > 0} {
+        #LOOP {1} {$AO[nrep]} {k} {
+            #SHOWME {$Test[name] FAIL: $AO[rep][$k]};
+        };
+        #MATH {Test[failed]} {$Test[failed] + $AO[nrep]};
+    };
+    #SHOWME {ACTION_OVERLAP actions=$AO[n][actions] patterns=$AO[n][patterns] samples=$AO[n][samples] overlaps=$AO[npairs] allowed=$AO[n][allow] duplicates=$AO[n][dups]};
+};
+
+#NOP {The fixture exists only in the tte sandbox (generated per run), so its path goes through a variable};
+#NOP {that lint R005 does not resolve. A missing fixture prints FILE NOT FOUND, which tte reports as ERROR.};
+#VARIABLE {AO[fixture]} {./tests/generated/action_overlap.fixture.tin};
+#CLASS {action_overlap_fixture} {READ} {$AO[fixture]};
+#NOP {Top level: the three-argument #IF, a separate #ELSE statement is not chained here.};
+#IF {$AO[ok] == 1} {
+    _ao_run;
+} {
+    #VARIABLE {AO[msg]} {fixture not generated or generator failed: $AO[error]};
+    _ao_note;
+};
+_ao_report;
+
+TestEnd;
+#END {\};

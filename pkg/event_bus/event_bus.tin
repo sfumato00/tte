@@ -1,0 +1,194 @@
+#NOP {Engine event bus: tt++ program, session and I/O events become Events[...] here. Server text (login,};
+#NOP {throttle, prompts, listings, scans) is the game adapter: pkg/event_bus/event_bus_server.tin, READ by the};
+#NOP {overlay (task 10-09-oss-c1-decouple S3).};
+
+#NOP SYSTEM;
+
+#EVENT {CATCH PROCESSED LINE} {
+    #IF {{%1} == {%s}} {
+        #RETURN;
+    };
+
+    #LOCAL line %0;
+    #REPLACE line {\n} {};
+    #IF {"$line" == ""} {
+        #RETURN;
+    };
+    #NOP {Session UI (task 12-02-ui-scroll-highlight): a key line (UiHighlight, the overlay's port, pkg/pkg_ui.tin) is};
+    #NOP {shown as its plain text (%1) in the port's colour; the server's own colour codes would override a prefix.};
+    #NOP {Colours only: the same text, the same #LINE IGNORE {#SHOW} shape.};
+    #IF {"$Config[UI]" == "1" && &{UiHighlight[]}} {
+        #LOCAL plain {%1};
+        #REPLACE plain {\n} {};
+        #LOCAL col {@UiHighlightColour{{$plain}}};
+        #IF {"$col" !== ""} {
+            #LINE IGNORE {#SHOW {@OutputPrefix{} $col$plain<099>}};
+            #RETURN;
+        };
+    };
+    #LINE IGNORE {#SHOW {@OutputPrefix{} $line}};
+};
+
+#NOP {_CmdPrintable: a sent line with the control characters (0x01-0x1F, 0x7F) removed, every other byte};
+#NOP {kept (multibyte text too). Empty = nothing to treat as a command: an empty line, control characters};
+#NOP {only, or tt++'s own telnet negotiation (IAC WILL/DO/SB at login), told by 0xFF, a byte no UTF-8, GBK};
+#NOP {or BIG5 command contains. A line with an unbalanced brace misparses, as in the rest of this handler.};
+#NOP {Native on purpose: the former `#SCRIPT {printf | tr -cd '[:print:]'}` cost a process per sent line};
+#NOP {(24 ms, tt++ blocked), passed the line through /bin/sh, and depended on the locale tt++ ran in: a};
+#NOP {GBK / GB18030 / Big5 locale failed on the UTF-8 text (tr: Illegal byte sequence, no output), so an};
+#NOP {all-Chinese command counted as empty (the field report); C/POSIX dropped every non-ASCII byte; UTF-8};
+#NOP {dropped the telnet replies only because tr failed on them. Tasks 10-18-printable-cjk-empty, 10-21-test-friction.};
+#FUNCTION {_CmdPrintable} {
+    #LOCAL s {%1};
+    #IF {{$s} == {%*{\xFF}%*}} {
+        #RETURN {};
+    };
+    #REPLACE s {{[\x01-\x1F\x7F]}} {};
+    #RETURN {$s};
+};
+
+#EVENT {SEND OUTPUT} {
+    #IF {{%1} == {%s}} {
+        #RETURN;
+    };
+    #LOCAL output_cmd {%0};
+    #REPLACE output_cmd {\n} {};
+
+    #NOP {Connection broker attach handshake (pkg/pkg_connect.tin): never log, capture, echo, record in};
+    #NOP {Command[LEDGER], or arm the prompt watchdog (and never expose inline proxy credentials).};
+    #IF {{$output_cmd} == {BROKER ATTACH %*}} {
+        #RETURN;
+    };
+
+    #IF {&{Line[LOGIN_TAIL_OPEN]} && "$Line[LOGIN_TAIL_OPEN]" == "1"} {
+        #VARIABLE {Line[LOGIN_TAIL]} {};
+        #VARIABLE {Line[LOGIN_TAIL_CAND]} {};
+        #VARIABLE {Line[LOGIN_TAIL_OPEN]} {0};
+    };
+
+    #IF {&{Capture[ACTIVE]}} {
+        _capture_sent {$output_cmd};
+    };
+
+    #LOCAL _printable {@_CmdPrintable{{$output_cmd}}};
+    #IF {"$_printable" == ""} {
+        #RETURN;
+    };
+
+    #VARIABLE {Events[SESSION][COMMAND_SENT]} {@Epoch{}};
+
+    #NOP {Command response ledger (pkg/pkg_command_engine.tin): one outstanding entry per line on the wire, owned by OwnCtx};
+    #NOP {(set by the drain around Cmd) or -. Off (Command[LEDGER][ON] unset or 0): one comparison.};
+    #IF {"$Command[LEDGER][ON]" == "1"} {
+        #LOCAL _own {-};
+        #IF {&{OwnCtx} && "$OwnCtx" !== ""} {
+            #LOCAL _own {$OwnCtx};
+        };
+        _cmd_ledger_push {$_own} {@CmdRedact{{$_printable}}};
+    };
+
+    #NOP {Step log (pkg/pkg_steplog.tin). SteplogDirs too: killm steplog leaves Config[STEPLOG] (class config),};
+    #NOP {and an alias that is gone would go to the MUD as text from inside this handler.};
+    #IF {"$Config[STEPLOG]" == "1" && &{SteplogDirs}} {
+        _steplog_sent {$output_cmd};
+    };
+
+    #IF {@SAFT_CHECK{$output_cmd}} {
+        #NOP {SIZE is first written by the command engine's first drain run: the login answers of a new};
+        #NOP {process can go out before it (task 11-10-reconnect-min-gap), so an unset SIZE shows 0, not an empty count.};
+        #LOCAL size {0};
+        #IF {&{Command[HISTORY][SIZE]}} {
+            #LOCAL size {$Command[HISTORY][SIZE]};
+        };
+        #NOP {Session UI on: dim grey, so the server text stands out (task 12-02-ui-scroll-highlight).};
+        #LOCAL cmd_col {<ded>};
+        #IF {"$Config[UI]" == "1"} {
+            #LOCAL cmd_col {<g10>};
+        };
+        #NOP {print_echo (pkg/pkg_print.tin): queued while a server tail is held, so the echo neither flushes nor cuts it.};
+        #NOP {Without pkg_print (a unit test reading this file alone) the alias is missing and would go out as a line: #ECHO.};
+        #VARIABLE {_PrintEcho} {@OutputPrefix{} ${cmd_col}[CMD] 输入指令: @CmdRedact{{$output_cmd}} *** $size/$Command[THROTTLE][MAX]};
+        #IF {&{_PrintHold}} {
+            print_echo;
+        };
+        #ELSE {
+            #ECHO {$_PrintEcho};
+        };
+    };
+};
+
+#NOP {@InputHead{line}: the first command's verb, and its first argument only for a start verb (mi / mission / plan /};
+#NOP {task, literal case: the one consumer, pkg_fault's typed-start clear, reads it), single-spaced ('' for an empty};
+#NOP {line). The first command ends at ; or \; (RECEIVED INPUT passes a typed separator escaped, SUB_SEC); tt++ trims the};
+#NOP {argument. Pure. Task 10-24-fault-halt-across-reconnect E6: a typed line can carry a secret, so only its head is};
+#NOP {published; task 10-25-fh-bot-followups B1: any other verb is published alone, and a first command equal to the};
+#NOP {profile password (typed by hand at the echo-off password prompt) as <REDACTED> (@CmdRedact, pkg_helper).};
+#FUNCTION {InputHead} {
+    #LOCAL {s} {%1};
+    #REPLACE {s} {{\\?;.*$}} {};
+    #LOCAL {verb} {$s};
+    #REPLACE {verb} {{^\s*(\S*).*$}} {&2};
+    #IF {{$verb} !== {mi} && {$verb} !== {mission} && {$verb} !== {plan} && {$verb} !== {task}} {
+        #LOCAL {first} {$s};
+        #REPLACE {first} {{^\s+}} {};
+        #REPLACE {first} {{\s+$}} {};
+        #IF {{@CmdRedact{{$first}}} === {<REDACTED>}} {
+            #RETURN {<REDACTED>};
+        };
+        #RETURN {$verb};
+    };
+    #IF {"$s" == "{\s*\S+\s+\S.*}"} {
+        #REPLACE {s} {{^\s*(\S+)\s+(\S+).*$}} {&2 &3};
+    } {
+        #REPLACE {s} {{^\s*(\S*).*$}} {&2};
+    };
+    #RETURN {$s};
+};
+
+#NOP {A line typed at the terminal (tmux keys: an operator, send.sh, broadcast, the e2e harness's tte_finish). tt++};
+#NOP {fires it before it parses and runs the line, never for script, delay, ticker or server text (runtime.md). Publishes};
+#NOP {the head only, never the line. One handler per event name: a run script must not define its own.};
+#EVENT {RECEIVED INPUT} {
+    #VARIABLE {Events[INPUT][TYPED]} {@InputHead{%0}};
+};
+
+#NOP System;
+
+#EVENT {PROGRAM START} {
+    #VARIABLE {Events[PROGRAM][START]} {1};
+};
+
+#EVENT {PROGRAM TERMINATION} {
+    #VARIABLE {Events[PROGRAM][TERMINATION]} {1};
+};
+
+#EVENT {SESSION CONNECTED} {
+    #VARIABLE {Events[SESSION][CONNECTED]} {@Epoch{}};
+};
+
+#EVENT {SESSION DISCONNECTED} {
+    #VARIABLE {Events[SESSION][DISCONNECTED]} {@Epoch{}};
+};
+
+#NOP {SESSION DESTROYED: tt++ fires no SESSION DISCONNECTED for a #RUN session, only DESTROYED (src/session.c:709, :728),};
+#NOP {on #ZAP and on child exit, through check_all_events(ses) in the dying session, after the same UNLINK / close (:661) as the};
+#NOP {DISCONNECTED of a #SESSION: same session, same point. The proxy s1 (_connect, pkg/pkg_connect.tin) carries};
+#NOP {Session[RUN_CONNECTED] 1, set in s1 only with its CONNECTED publish, so it publishes DISCONNECTED here, once. A};
+#NOP {#SESSION s1 never has it (gts never does) and got its publish above; a refused #RUN never sets it. The operator's};
+#NOP {exit points this event at #END too (the adapter's exit alias). Never log %2 here: for a #RUN it is the socat command line.};
+#NOP {Task 10-25-fh-proxy-disconnect; tests/connect_proxy_session.test.tin, tests/connect_proxy_disconnect.test.tin.};
+#EVENT {SESSION DESTROYED} {
+    #IF {&{Session[RUN_CONNECTED]} && "$Session[RUN_CONNECTED]" == "1"} {
+        #VARIABLE {Events[SESSION][DISCONNECTED]} {@Epoch{}};
+    };
+};
+
+#EVENT {SESSION TIMED OUT} {
+    #VARIABLE {Events[SESSION][TIMED_OUT]} {@Epoch{}};
+};
+
+#EVENT {VARIABLE UPDATED Command[HISTORY][SIZE]} {
+    #IF {$Command[HISTORY][SIZE] == 0 && $Command[COMMAND][SIZE] == 0} {
+        #VARIABLE Events[COMMAND][EMPTY] {1};
+    };
+};

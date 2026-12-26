@@ -1,0 +1,216 @@
+#NOP {The shared test kit really fails, records and stubs; standalone pkg_print formats its prefix.};
+#NOP {tte unit exits 0 when a baseline FAIL turns PASS, so a kit whose Expect never fails would};
+#NOP {make every test vacuous without failing the run. This test is the guard.};
+
+#CLASS {test_kit} {READ} {./tests/lib/kit.tin};
+TestBegin {KIT_SELFTEST};
+
+#NOP {1. Expect / Fail / TestEnd, checked WITHOUT the kit: a neutered Expect or a forged TestEnd};
+#NOP {must not be able to hide its own breakage. The probe runs under another name, so its};
+#NOP {FAIL lines are not this test's verdict. Guard failures are printed raw (KitGuard).};
+#ALIAS {KitGuard} {
+    #MATH {Test[failed]} {$Test[failed] + 1};
+    #SHOWME {KIT_SELFTEST FAIL: kit guard: %1};
+};
+#VARIABLE {Test[probe_line]} {0};
+#VARIABLE {Test[probe_pass]} {0};
+#VARIABLE {Test[probe_summary]} {0};
+#ACTION {^KIT_PROBE FAIL: probe mismatch expected='a' actual='b'$} {
+    #VARIABLE {Test[probe_line]} {1};
+};
+#ACTION {^KIT_PROBE PASS$} {
+    #VARIABLE {Test[probe_pass]} {1};
+};
+#ACTION {^KIT_PROBE FAIL: 1 checks failed$} {
+    #VARIABLE {Test[probe_summary]} {1};
+};
+#VARIABLE {Test[name]} {KIT_PROBE};
+Expect {b} {a} {probe mismatch};
+Expect {same} {same} {probe match};
+TestEnd;
+#VARIABLE {Test[probe_failed]} {$Test[failed]};
+#VARIABLE {Test[name]} {KIT_SELFTEST};
+#VARIABLE {Test[failed]} {0};
+#UNACTION {^KIT_PROBE FAIL: probe mismatch expected='a' actual='b'$};
+#UNACTION {^KIT_PROBE PASS$};
+#UNACTION {^KIT_PROBE FAIL: 1 checks failed$};
+#IF {"$Test[probe_failed]" != "1"} {
+    KitGuard {Expect counted $Test[probe_failed] failures for one mismatch};
+};
+#IF {"$Test[probe_line]" != "1"} {
+    KitGuard {Fail did not print NAME FAIL: msg expected/actual};
+};
+#IF {"$Test[probe_pass]" != "0" || "$Test[probe_summary]" != "1"} {
+    KitGuard {TestEnd reported PASS or no failure summary for a failing test};
+};
+
+#NOP {2. TestStubCE.};
+TestStubCE;
+CE {look};
+cmd_transient {hp;score};
+Expect {$Test[cmd][count]} {2} {CE and cmd_transient are counted};
+Expect {$Test[cmd][last]} {hp;score} {last command keeps the whole argument};
+Expect {$Test[cmd][list][1]} {look} {commands are listed in order};
+Expect {$Test[cmd][list][2]} {hp;score} {second listed command};
+
+#NOP {3. TestClock / TestTick.};
+TestClock {100};
+Expect {@Epoch{}} {100} {clock without step stands still};
+TestTick {5};
+Expect {@Epoch{}} {105} {TestTick advances the clock};
+Expect {@MicroEpoch{}} {105000000} {MicroEpoch is the clock in microseconds};
+TestClock {10} {1};
+Expect {@Epoch{}} {11} {stepping clock advances before returning};
+Expect {@Epoch{}} {12} {stepping clock advances on every call};
+
+#NOP {4. TestStubLog / TestStubLoadm.};
+TestStubLog {record};
+Warn {first warning};
+Warn {second warning};
+Info {an info};
+Expect {$Test[log][Warn][count]} {2} {recorded warnings are counted};
+Expect {$Test[log][Warn][last]} {second warning} {last warning is kept};
+Expect {$Test[log][Info][count]} {1} {levels are recorded separately};
+TestStubLog {silent};
+Warn {dropped};
+Expect {$Test[log][Warn][count]} {2} {silent logging records nothing};
+TestStubLoadm;
+loadm {nothing};
+loadm {nothing};
+loadm {other};
+#NOP {Raw checks, not Expect: the kit must not vouch for itself.};
+#IF {"$Test[skipdep][nothing]" != "2" || "$Test[skipdep][other]" != "1"} {
+    KitGuard {TestStubLoadm records each skipped name: nothing=$Test[skipdep][nothing] other=$Test[skipdep][other]};
+};
+
+#NOP {5. Standalone pkg_print (OutputPrefix moved out of core/functions.tin), read AFTER the};
+#NOP {stubs as the ordering rule requires: the real module replaces the stubbed Info.};
+TestClock {1700000000};
+#CLASS {print} {READ} {./pkg/pkg_print.tin};
+#VARIABLE {Test[prefix]} {@OutputPrefix{}};
+#REGEXP {$Test[prefix]} {^%d-%d-%d %d:%d:%d$} {
+    #VARIABLE {Test[prefix_ok]} {1};
+} {
+    #VARIABLE {Test[prefix_ok]} {0};
+};
+Expect {$Test[prefix_ok]} {1} {OutputPrefix formats the clock as a timestamp ($Test[prefix])};
+#VARIABLE {Test[log][Info][count]} {0};
+Info {kit selftest info};
+Expect {$Test[log][Info][count]} {0} {real Info replaced the recording stub};
+
+#NOP {6. Assertion helpers, checked WITHOUT the kit like section 1: each probe runs under the};
+#NOP {KIT_PROBE name from a zero count, and the failures it records are compared raw. The};
+#NOP {selftest's own count is saved and restored around every probe.};
+#ALIAS {_kit_probe_begin} {
+    #VARIABLE {Test[saved_failed]} {$Test[failed]};
+    #VARIABLE {Test[name]} {KIT_PROBE};
+    #VARIABLE {Test[failed]} {0};
+};
+#NOP {_kit_probe_end WANT LABEL: WANT is the number of failures the probe must record.};
+#ALIAS {_kit_probe_end} {
+    #VARIABLE {Test[probe_failed]} {$Test[failed]};
+    #VARIABLE {Test[name]} {KIT_SELFTEST};
+    #VARIABLE {Test[failed]} {$Test[saved_failed]};
+    #IF {"$Test[probe_failed]" != "%1"} {
+        KitGuard {%2 recorded $Test[probe_failed] failures, expected %1};
+    };
+};
+#VARIABLE {Test[kit_dir]} {./.state/test/kit_selftest};
+#SYSTEM {rm -rf ./.state/test/kit_selftest; mkdir -p ./.state/test/kit_selftest; : > ./.state/test/kit_selftest/empty};
+
+_kit_probe_begin;
+ExpectFile {./tests/lib/kit.tin} {probe};
+_kit_probe_end {0} {ExpectFile passes on an existing file};
+_kit_probe_begin;
+ExpectFile {$Test[kit_dir]/missing} {probe};
+_kit_probe_end {1} {ExpectFile fails on a missing file};
+
+_kit_probe_begin;
+ExpectMissingFile {$Test[kit_dir]/missing} {probe};
+_kit_probe_end {0} {ExpectMissingFile passes on a missing file};
+_kit_probe_begin;
+ExpectMissingFile {./tests/lib/kit.tin} {probe};
+_kit_probe_end {1} {ExpectMissingFile fails on an existing file};
+
+_kit_probe_begin;
+ExpectFileContains {./tests/lib/kit.tin} {TestBegin} {probe};
+_kit_probe_end {0} {ExpectFileContains passes on present text};
+_kit_probe_begin;
+ExpectFileContains {./tests/lib/kit.tin} {kit-selftest-absent-text} {probe};
+_kit_probe_end {1} {ExpectFileContains fails on absent text};
+_kit_probe_begin;
+ExpectFileContains {$Test[kit_dir]/missing} {TestBegin} {probe};
+_kit_probe_end {1} {ExpectFileContains fails on a missing file};
+
+_kit_probe_begin;
+ExpectNonEmptyFile {./tests/lib/kit.tin} {probe};
+_kit_probe_end {0} {ExpectNonEmptyFile passes on a non-empty file};
+_kit_probe_begin;
+ExpectNonEmptyFile {$Test[kit_dir]/empty} {probe};
+_kit_probe_end {1} {ExpectNonEmptyFile fails on an empty file};
+
+_kit_probe_begin;
+ExpectGreater {3} {2} {probe};
+_kit_probe_end {0} {ExpectGreater passes when greater};
+_kit_probe_begin;
+ExpectGreater {2} {2} {probe};
+_kit_probe_end {1} {ExpectGreater fails when equal};
+_kit_probe_begin;
+ExpectGreater {1} {2} {probe};
+_kit_probe_end {1} {ExpectGreater fails when smaller};
+
+_kit_probe_begin;
+ExpectNear {10.05} {10} {0.1} {probe};
+_kit_probe_end {0} {ExpectNear passes above within tolerance};
+_kit_probe_begin;
+ExpectNear {9.95} {10} {0.1} {probe};
+_kit_probe_end {0} {ExpectNear passes below within tolerance};
+_kit_probe_begin;
+ExpectNear {10.2} {10} {0.1} {probe};
+_kit_probe_end {1} {ExpectNear fails above tolerance};
+_kit_probe_begin;
+ExpectNear {9.8} {10} {0.1} {probe};
+_kit_probe_end {1} {ExpectNear fails below tolerance};
+
+_kit_probe_begin;
+ExpectAtLeast {3} {2} {probe};
+_kit_probe_end {0} {ExpectAtLeast passes when greater};
+_kit_probe_begin;
+ExpectAtLeast {2} {2} {probe};
+_kit_probe_end {0} {ExpectAtLeast passes when equal};
+_kit_probe_begin;
+ExpectAtLeast {1} {2} {probe};
+_kit_probe_end {1} {ExpectAtLeast fails when smaller};
+
+#SYSTEM {rm -rf ./.state/test/kit_selftest};
+
+#NOP {7. TestNowUs and TestDeadline, raw checks. TestClock stubs Epoch, not TestNowUs. A deadline that};
+#NOP {fires calls _test_deadline_fire (recorded here instead of ending); TestDeadlineOff and a re-arm};
+#NOP {cancel the pending one (a fractional re-arm without UNDELAY would truncate 0.9 s to 0 and fire).};
+TestClock {100};
+TestNowUs {Test[us1]};
+TestNowUs {Test[us2]};
+#IF {$Test[us1] < 1000000000000000 || $Test[us2] < $Test[us1]} {
+    KitGuard {TestNowUs reads real microseconds, non-decreasing: $Test[us1] then $Test[us2]};
+};
+#VARIABLE {Test[deadline_hits]} {};
+#ALIAS {_test_deadline_fire} {#VARIABLE {Test[deadline_hits]} {$Test[deadline_hits]<%1>}};
+TestDeadline {kit_off} {0.1} {off};
+TestDeadlineOff {kit_off};
+TestDeadline {kit_rearm} {0.1} {rearm};
+TestDeadline {kit_rearm} {0.9} {rearm};
+TestDeadline {kit_fire} {0.1} {fire};
+TestNowUs {Test[us_before]};
+#DELAY {zz_kit_selftest_timers} {
+    TestNowUs {Test[us_after]};
+    #MATH {Test[us_gap]} {$Test[us_after] - $Test[us_before]};
+    #IF {$Test[us_gap] < 200000} {
+        KitGuard {a 0.2 s delay created after a TestNowUs read fires at least 200000 us later: $Test[us_gap]};
+    };
+    #IF {"$Test[deadline_hits]" != "<fire>"} {
+        KitGuard {only the armed deadline fired, once: $Test[deadline_hits]};
+    };
+    #LINE QUIET {#UNDELAY {zz_kit_rearm_deadline}};
+    TestEnd;
+    #END {\};
+} {0.2};

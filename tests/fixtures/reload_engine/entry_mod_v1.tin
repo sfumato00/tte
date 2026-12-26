@@ -1,0 +1,2 @@
+#NOP {reload_entry fixture rle_mod v1.};
+#ALIAS {rle_mod} {#VARIABLE {RlePing} {mod_v1}};

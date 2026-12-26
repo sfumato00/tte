@@ -1,0 +1,59 @@
+#NOP {pkg/pkg_sig.tin keepalive (task 10-09-oss-c1-decouple S10g): when the command queue empties it queues the game's};
+#NOP {keepalive port GamePort[KEEPALIVE], never a fixed command; unset or empty = nothing.};
+
+#CLASS {test_kit} {READ} {./tests/lib/kit.tin};
+TestBegin {SIG_KEEPALIVE};
+TestStubLog {record};
+TestStubCE;
+
+#CLASS {sig} {READ} {./pkg/pkg_sig.tin};
+
+#VARIABLE {Test[cmd]} {{count}{0}{last}{}{list}{}};
+#VARIABLE {Hooks[COMMAND][EMPTY][SIG]} {1};
+
+#VARIABLE {GamePort[KEEPALIVE]} {tk_alive};
+#VARIABLE {Test[cmd]} {{count}{0}{last}{}{list}{}};
+#VARIABLE {Hooks[COMMAND][EMPTY][SIG]} {1};
+Expect {$Test[cmd][count]|$Test[cmd][last]} {1|tk_alive} {SK-2 the port's value, not a fixed command};
+
+#VARIABLE {GamePort[KEEPALIVE]} {};
+#VARIABLE {Test[cmd]} {{count}{0}{last}{}{list}{}};
+#VARIABLE {Hooks[COMMAND][EMPTY][SIG]} {1};
+Expect {$Test[cmd][count]} {0} {SK-3 an empty port sends nothing};
+
+#UNVARIABLE {GamePort};
+#VARIABLE {Test[cmd]} {{count}{0}{last}{}{list}{}};
+#VARIABLE {Hooks[COMMAND][EMPTY][SIG]} {1};
+Expect {$Test[cmd][count]} {0} {SK-4 no port sends nothing};
+
+#NOP {SK-5 (task 12-11-task-zero-idle R8): a live EVENT task whose refresh holds the keepalive command polls the link};
+#NOP {itself (@TaskRefreshHas, pkg/pkg_task.tin; stubbed here): no keepalive. Otherwise it goes out as before.};
+#FUNCTION {TaskRefreshHas} {
+    #IF {"%1" === "hp"} {
+        #RETURN {$Test[polls]};
+    };
+    #RETURN {0};
+};
+#VARIABLE {Test[polls]} {1};
+#VARIABLE {Test[cmd]} {{count}{0}{last}{}{list}{}};
+#VARIABLE {Hooks[COMMAND][EMPTY][SIG]} {1};
+Expect {$Test[cmd][count]} {0} {SK-5 the task's refresh sends hp: no keepalive};
+#VARIABLE {Test[polls]} {0};
+#VARIABLE {Hooks[COMMAND][EMPTY][SIG]} {1};
+Expect {$Test[cmd][count]|$Test[cmd][last]} {1|hp} {SK-6 no such task: the keepalive goes out};
+
+#NOP {SK-7 / SK-8 (task 12-23-relog-login-complete-stall R5): suppress keepalive when Session[READY] is 0.};
+#VARIABLE {Session[READY]} {0};
+#VARIABLE {Command[KEEPALIVE_N]} {0};
+#VARIABLE {Test[cmd]} {{count}{0}{last}{}{list}{}};
+#VARIABLE {Hooks[COMMAND][EMPTY][SIG]} {1};
+Expect {$Test[cmd][count]|$Command[KEEPALIVE_N]} {0|0} {SK-7 unready session suppresses keepalive};
+
+#VARIABLE {Session[READY]} {1};
+#VARIABLE {Test[cmd]} {{count}{0}{last}{}{list}{}};
+#VARIABLE {Hooks[COMMAND][EMPTY][SIG]} {1};
+Expect {$Test[cmd][count]|$Test[cmd][last]|$Command[KEEPALIVE_N]} {1|hp|1} {SK-8 ready session sends keepalive};
+
+TestEnd;
+
+#END {\};

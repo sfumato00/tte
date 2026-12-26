@@ -1,0 +1,58 @@
+#NOP Config
+
+#NOP {Game adapter overlay that core/core.tin READs after the engine (task 10-09-oss-c1-decouple S2). A default};
+#NOP {only: a value set before this file loads (the e2e harness params, scenario [meta] overlay) is kept.};
+#IF {&{Config[OVERLAY]} == 0} {
+    #VARIABLE {Config[OVERLAY]} {./demo/overlay.tin};
+};
+
+#NOP {Config[RELOAD_ENABLED]: the hot reload command (docs/hot-reload.md). 1 lets `reload` run; a host turns it off in};
+#NOP {config_local.tin (read after this file). Which sessions the ops deploy agent reloads is its own allowlist};
+#NOP {(docs/ops-agent.md, deploy.reload).};
+#VARIABLE {Config[RELOAD_ENABLED]} {1};
+
+#CONFIG {CHARSET} {UTF-8};
+#CONFIG {DEBUG TELNET} {OFF};
+#CONFIG {CONNECT RETRY} {1};
+#CONFIG {HISTORY} {9999};
+#NOP {Config[PACKET_PATCH]: the session-wide hold; a login lowers it until LOGIN_COMPLETE and restores this value};
+#NOP {(pkg/pkg_session.tin, task 11-10-reconnect-min-gap).};
+#VARIABLE {Config[PACKET_PATCH]} {0.75};
+#NOP {Not on a hot reload replay: the live value may be a login's or a held one (pkg/pkg_session.tin, packet hold); the};
+#NOP {next transition applies a changed value.};
+#IF {"$Reload[ACTIVE]" != "1"} {
+    #CONFIG {PACKET PATCH} {$Config[PACKET_PATCH]};
+};
+#CONFIG {COLOR PATCH} {ON};
+#NOP {Config[PROMPT_EARLY]: release a complete game prompt on arrival instead of after PACKET PATCH (pkg/pkg_prompt_early.tin,};
+#NOP {task 12-13-smart-prompt-adoption). 0 off (default), 1 every bot, or a ; list of run.sh session names (the live A/B);};
+#NOP {only a tt++ built with patch 0005 v2 (third_party/tintin) acts on it. A host sets it in config_local.tin.};
+#VARIABLE {Config[PROMPT_EARLY]} {0};
+
+#NOP {Config[BROKER_ENABLED]: route s1 through the local mud-broker daemon (pkg/pkg_connect.tin, broker/).};
+#NOP {0 off (default), 1 every bot, or a ; list of session names (Profile[username] / SessionEnd[TMUX]).};
+#NOP {Requires Config[BROKER_PORT] (numeric 1..65535); empty keeps the broker disabled. A host sets it in config_local.tin.};
+#VARIABLE {Config[BROKER_ENABLED]} {0};
+#VARIABLE {Config[BROKER_HOST]} {127.0.0.1};
+#VARIABLE {Config[BROKER_PORT]} {};
+#VARIABLE {Config[BROKER_TTL]} {60};
+#VARIABLE {Config[BROKER_REPLAY]} {0};
+
+#NOP {Config[CONSOLE_LOG_DIR]: opt-in tmpfs directory for the per-session JSONL console ring (pkg/pkg_print.tin).};
+#NOP {Empty (default) disables writes so tests and default runs leave no files; a host enables it in config_local.tin};
+#NOP {(e.g. /dev/shm/ttv3/console). Config[CONSOLE_LOG_MAX_BYTES] caps each active <login>.jsonl before rotation.};
+#IF {&{Config[CONSOLE_LOG_DIR]} == 0} {
+    #VARIABLE {Config[CONSOLE_LOG_DIR]} {};
+};
+#IF {&{Config[CONSOLE_LOG_MAX_BYTES]} == 0} {
+    #VARIABLE {Config[CONSOLE_LOG_MAX_BYTES]} {131072};
+};
+
+#NOP disable ctrl+d to disconnect;
+#MACRO {\x04} {#NOP};
+
+#NOP {Not on a hot reload replay (the screen and the UI's splits stay; Reload[ACTIVE], not @ReloadActive{}: an entry};
+#NOP {may read this file before the engine).};
+#IF {"$Reload[ACTIVE]" != "1"} {
+    #SPLIT;
+};

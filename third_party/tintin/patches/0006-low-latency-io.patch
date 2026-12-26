@@ -1,0 +1,408 @@
+low latency io
+
+Add TTV3_LOW_LATENCY=1 event-driven socket wakeup in mainloop(), disable the
+100ms time_session/time_input idle-poll skip, enable TCP_NODELAY on MUD
+sockets, and re-arm Linux TCP_QUICKACK after reads. Also seed zero
+utime_next_tick / utime_next_delay on boot-time timers and fix fractional-
+second precedence in update_node_list(LIST_TICKER) when low latency is
+enabled. Automatically disabled when TTE_CLOCK_FILE is set so logical-clock
+e2e runs stay deterministic.
+
+Marker "TTV3-PATCH low-latency-io 2".
+---
+ src/data.c   |  10 +--
+ src/net.c    |  33 ++++++++
+ src/tintin.h |   1 +
+ src/update.c | 220 +++++++++++++++++++++++++++++++++++++++++++++++++--
+ 4 files changed, 252 insertions(+), 12 deletions(-)
+
+diff --git a/src/data.c b/src/data.c
+index 353195f..9a60d13 100644
+--- a/src/data.c
++++ b/src/data.c
+@@ -125,7 +125,7 @@ struct listroot *copy_list(struct session *ses, struct listroot *sourcelist, int
+ 				case LIST_TICKER:
+ 					node->val64 = gtd->utime + (long long) (tintoi(node->arg3) * 1000000.0);
+ 
+-					if (node->val64 < gtd->utime_next_tick)
++					if ((ttv3_low_latency_enabled() && gtd->utime_next_tick == 0) || node->val64 < gtd->utime_next_tick)
+ 					{
+ 						gtd->utime_next_tick = node->val64;
+ 					}
+@@ -210,7 +210,7 @@ struct listnode *create_node_list(struct listroot *root, char *arg1, char *arg2,
+ 		case LIST_DELAY:
+ 			node->val64 = (long long) tintoi(node->arg1);
+ 
+-			if (node->val64 < gtd->utime_next_delay)
++			if ((ttv3_low_latency_enabled() && gtd->utime_next_delay == 0) || node->val64 < gtd->utime_next_delay)
+ 			{
+ 				gtd->utime_next_delay = node->val64;
+ 			}
+@@ -219,7 +219,7 @@ struct listnode *create_node_list(struct listroot *root, char *arg1, char *arg2,
+ 		case LIST_TICKER:
+ 			node->val64 = gtd->utime + (long long) (tintoi(arg3) * 1000000.0);
+ 
+-			if (node->val64 < gtd->utime_next_tick)
++			if ((ttv3_low_latency_enabled() && gtd->utime_next_tick == 0) || node->val64 < gtd->utime_next_tick)
+ 			{
+ 				gtd->utime_next_tick = node->val64;
+ 			}
+@@ -264,9 +264,9 @@ struct listnode *update_node_list(struct listroot *root, char *arg1, char *arg2,
+ 		switch (root->type)
+ 		{
+ 			case LIST_TICKER:
+-				node->val64 = gtd->utime + (long long) tintoi(arg3) * 1000000;
++				node->val64 = gtd->utime + (ttv3_low_latency_enabled() ? (long long) (tintoi(arg3) * 1000000.0) : (long long) tintoi(arg3) * 1000000);
+ 
+-				if (node->val64 < gtd->utime_next_tick)
++				if ((ttv3_low_latency_enabled() && gtd->utime_next_tick == 0) || node->val64 < gtd->utime_next_tick)
+ 				{
+ 					gtd->utime_next_tick = node->val64;
+ 				}
+diff --git a/src/net.c b/src/net.c
+index 3431c48..bb0cab5 100644
+--- a/src/net.c
++++ b/src/net.c
+@@ -155,6 +155,18 @@ int connect_mud(struct session *ses, char *host, char *port)
+ 		syserr_printf(ses, "connect_mud: setsockopt:");
+ 	}
+ 
++#ifdef TCP_NODELAY
++	optval = 1;
++	setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &optval, sizeof(optval));
++#endif
++#ifdef TCP_QUICKACK
++	if (ttv3_low_latency_enabled())
++	{
++		optval = 1;
++		setsockopt(sock, IPPROTO_TCP, TCP_QUICKACK, &optval, sizeof(optval));
++	}
++#endif
++
+ 	if (gts->connect_retry == 0)
+ 	{
+ 		ses->connect_error = connect(sock, address->ai_addr, address->ai_addrlen);
+@@ -269,6 +281,20 @@ int connect_mud(struct session *ses, char *host, char *port)
+ 		syserr_printf(ses, "connect_mud: fcntl O_NDELAY|O_NONBLOCK");
+ 	}
+ 
++#ifdef TCP_NODELAY
++	{
++		int nodelay = 1;
++		setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
++	}
++#endif
++#ifdef TCP_QUICKACK
++	if (ttv3_low_latency_enabled())
++	{
++		int qack = 1;
++		setsockopt(sock, IPPROTO_TCP, TCP_QUICKACK, &qack, sizeof(qack));
++	}
++#endif
++
+ 	RESTRING(ses->session_ip, inet_ntoa(sockaddr.sin_addr));
+ 
+ 	return sock;
+@@ -401,6 +427,13 @@ int read_buffer_mud(struct session *ses)
+ 		pop_call();
+ 		return FALSE;
+ 	}
++#ifdef TCP_QUICKACK
++	if (ttv3_low_latency_enabled())
++	{
++		int qack = 1;
++		setsockopt(ses->socket, IPPROTO_TCP, TCP_QUICKACK, &qack, sizeof(qack));
++	}
++#endif
+ 	buffer[size] = 0;
+ 
+ 	ses->read_len = client_translate_telopts(ses, buffer, size);
+diff --git a/src/tintin.h b/src/tintin.h
+index d6f508f..73a92a5 100644
+--- a/src/tintin.h
++++ b/src/tintin.h
+@@ -2531,6 +2531,7 @@ extern void copy_nest_node(struct listroot *dst_root, struct listnode *dst, stru
+ #define __NET_H__
+ 
+ extern int connect_mud(struct session *ses, char *host, char *port);
++extern int ttv3_low_latency_enabled(void);
+ extern void write_line_mud(struct session *ses, char *line, int size);
+ extern int read_buffer_mud(struct session *ses);
+ extern void readmud(struct session *ses);
+diff --git a/src/update.c b/src/update.c
+index a5f8cb1..1b0b711 100644
+--- a/src/update.c
++++ b/src/update.c
+@@ -29,6 +29,13 @@
+ 
+ __attribute__((used)) static const char ttv3_patch_marker_eof[] = "TTV3-PATCH eof-replay 1";
+ 
++// ttv3 patch: identifies the build with event-driven socket wakeup, TCP_NODELAY/QUICKACK,
++// and zero idle-socket poll throttling under TTV3_LOW_LATENCY=1.
++
++__attribute__((used)) static const char ttv3_patch_marker_low_latency[] = "TTV3-PATCH low-latency-io 2";
++
++#include <errno.h>
++#include <unistd.h>
+ #include <sys/types.h>
+ #include <sys/time.h>
+ #include <fcntl.h>
+@@ -87,6 +94,195 @@ extern long long display_timer(struct session *ses, int timer);
+ extern void open_timer(int timer);
+ extern void close_timer(int timer);
+ 
++int ttv3_low_latency_enabled(void)
++{
++	static int cached = -1;
++
++	if (cached < 0)
++	{
++		if (getenv("TTE_CLOCK_FILE") != NULL)
++		{
++			cached = 0;
++		}
++		else
++		{
++			const char *v = getenv("TTV3_LOW_LATENCY");
++			cached = (v && strcmp(v, "1") == 0) ? 1 : 0;
++		}
++	}
++	return cached;
++}
++
++static void ttv3_low_latency_wait(unsigned long long deadline_utime)
++{
++	static int stdin_is_tty = -1;
++	int sub_iters = 0;
++
++	if (stdin_is_tty < 0)
++	{
++		stdin_is_tty = isatty(STDIN_FILENO) ? 1 : 0;
++	}
++
++	while (sub_iters++ < 64)
++	{
++		unsigned long long now = utime();
++
++		if (now >= deadline_utime)
++		{
++			break;
++		}
++
++		unsigned long long rem = deadline_utime - now;
++
++		if (gtd->utime_next_delay > 0)
++		{
++			if (gtd->utime_next_delay <= now)
++			{
++				open_timer(TIMER_UPDATE_DELAYS);
++				delay_update();
++				close_timer(TIMER_UPDATE_DELAYS);
++				continue;
++			}
++			unsigned long long drem = gtd->utime_next_delay - now;
++			if (drem < rem)
++			{
++				rem = drem;
++			}
++		}
++
++		// Named #DELAY {name} {body} {sec} lives in LIST_TICKER (shots=1), normally polled only
++		// every 100ms (PULSE_UPDATE_TICKS=10). Wake directly at gtd->utime_next_tick instead.
++		if (gtd->utime_next_tick > 0)
++		{
++			if (gtd->utime_next_tick <= now)
++			{
++				open_timer(TIMER_UPDATE_TICKS);
++				tick_update();
++				close_timer(TIMER_UPDATE_TICKS);
++				continue;
++			}
++			unsigned long long trem = gtd->utime_next_tick - now;
++			if (trem < rem)
++			{
++				rem = trem;
++			}
++		}
++
++		fd_set rfds, efds;
++		int maxfd = -1;
++		int watch_stdin = 0;
++		struct session *ses;
++
++		FD_ZERO(&rfds);
++		FD_ZERO(&efds);
++
++		if (stdin_is_tty && !HAS_BIT(gtd->flags, TINTIN_FLAG_NOHUP) && !gtd->detach_port && STDIN_FILENO >= 0 && STDIN_FILENO < FD_SETSIZE)
++		{
++			FD_SET(STDIN_FILENO, &rfds);
++			watch_stdin = 1;
++			if (STDIN_FILENO > maxfd)
++			{
++				maxfd = STDIN_FILENO;
++			}
++		}
++
++		for (ses = gts->next ; ses ; ses = ses->next)
++		{
++			if (HAS_BIT(ses->flags, SES_FLAG_CONNECTED) && ses->socket >= 0 && ses->socket < FD_SETSIZE)
++			{
++				FD_SET(ses->socket, &rfds);
++				FD_SET(ses->socket, &efds);
++				if (ses->socket > maxfd)
++				{
++					maxfd = ses->socket;
++				}
++			}
++		}
++
++		struct timeval tv;
++		tv.tv_sec  = (time_t) (rem / 1000000ULL);
++		tv.tv_usec = (suseconds_t) (rem % 1000000ULL);
++
++		int rv = select(maxfd + 1, maxfd >= 0 ? &rfds : NULL, NULL, maxfd >= 0 ? &efds : NULL, &tv);
++
++		if (rv < 0)
++		{
++			if (errno == EINTR)
++			{
++				continue;
++			}
++			break;
++		}
++
++		utime();
++
++		if (rv == 0)
++		{
++			int ran_timer = 0;
++
++			if (gtd->utime_next_delay > 0 && gtd->utime >= gtd->utime_next_delay)
++			{
++				open_timer(TIMER_UPDATE_DELAYS);
++				delay_update();
++				close_timer(TIMER_UPDATE_DELAYS);
++				ran_timer = 1;
++			}
++			if (gtd->utime_next_tick > 0 && gtd->utime >= gtd->utime_next_tick)
++			{
++				open_timer(TIMER_UPDATE_TICKS);
++				tick_update();
++				close_timer(TIMER_UPDATE_TICKS);
++				ran_timer = 1;
++			}
++			if (ran_timer)
++			{
++				continue;
++			}
++			break;
++		}
++
++		if (watch_stdin && FD_ISSET(STDIN_FILENO, &rfds))
++		{
++			open_timer(TIMER_UPDATE_INPUT);
++			update_input();
++			close_timer(TIMER_UPDATE_INPUT);
++		}
++
++		int sess_ready = 0;
++		for (ses = gts->next ; ses ; ses = ses->next)
++		{
++			if (HAS_BIT(ses->flags, SES_FLAG_CONNECTED) && ses->socket >= 0 && ses->socket < FD_SETSIZE)
++			{
++				if (FD_ISSET(ses->socket, &rfds) || FD_ISSET(ses->socket, &efds))
++				{
++					sess_ready = 1;
++					break;
++				}
++			}
++		}
++
++		if (sess_ready)
++		{
++			open_timer(TIMER_UPDATE_SESSIONS);
++			update_sessions();
++			close_timer(TIMER_UPDATE_SESSIONS);
++		}
++
++		if (gtd->utime_next_delay > 0 && gtd->utime >= gtd->utime_next_delay)
++		{
++			open_timer(TIMER_UPDATE_DELAYS);
++			delay_update();
++			close_timer(TIMER_UPDATE_DELAYS);
++		}
++		if (gtd->utime_next_tick > 0 && gtd->utime >= gtd->utime_next_tick)
++		{
++			open_timer(TIMER_UPDATE_TICKS);
++			tick_update();
++			close_timer(TIMER_UPDATE_TICKS);
++		}
++	}
++}
++
+ 
+ 
+ void mainloop(void)
+@@ -207,11 +403,14 @@ void mainloop(void)
+ 			close_timer(TIMER_UPDATE_PORT);
+ 		}	
+ 
+-		if (--pulse.update_ticks == 0)
++		if (--pulse.update_ticks == 0 || (ttv3_low_latency_enabled() && gtd->utime_next_tick > 0 && gtd->utime >= gtd->utime_next_tick))
+ 		{
+ 			open_timer(TIMER_UPDATE_TICKS);
+ 
+-			pulse.update_ticks = PULSE_UPDATE_TICKS;
++			if (pulse.update_ticks == 0)
++			{
++				pulse.update_ticks = PULSE_UPDATE_TICKS;
++			}
+ 
+ 			tick_update();
+ 
+@@ -283,9 +482,16 @@ void mainloop(void)
+ 
+ 		if (wait_time_val > 0)
+ 		{
+-			wait_time.tv_usec = wait_time_val;
++			if (ttv3_low_latency_enabled())
++			{
++				ttv3_low_latency_wait(end_utime + (unsigned long long) wait_time_val);
++			}
++			else
++			{
++				wait_time.tv_usec = wait_time_val;
+ 
+-			select(0, NULL, NULL, NULL, &wait_time);
++				select(0, NULL, NULL, NULL, &wait_time);
++			}
+ 		}
+ 		else
+ 		{
+@@ -302,7 +508,7 @@ void update_input(void)
+ 	static struct timeval timeout;
+ 	static unsigned char sleep;
+ 
+-	if (gtd->time_input < gtd->time)
++	if (!ttv3_low_latency_enabled() && gtd->time_input < gtd->time)
+ 	{
+ 		if (sleep++ < 10)
+ 		{
+@@ -358,7 +564,7 @@ void update_sessions(void)
+ 	struct session *ses;
+ 	int rv;
+ 
+-	if (gtd->time_session < gtd->time)
++	if (!ttv3_low_latency_enabled() && gtd->time_session < gtd->time)
+ 	{
+ 		if (sleep++ < 10)
+ 		{
+@@ -919,7 +1125,7 @@ void tick_update(void)
+ 
+ 				show_info(ses, LIST_TICKER, "#INFO TICKER {%s} INITIALIZED WITH TIMESTAMP {%lld}", node->arg1, node->val64);
+ 
+-				if (node->val64 < gtd->utime_next_tick)
++				if (!(node->shots == 1 && !HAS_BIT(root->flags, LIST_FLAG_IGNORE)) && node->val64 < gtd->utime_next_tick)
+ 				{
+ 					gtd->utime_next_tick = node->val64;
+ 				}

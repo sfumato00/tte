@@ -1,0 +1,127 @@
+#NOP {Early prompt release (task 12-13-smart-prompt-adoption, design.md "Guard"). A #PROMPT makes tt++ process a};
+#NOP {newline-less tail that matches it at once (RECEIVED LINE, then RECEIVED PROMPT) instead of holding it for};
+#NOP {PACKET PATCH. Only a binary with patches 0004 + 0005 v2 may carry one (third_party/tintin/README.md "Why 0004 /};
+#NOP {0005"): stock 2.02.61 garbles every held GBK tail, 0004 alone releases a held partial line, 0005 v1 overflows.};
+#NOP {The pattern is the game's (GamePort[PROMPT_RAW], the overlay); this module only decides whether it is defined.};
+#NOP {Defined iff PromptEarly[CAP] 1 (the running binary carries TTV3-PATCH prompt-whole-line N, N >= 2), the switch};
+#NOP {is on for this bot (@PromptEarlyWanted) and the port is set. Read in gts at load, so every s1 copies the result.};
+
+#NOP {Config[PROMPT_EARLY]: 0 (default) none; 1 every bot; a ; list of tmux session names (SessionEnd[TMUX], scripts/run.sh)};
+#NOP {only those (the live A/B). A host sets it in config_local.tin.};
+#IF {&{Config[PROMPT_EARLY]} == 0} {
+    #VARIABLE {Config[PROMPT_EARLY]} {0};
+};
+
+#NOP {PromptEarly[CAP] / [MARK]: the probe's result (1 / 0) and the marker line it read; kept across hot reload (a reload};
+#NOP {never probes, see the end of this file). [OVERRIDE]: the operator's prompt_early 0|1 (empty: Config decides); kept across reload, mirrored};
+#NOP {to gts so a reconnected s1 keeps it; a restart goes back to Config. [PAT]: the pattern defined now (empty: none).};
+state_keep {PromptEarly[CAP]};
+state_keep {PromptEarly[MARK]};
+state_keep {PromptEarly[OVERRIDE]};
+state_keep {PromptEarly[PAT]};
+
+#NOP {_prompt_early_probe [path]: read the patch marker of the tt++ binary at path, or of the running one (no argument):};
+#NOP {/proc/<tt++ pid>/exe on Linux, else the absolute argv[0] ps reports (run.sh and e2e/tte exec tt++ by absolute};
+#NOP {path). Fail closed: no output, a relative path, a grep error or an unparsable line -> CAP 0. A false 1 on a stock};
+#NOP {build would garble every held GBK line, a false 0 only keeps today's hold. #SCRIPT's sh is a child of tt++ ($PPID).};
+#NOP {No input for xargs (relative argv[0]): BSD xargs runs nothing, GNU xargs runs one grep on /dev/null; either prints nothing.};
+#ALIAS {_prompt_early_probe} {
+    #VARIABLE {PromptEarly[CAP]} {0};
+    #VARIABLE {PromptEarly[MARK]} {};
+    #IF {"%1" !== ""} {
+        #SCRIPT {_pe_mark} {LC_ALL=C grep -ao 'TTV3-PATCH prompt-whole-line [0-9]*' '%1' </dev/null 2>/dev/null};
+    } {
+        #SCRIPT {_pe_mark} {LC_ALL=C grep -ao 'TTV3-PATCH prompt-whole-line [0-9]*' /proc/$PPID/exe </dev/null 2>/dev/null || ps -o comm= -p $PPID | grep '^/' | xargs grep -ao 'TTV3-PATCH prompt-whole-line [0-9]*' 2>/dev/null};
+    };
+    #IF {&{_pe_mark[1]}} {
+        #VARIABLE {PromptEarly[MARK]} {$_pe_mark[1]};
+        #REGEXP {$_pe_mark[1]} {^TTV3-PATCH prompt-whole-line {[0-9]+}$} {
+            #IF {&1 >= 2} {
+                #VARIABLE {PromptEarly[CAP]} {1};
+            };
+        };
+    };
+    #UNVARIABLE {_pe_mark};
+};
+
+#NOP {@PromptEarlyWanted{}: 1 when the switch is on for this bot: the operator override, else Config[PROMPT_EARLY] (1, or};
+#NOP {a ; list naming SessionEnd[TMUX]). Anything else is 0.};
+#FUNCTION {PromptEarlyWanted} {
+    #IF {"$PromptEarly[OVERRIDE]" === "1" || "$PromptEarly[OVERRIDE]" === "0"} {
+        #RETURN {$PromptEarly[OVERRIDE]};
+    };
+    #IF {"$Config[PROMPT_EARLY]" === "1"} {
+        #RETURN {1};
+    };
+    #IF {"$Config[PROMPT_EARLY]" === "0" || "$Config[PROMPT_EARLY]" === "" || &{SessionEnd[TMUX]} == 0} {
+        #RETURN {0};
+    };
+    #IF {"$SessionEnd[TMUX]" !== "" && ";$Config[PROMPT_EARLY];" == "%*;$SessionEnd[TMUX];%*"} {
+        #RETURN {1};
+    };
+    #RETURN {0};
+};
+
+#NOP {_prompt_early_apply: define or remove the #PROMPT in this session, from CAP, the switch and the port. Idempotent;};
+#NOP {one Info per change. Row {0}: no split row, no gag (tt++ trigger.c check_all_prompts). Quiet: #PROMPT's message is};
+#NOP {screen output, which would end a held tail (pkg/pkg_print.tin).};
+#ALIAS {_prompt_early_apply} {
+    #LOCAL {pat} {};
+    #IF {"$PromptEarly[CAP]" === "1" && @PromptEarlyWanted{} == 1 && &{GamePort[PROMPT_RAW]} && "$GamePort[PROMPT_RAW]" !== ""} {
+        #LOCAL {pat} {$GamePort[PROMPT_RAW]};
+    };
+    #IF {"$pat" === "$PromptEarly[PAT]"} {
+        #RETURN;
+    };
+    #IF {"$PromptEarly[PAT]" !== ""} {
+        #LINE QUIET {#UNPROMPT {$PromptEarly[PAT]}};
+    };
+    #VARIABLE {PromptEarly[PAT]} {$pat};
+    #IF {"$pat" !== ""} {
+        #CLASS {prompt_early_rt} {ASSIGN} {#LINE QUIET {#PROMPT {$pat} {} {0}}};
+        Info {[prompt] 提示符即时释放：开启（$PromptEarly[MARK]）};
+    } {
+        Info {[prompt] 提示符即时释放：关闭};
+    };
+};
+
+#NOP {prompt_early [0|1]: the operator switch for this bot, at once and on the next reconnect (gts too); a restart};
+#NOP {goes back to Config[PROMPT_EARLY]. No argument: the state. The rollback of the live A/B is prompt_early 0.};
+#ALIAS {prompt_early} {
+    #IF {"%1" !== "0" && "%1" !== "1"} {
+        Info {[prompt] 提示符即时释放：binary $PromptEarly[CAP]（$PromptEarly[MARK]），Config $Config[PROMPT_EARLY]，override $PromptEarly[OVERRIDE]，生效 @PromptEarlyWanted{}，模式 $PromptEarly[PAT]};
+        #RETURN;
+    };
+    #VARIABLE {PromptEarly[OVERRIDE]} {%1};
+    _prompt_early_apply;
+    #INFO {SESSION} {SAVE};
+    #IF {"$info[SESSION][NAME]" !== "gts"} {
+        #gts #VARIABLE {PromptEarly[OVERRIDE]} {%1};
+        #gts _prompt_early_apply;
+    };
+    #UNVARIABLE {info[SESSION]};
+};
+
+#NOP {A hot reload never changes the #PROMPT. The replay KILLs class prompt_early, so PromptEarly is missing while this};
+#NOP {file is re-read and put back only after it (pkg/pkg_reload.tin); the #PROMPT lives on in prompt_early_rt, which a};
+#NOP {reload never KILLs. Probing or applying in the replay would define it from Config with the operator's override};
+#NOP {still missing, and the restored PAT would then hide it from prompt_early 0. So the replay sets defaults only: CAP 0};
+#NOP {(fail closed; the restore puts the live value back, a first reload onto this module keeps 0 until a restart).};
+#NOP {A changed pattern or switch takes prompt_early or a restart.};
+#IF {&{PromptEarly[CAP]} == 0} {
+    #IF {@ReloadActive{}} {
+        #VARIABLE {PromptEarly[CAP]} {0};
+        #VARIABLE {PromptEarly[MARK]} {};
+    } {
+        _prompt_early_probe;
+    };
+};
+#IF {&{PromptEarly[OVERRIDE]} == 0} {
+    #VARIABLE {PromptEarly[OVERRIDE]} {};
+};
+#IF {&{PromptEarly[PAT]} == 0} {
+    #VARIABLE {PromptEarly[PAT]} {};
+};
+#IF {!@ReloadActive{}} {
+    _prompt_early_apply;
+};

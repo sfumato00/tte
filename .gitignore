@@ -1,0 +1,19 @@
+# Local configuration and credentials: never commit
+config_local.tin
+state.conf
+profiles/
+
+# Runtime state and logs (the state root defaults to ./.state, see state.conf.example)
+.state/
+log/
+*.log
+
+# tte run artifacts (sandbox trees, logs, verdicts) and per-run generated files
+.e2e-runs/
+tests/generated/
+
+__pycache__/
+.pytest_cache/
+.DS_Store
+.idea/
+.vscode/

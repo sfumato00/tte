@@ -1,0 +1,37 @@
+#NOP helper
+
+#CLASS helper OPEN;
+
+#NOP {@SAFT_CHECK{cmd}: 0 when the sent command contains GamePort[ECHO_HIDE] (the overlay's helper account: not echoed),};
+#NOP {else 1. Unset or empty port: 1 (every command is echoed).};
+#FUNCTION SAFT_CHECK {
+    #LOCAL cmd %0;
+    #IF {&{GamePort[ECHO_HIDE]} && "$GamePort[ECHO_HIDE]" != ""} {
+        #IF {{$cmd} == {{.*}$GamePort[ECHO_HIDE]{.*}}} {
+            #RETURN 0;
+        };
+    };
+    #RETURN 1
+};
+
+#NOP {CmdRedact {line}: a sent command as it may be shown or logged. A line equal to the profile password};
+#NOP {or proxy password (after dropping CR; sent lines carry one) becomes <REDACTED>; any other line is};
+#NOP {returned with CR dropped. Whole-line match only: every password send is a line of its own, and a short};
+#NOP {password must not mask parts of other commands. Call it double-braced: @CmdRedact{{$cmd}}.};
+#FUNCTION {CmdRedact} {
+    #LOCAL s {%1};
+    #REPLACE {s} {\r} {};
+    #IF {&{Profile[password]}} {
+        #IF {{$Profile[password]} !== {} && {$s} === {$Profile[password]}} {
+            #RETURN {<REDACTED>};
+        };
+    };
+    #IF {&{Proxy[PASSWORD]}} {
+        #IF {{$Proxy[PASSWORD]} !== {} && {$s} === {$Proxy[PASSWORD]}} {
+            #RETURN {<REDACTED>};
+        };
+    };
+    #RETURN {$s};
+};
+
+#CLASS helper CLOSE;

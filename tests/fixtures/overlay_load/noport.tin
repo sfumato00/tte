@@ -1,0 +1,4 @@
+#NOP {overlay_load fixture: a complete overlay that sets no busy probe port (task 10-09-oss-c1-decouple S8).};
+#CLASS ov_fixture READ {./tests/fixtures/overlay_load/mod.tin};
+#CLASS ov_fixture_p READ {./tests/fixtures/overlay_load/ports.tin};
+#VARIABLE {OverlayLoaded} {1};

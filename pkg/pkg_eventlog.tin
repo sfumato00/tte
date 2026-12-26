@@ -1,0 +1,233 @@
+#NOP {Event journal: one JSON line per discrete event in log/events/<login>.jsonl (task 11-08-event-journal).};
+#NOP {Line format v1: {"v":1,"ts":"YYYY-MM-DD HH:MM:SS","epoch":N,"us":N,"login":"…","kind":"…","sev":"…",<fields>}.};
+#NOP {us is the microsecond part of the same instant as epoch. Every field value is a JSON string.};
+
+#IF {&{EventLog[DIR]} == 0} {
+    #VARIABLE {EventLog[DIR]} {./log/events/};
+    #IF {&{Config[LOG_ROOT]}} {
+        #VARIABLE {_el_rlen} {0};
+        #FORMAT {_el_rlen} {%L} {$Config[LOG_ROOT]};
+        #IF {$_el_rlen > 0} {
+            #VARIABLE {_el_root} {$Config[LOG_ROOT]};
+            #REPLACE {_el_root} {{/+$}} {};
+            #VARIABLE {_el_bad} {0};
+            #VARIABLE {_el_ok} {0};
+            #REGEXP {$_el_root} {{(^|/)\.\.(/|$)}} {
+                #VARIABLE {_el_bad} {1};
+            };
+            #REGEXP {$_el_root} {{^/$}} {
+                #VARIABLE {_el_bad} {1};
+            };
+            #REGEXP {$_el_root} {{^[A-Za-z0-9_./][A-Za-z0-9_./-]*$}} {
+                #VARIABLE {_el_ok} {1};
+            };
+            #IF {!$_el_bad && $_el_ok} {
+                #VARIABLE {EventLog[DIR]} {$_el_root/events/};
+            };
+            #UNVARIABLE {_el_root};
+            #UNVARIABLE {_el_bad};
+            #UNVARIABLE {_el_ok};
+        };
+        #UNVARIABLE {_el_rlen};
+    };
+};
+state_init {EventLog[MADE]} {};
+
+#NOP {@JsonStr{name}: the value of the variable NAMED by the argument (a caller #LOCAL or a global; unset = empty),};
+#NOP {JSON-escaped for a #LINE LOG text: the variable is read by name so MUD text is never substituted a second time.};
+#NOP {#REPLACE writes its replacement literally and #LINE LOG reads one level of backslash escapes, so a backslash};
+#NOP {is stored as four and written as two. Braces become { / } (an unbalanced brace would break the};
+#NOP {argument), $ becomes $ (tt++ substitutes a function result once more) and control characters become};
+#NOP {\t \r \n or \u00XX. The result decodes to the original text; the quotes are the caller's.};
+#FUNCTION {JsonStr} {
+    #LOCAL _js {};
+    #IF {&{%1}} {
+        #LOCAL _js {$%1};
+    };
+    #REPLACE {_js} {\\} {\\\\};
+    #REPLACE {_js} {"} {\\"};
+    #REPLACE {_js} {\x7B} {\\u007b};
+    #REPLACE {_js} {\x7D} {\\u007d};
+    #REPLACE {_js} {\x24} {\\u0024};
+    #REPLACE {_js} {\t} {\\t};
+    #REPLACE {_js} {\r} {\\r};
+    #REPLACE {_js} {\n} {\\n};
+    #VARIABLE {_JsonStrCtl} {0};
+    #REGEXP {$_js} {{[\x01-\x1F]}} {
+        #VARIABLE {_JsonStrCtl} {1};
+    };
+    #IF {$_JsonStrCtl} {
+        #LOCAL _jc {};
+        #LOCAL _jch {};
+        #LOCAL _jhex {};
+        #LOOP {1} {31} {_jc} {
+            #FORMAT {_jch} {%a} {$_jc};
+            #FORMAT {_jhex} {%X} {$_jc};
+            #IF {$_jc < 16} {
+                #LOCAL _jhex {0$_jhex};
+            };
+            #REPLACE {_js} {$_jch} {\\u00$_jhex};
+        };
+    };
+    #UNVARIABLE {_JsonStrCtl};
+    #RETURN {$_js};
+};
+
+#NOP {@EventLogLogin{}: @SessionId{} (else $Profile[username]) when it is a safe file name, else nouser. MUD text never names a file.};
+#FUNCTION {EventLogLogin} {
+    #LOCAL _sid {@SessionId{}};
+    #IF {"$_sid" == "{^[A-Za-z0-9_-]+$}"} {
+        #RETURN {$_sid};
+    };
+    #IF {&{Profile[username]} == 0} {
+        #RETURN {nouser};
+    };
+    #IF {"$Profile[username]" == "{^[A-Za-z0-9_-]+$}"} {
+        #RETURN {$Profile[username]};
+    };
+    #RETURN {nouser};
+};
+
+#NOP {@EventLogPath{}: the journal file of the current session.};
+#FUNCTION {EventLogPath} {
+    #LOCAL _el_dir {$EventLog[DIR]};
+    #LOCAL _el_is_def {0};
+    #REGEXP {$_el_dir} {{^\./log/events/$}} {
+        #VARIABLE {_el_is_def} {1};
+    };
+    #IF {$_el_is_def && &{Config[LOG_ROOT]}} {
+        #LOCAL _el_rlen {0};
+        #FORMAT {_el_rlen} {%L} {$Config[LOG_ROOT]};
+        #IF {$_el_rlen > 0} {
+            #LOCAL _lr {$Config[LOG_ROOT]};
+            #REPLACE {_lr} {{/+$}} {};
+            #LOCAL _lr_bad {0};
+            #LOCAL _lr_ok {0};
+            #REGEXP {$_lr} {{(^|/)\.\.(/|$)}} {
+                #VARIABLE {_lr_bad} {1};
+            };
+            #REGEXP {$_lr} {{^/$}} {
+                #VARIABLE {_lr_bad} {1};
+            };
+            #REGEXP {$_lr} {{^[A-Za-z0-9_./][A-Za-z0-9_./-]*$}} {
+                #VARIABLE {_lr_ok} {1};
+            };
+            #IF {!$_lr_bad && $_lr_ok} {
+                #LOCAL _el_dir {$_lr/events/};
+            } {
+                #RETURN {};
+            };
+        };
+    };
+    #RETURN {$_el_dir@EventLogLogin{}.jsonl};
+};
+
+#NOP {EventLog {kind} {SEV} {name;name;…}: append one journal line. kind and each name: [a-z][a-z0-9_]*;};
+#NOP {SEV: [A-Z]+. Each name is a caller variable (usually a #LOCAL) that becomes the field "name": its value.};
+#NOP {Values go by name, not as an argument: an alias argument would substitute MUD text twice, and a table};
+#NOP {cannot hold an unbalanced brace. A bad token drops the whole line with a Warn (no malformed line).};
+#ALIAS {EventLog} {
+    #LOCAL _el_kind {%1};
+    #LOCAL _el_sev {%2};
+    #LOCAL _el_names {%3};
+    #IF {"$_el_kind" != "{^[a-z][a-z0-9_]*$}"} {
+        Warn {[EventLog] unsafe kind token, line dropped};
+        #RETURN;
+    };
+    #IF {"$_el_sev" != "{^[A-Z]+$}"} {
+        Warn {[EventLog] unsafe severity for kind $_el_kind, line dropped};
+        #RETURN;
+    };
+    #LOCAL _el_dir {$EventLog[DIR]};
+    #LOCAL _el_is_def {0};
+    #REGEXP {$_el_dir} {{^\./log/events/$}} {
+        #VARIABLE {_el_is_def} {1};
+    };
+    #IF {$_el_is_def && &{Config[LOG_ROOT]}} {
+        #LOCAL _el_rlen {0};
+        #FORMAT {_el_rlen} {%L} {$Config[LOG_ROOT]};
+        #IF {$_el_rlen > 0} {
+            #LOCAL _lr {$Config[LOG_ROOT]};
+            #REPLACE {_lr} {{/+$}} {};
+            #LOCAL _lr_bad {0};
+            #LOCAL _lr_ok {0};
+            #REGEXP {$_lr} {{(^|/)\.\.(/|$)}} {
+                #VARIABLE {_lr_bad} {1};
+            };
+            #REGEXP {$_lr} {{^/$}} {
+                #VARIABLE {_lr_bad} {1};
+            };
+            #REGEXP {$_lr} {{^[A-Za-z0-9_./][A-Za-z0-9_./-]*$}} {
+                #VARIABLE {_lr_ok} {1};
+            };
+            #IF {!$_lr_bad && $_lr_ok} {
+                #LOCAL _el_dir {$_lr/events/};
+            } {
+                Warn {[EventLog] unsafe journal directory, line dropped};
+                #RETURN;
+            };
+        };
+    };
+    #LOCAL _el_dir_clean {$_el_dir};
+    #REPLACE {_el_dir_clean} {{/+$}} {};
+    #VARIABLE {_EventLogTraversal} {0};
+    #VARIABLE {_EventLogDirOk} {0};
+    #REGEXP {$_el_dir_clean} {{(^|/)\.\.(/|$)}} {
+        #VARIABLE {_EventLogTraversal} {1};
+    };
+    #REGEXP {$_el_dir_clean} {{^/$}} {
+        #VARIABLE {_EventLogTraversal} {1};
+    };
+    #REGEXP {$_el_dir_clean} {{^[A-Za-z0-9_./][A-Za-z0-9_./-]*$}} {
+        #VARIABLE {_EventLogDirOk} {1};
+    };
+    #LOCAL _el_trav {$_EventLogTraversal};
+    #LOCAL _el_ok {$_EventLogDirOk};
+    #UNVARIABLE {_EventLogTraversal};
+    #UNVARIABLE {_EventLogDirOk};
+    #IF {$_el_trav || !$_el_ok} {
+        Warn {[EventLog] unsafe journal directory, line dropped};
+        #RETURN;
+    };
+    #LOCAL _el_dir {$_el_dir_clean/};
+    #LOCAL _el_body {};
+    #LOCAL _el_k {};
+    #LOCAL _el_v {};
+    #NOP {Validate every name before the first value is read: a #RETURN inside #FOREACH is not relied on.};
+    #LOCAL _el_bad {0};
+    #FOREACH {$_el_names} {_el_k} {
+        #IF {"$_el_k" != "{^[a-z][a-z0-9_]*$}" || "$_el_k" == "{^(v|ts|epoch|us|login|kind|sev)$}"} {
+            #LOCAL _el_bad {1};
+        };
+    };
+    #IF {$_el_bad} {
+        Warn {[EventLog] unsafe or reserved field name for kind $_el_kind, line dropped};
+        #RETURN;
+    };
+    #FOREACH {$_el_names} {_el_k} {
+        #LOCAL _el_v {@JsonStr{$_el_k}};
+        #LOCAL _el_body {$_el_body,"$_el_k":"$_el_v"};
+    };
+    #IF {"$EventLog[MADE]" !== "$_el_dir"} {
+        #SCRIPT {_el_mk} {if [ ! -L "$_el_dir_clean" ]; then mkdir -p -- "$_el_dir_clean" >/dev/null 2>&1 && printf 'ok\n'; fi};
+        #LOCAL _el_mk_ok {};
+        #IF {&{_el_mk[1]}} {
+            #LOCAL _el_mk_ok {$_el_mk[1]};
+        };
+        #UNVARIABLE {_el_mk};
+        #IF {"$_el_mk_ok" !== "ok"} {
+            Warn {[EventLog] mkdir failed for $_el_dir, line dropped};
+            #RETURN;
+        };
+        #VARIABLE {EventLog[MADE]} {$_el_dir};
+    };
+    #LOCAL _el_micro {@MicroEpoch{}};
+    #LOCAL _el_epoch {0};
+    #LOCAL _el_us {0};
+    #MATH {_el_epoch} {$_el_micro / 1000000};
+    #MATH {_el_us} {$_el_micro % 1000000};
+    #LOCAL _el_ts {};
+    #FORMAT {_el_ts} {%t} {{%Y-%m-%d %H:%M:%S}{$_el_epoch}};
+    #LOCAL _el_login {@EventLogLogin{}};
+    #LINE LOGMODE PLAIN {#LINE LOG {$_el_dir$_el_login.jsonl} {{"v":1,"ts":"$_el_ts","epoch":$_el_epoch,"us":$_el_us,"login":"$_el_login","kind":"$_el_kind","sev":"$_el_sev"$_el_body}}};
+};

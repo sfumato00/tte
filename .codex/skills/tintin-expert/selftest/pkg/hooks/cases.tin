@@ -1,0 +1,25 @@
+#NOP Linter fixture -- NOT loadable game code. lint.pl judges this file as pkg/hooks/cases.tin
+#NOP (scope_path). Expected output: selftest/expected.txt.
+
+#NOP ---- R019: must NOT fire: the marker names the #EVENT below it ----
+#NOP {hook-leaf Events[ST][OK] Hooks[ST][OK] 10};
+#NOP {hook-fanout Events[ST][OK] {1}};
+#EVENT {VARIABLE UPDATED Events[ST][OK]} {
+    #VARIABLE Hooks[ST][OK] {1};
+};
+
+#NOP ---- R019: must NOT fire: a subscriber, not a fan-out ----
+#EVENT {VARIABLE UPDATED Hooks[ST][OK]} {
+    #NOP;
+};
+
+#NOP ---- R019: fires: no marker above the fan-out ----
+#EVENT {VARIABLE UPDATED Exception[ST][BARE]} {
+    #VARIABLE Hooks[ST][BARE] {1};
+};
+
+#NOP ---- R019: fires: the marker names another source ----
+#NOP {hook-fanout Events[ST][OTHER] {1}};
+#EVENT {VARIABLE UPDATED Events[ST][WRONG]} {
+    #VARIABLE Hooks[ST][WRONG] {1};
+};

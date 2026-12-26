@@ -1,0 +1,5 @@
+# tt++ lint baseline for tt-v3 -- accepted pre-existing findings.
+# Regenerate:  bash .codex/skills/tintin-expert/lint.sh --update-baseline
+# Format: <rule>\t<file>\t<count>.  A count going up, or a new
+# (rule, file) pair, is a NEW finding and fails the run.
+R006	pkg/pkg_db.tin	1

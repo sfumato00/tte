@@ -1,0 +1,6 @@
+#NOP {Fixture for tests/class_ownership.test.tin (ii): a nested READ into the SAME class, then new names};
+#NOP {(the shape tasks/ used under pkg/pkg_task.tin _task_load before task 10-19-task-base-read-leak).};
+#FUNCTION {CoSameBefore} {#RETURN 1};
+#CLASS {co_same} {READ} {./tests/fixtures/class_ownership/inner_same.tin};
+#FUNCTION {CoSameAfter} {#RETURN 1};
+#VARIABLE {CoSameVar} {1};

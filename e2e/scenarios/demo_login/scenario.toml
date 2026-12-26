@@ -1,0 +1,120 @@
+# Demo world login (demo/main.tin + demo/overlay.tin, UTF-8 wire). The toy town server sends a banner and the
+# `Login:` prompt; the [session] hook answers with the name and the password in one burst; the welcome line
+# completes the login and the prompt follows.
+[meta]
+name = 'demo_login'
+description = 'demo world: Login: prompt → name + password burst → welcome → LOGIN_COMPLETE, Session[READY] 1, prompt published'
+timeout = 60
+strict = true
+synthetic = true
+synthetic_reason = 'the demo world is a fictional toy server that exists only in these scenarios; there is nothing to capture'
+main = './demo/main.tin'
+overlay = './demo/overlay.tin'
+charset = 'utf-8'
+
+[[step]]
+on = 'connect'
+send = ['玩具镇演示服务器\n这里只有积木、发条和一位很忙的镇长。\n', 'Login: ']
+
+[[step]]
+expect = '^e2etest$'
+label = 'name'
+
+[[step]]
+expect = '.+'
+secret = true
+label = 'password'
+send = '\n你推开小木门，走进了玩具镇。\n> '
+
+[[assert]]
+kind = 'steps'
+desc = 'every step consumed: name, password'
+
+[[assert]]
+kind = 'commands'
+op = 'contains_in_order'
+value = ['e2etest', '<SECRET>']
+desc = 'the Login: prompt was answered with the name, then the password, with no prefix'
+covers = ['EVENT|pkg/hooks/hooks.tin|VARIABLE UPDATED Events[SESSION][LOGIN]', 'EVENT|pkg/pkg_session.tin|VARIABLE UPDATED Hooks[SESSION][LOGIN][session]']
+
+[[assert]]
+kind = 'state'
+path = 'Reload[ENTRY]'
+op = 'eq'
+value = './e2e/harness/entry.tin'
+desc = 'the hot reload engine named the outermost entry file (the harness entry; demo/main.tin is an inner one)'
+covers = ['ALIAS|pkg/pkg_reload.tin|reload_entry_begin']
+
+[[assert]]
+kind = 'state'
+path = 'Reload[SEEN][core]'
+op = 'nonempty'
+desc = 'the boot loaded its modules through class_read, which recorded them for a reload'
+covers = ['ALIAS|pkg/pkg_reload.tin|class_read', 'ALIAS|pkg/pkg_reload.tin|_reload_record']
+
+[[assert]]
+kind = 'state'
+path = 'Reload[ENTRY_OPEN]'
+op = 'missing'
+desc = 'the entry file closed class entry at its end (no class left open after boot)'
+covers = ['ALIAS|pkg/pkg_reload.tin|reload_entry_end']
+
+[[assert]]
+kind = 'state'
+path = 'Events[SESSION][LOGIN_COMPLETE]'
+op = 'nonempty'
+desc = 'the welcome line published LOGIN_COMPLETE'
+
+[[assert]]
+kind = 'state'
+path = 'Session[READY]'
+op = 'eq'
+value = '1'
+desc = 'the LOGIN_COMPLETE hook marked the session ready'
+covers = ['EVENT|pkg/hooks/hooks.tin|VARIABLE UPDATED Events[SESSION][LOGIN_COMPLETE]', 'EVENT|pkg/pkg_session.tin|VARIABLE UPDATED Hooks[SESSION][LOGIN_COMPLETE]']
+
+[[assert]]
+kind = 'state'
+path = 'Hooks[SYSTEM][PROMPT]'
+op = 'eq'
+value = '1'
+desc = 'the prompt was published and the prompt fan-out ran (its last write)'
+covers = ['EVENT|pkg/hooks/hooks.tin|VARIABLE UPDATED Events[SYSTEM][PROMPT]']
+
+[[assert]]
+kind = 'state'
+path = 'Conn[SERVER][PORT]'
+op = 'nonempty'
+desc = 'conn took the server of Profile[SERVER] from Servers'
+
+[[assert]]
+kind = 'session_log'
+op = 'not_contains'
+value = '[Error]'
+desc = 'the demo boot logs no Error: the overlay loaded, BUSY_PROBE and every game port are defined'
+
+[[assert]]
+kind = 'tty'
+op = 'not_contains'
+value = '未定义游戏端口'
+desc = 'no game port is missing: core.tin checks them before the session log opens, so only the screen shows that Error (TravelTransit was missing, task 12-05-travel-pipelined-walker)'
+
+[[assert]]
+kind = 'session_log'
+op = 'not_contains'
+value = 'E2eTest1'
+desc = 'the password never reaches the screen'
+
+[[assert]]
+kind = 'unmatched'
+op = 'empty'
+desc = 'the engine sent nothing the demo server does not know'
+
+[[assert]]
+kind = 'external_calls'
+op = 'empty'
+desc = 'no blocked network/tool calls'
+
+[end]
+after_step = 3
+settle = 4

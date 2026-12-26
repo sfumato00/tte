@@ -1,0 +1,161 @@
+#NOP {Plan module: hot-start a planner rule set the way `mission <name>` starts a mission (task 10-18, plan).};
+#NOP {  plan <name>   stop an active mission and the old plan, task off, read plans/plan_<name>.tin into class};
+#NOP {                plan_module, then evaluate the rules at once.};
+#NOP {  plan off      as mission off: planner off, rules cleared, class plan_module killed, task off.};
+#NOP {  plan          show the active plan and the planner state.};
+#NOP {A plan file sets itself up (loadm planner; planner clear; planner_add_rule ...; planner on), so a bare};
+#NOP {#READ of it still works (runs/util/mcd.tin). Plan and mission exclude each other: mission_load};
+#NOP {(pkg/pkg_mission.tin) calls plan_stop while Plan[NAME] exists.};
+#NOP {Class ownership (tests/class_ownership.test.tin): the nested #CLASS planner READ of loadm planner keeps};
+#NOP {the plan file's later names in plan_module, so plan off removes them and class planner stays.};
+#NOP {Anything a READ creates synchronously (delays, new variables, also from aliases it calls) joins the};
+#NOP {class being read; hence no task may start inside the READ (placeholder in plan_start).};
+
+#NOP {Hot reload: version of this module's state shape. Raise it when a reload must convert live state, with};
+#NOP {reload_migrate_plan {old} {new} (docs/hot-reload.md, State versions).};
+#VARIABLE {StateVersion[plan]} {1};
+
+#ALIAS {plan} {
+    #SWITCH {"%1"} {
+        #CASE {""} {
+            plan_show;
+        };
+        #CASE {"off"} {
+            plan_off;
+        };
+        #DEFAULT {
+            plan_start {%1};
+        };
+    };
+};
+
+#ALIAS {plan_show} {
+    #IF {&{Plan[NAME]} == 0} {
+        Info {[plan] 当前没有活动的 plan。};
+        #RETURN;
+    };
+    Info {[plan] 当前 plan: $Plan[NAME]};
+    #VARIABLE {Planner};
+};
+
+#NOP {@PlanFileExists{NAME}: 1 when NAME is a valid plan name (lower-case letters, digits and _; it becomes a path)};
+#NOP {and plans/plan_NAME.tin exists, else 0. plan_start and task activate plan (task 12-11-activate-plan-fight) share it.};
+#FUNCTION {PlanFileExists} {
+    #LOCAL {name} {%1};
+    #IF {"$name" != "{^[a-z0-9_]+$}"} {
+        #RETURN 0;
+    };
+    #SCRIPT {_plan_file_check} {test -f './plans/plan_$name.tin' && echo 1 || echo 0};
+    #LOCAL {found} {$_plan_file_check[1]};
+    #UNVARIABLE {_plan_file_check};
+    #IF {"$found" == "1"} {
+        #RETURN 1;
+    };
+    #RETURN 0;
+};
+
+#NOP {plan_start NAME. The name is checked before anything changes: lower-case letters, digits and _ only};
+#NOP {(it becomes a path), and plans/plan_NAME.tin must exist; otherwise one Error and nothing else. While halted};
+#NOP {(task 10-24-fault-halt-across-reconnect E3) it is refused first and stops nothing; so it is while the shutdown latch};
+#NOP {of the same name is 1 (after the name check, before the file check).};
+#ALIAS {plan_start} {
+    #LOCAL {name} {%1};
+    #IF {"@FaultHalted{}" == "1"} {
+        fault_start_refused {plan $name};
+        #RETURN;
+    };
+    #IF {"@DrainLatched{}" == "1"} {
+        Info {[drain] 重启前排空中：不启动 plan $name（drain off 解除）。};
+        #RETURN;
+    };
+    #IF {"@ResumeClaimed{}" == "1"} {
+        Info {[resume] 恢复接管中：忽略默认启动 plan $name。};
+        #RETURN;
+    };
+    #IF {"$name" != "{^[a-z0-9_]+$}"} {
+        Error {[plan] 无效的 plan 名称: $name};
+        #RETURN;
+    };
+    #NOP {Graceful-shutdown latch shared with the mission of the same name (pkg/pkg_mission.tin): once mission};
+    #NOP {shutdown <name> set it, plan <name> is refused like mi <name> and stops nothing.};
+    #LOCAL {shutdown_key} {};
+    #FORMAT {shutdown_key} {%u} {$name};
+    #IF {"$MissionControl[SHUTDOWN][$shutdown_key]" == "1" && "@ResumeRestoringPlan{}" != "1"} {
+        Info {[plan] $name shutdown 已锁定，本进程不再启动 $name plan。};
+        #RETURN;
+    };
+    #IF {"@PlanFileExists{$name}" != "1"} {
+        Error {[plan] 找不到 plan 文件: ./plans/plan_$name.tin};
+        #RETURN;
+    };
+
+    #IF {&{Mission[NAME]}} {
+        Info {[plan] 停止使命 $Mission[NAME]};
+        mission_unload;
+    };
+    plan_stop;
+    task off;
+
+    Info {[plan] 开启 plan $name};
+    #VARIABLE {Plan[NAME]} {$name};
+
+    #NOP {The plan file ends with planner on, which evaluates at once. A task started inside the READ would};
+    #NOP {put its delays and new variables into plan_module. A placeholder Task[NAME] blocks planner_eval during};
+    #NOP {the READ (a task still stopping after task off blocks it the same way and is left alone).};
+    #LOCAL {placeholder} {0};
+    #LOCAL {had_task} {&{Task}};
+    #IF {&{Task[NAME]} == 0} {
+        #LOCAL {placeholder} {1};
+        #VARIABLE {Task[NAME]} {_plan_loading};
+    };
+    class_read {plan_module} {./plans/plan_$name.tin};
+    #IF {$placeholder && "$Task[NAME]" === "_plan_loading"} {
+        #IF {$had_task} {
+            #UNVARIABLE {Task[NAME]};
+        };
+        #ELSE {
+            #UNVARIABLE {Task};
+        };
+    };
+
+    #NOP {Apply saved plan progress flags after the plan file sets defaults and before first planner_eval.};
+    #IF {"@ResumeRestoringPlan{}" == "1"} {
+        _resume_apply_plan_extra;
+    };
+
+    #NOP {The first evaluation after a switch is not held back by the previous plan's cooldown.};
+    #IF {&{Planner}} {
+        #VARIABLE {Planner[LAST_EVAL]} {0};
+        planner_eval;
+    };
+    #IF {"@ResumeReady{}" == "1"} {
+        resume_checkpoint_save {transition};
+    };
+};
+
+#NOP {plan_stop: unload the active plan, leave the task alone. No-op without an active plan: the planner};
+#NOP {may not be loaded then, and an unknown word would go to the MUD as text. The planner variables are};
+#NOP {written directly for the same reason (a killm planner while a plan runs removes the planner alias).};
+#ALIAS {plan_stop} {
+    #IF {&{Plan[NAME]} == 0} {
+        #RETURN;
+    };
+    Info {[plan] 卸载 plan $Plan[NAME]};
+    #IF {&{Planner}} {
+        #VARIABLE {Planner[STATE]} {0};
+        #VARIABLE {Planner[RULES]} {};
+    };
+    class_kill {plan_module};
+    #UNVARIABLE {Plan};
+};
+
+#ALIAS {plan_off} {
+    #IF {&{Plan[NAME]} == 0} {
+        Info {[plan] 当前没有活动的 plan。};
+    };
+    plan_stop;
+    task off;
+    #IF {&{Task[MODULE]} == 0 && "@ResumeReady{}" == "1"} {
+        resume_checkpoint_save {transition};
+    };
+};

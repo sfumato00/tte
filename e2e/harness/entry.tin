@@ -1,0 +1,102 @@
+#NOP tte scenario entry. Never run by hand: e2e/tte run writes the sandbox copy of;
+#NOP e2e/harness/params.tin (TTE[PORT], TTE[RUN_DIR], TTE[USER]) and a fake profile.;
+#NOP {Hot reload entry (docs/hot-reload.md), as every bot entry file: the engine first, then this file names itself};
+#NOP {and opens class entry, so a scenario's reload re-reads the bot as production does; conn is a start command.};
+#NOP {tte diff --base <rev> overlays this harness on the base revision (e2e/ttekit/sandbox.py): a revision from before};
+#NOP {the engine has no pkg/pkg_reload.tin (_tte_engine 0), so every engine step has its pre-engine form: class};
+#NOP {OPEN / #READ / CLOSE (what #CLASS READ is) and the class main READ, the conn without guard.};
+#LINE QUIET {#CLASS {reload} {READ} {./pkg/pkg_reload.tin}};
+#VARIABLE {_tte_engine} {0};
+#IF {&{Reload}} {
+    #VARIABLE {_tte_engine} {1};
+    reload_entry_begin {./e2e/harness/entry.tin};
+};
+
+#IF {$_tte_engine} {
+    class_read {tte_params} {./e2e/harness/params.tin};
+} {
+    #CLASS {tte_params} {OPEN};
+    #READ {./e2e/harness/params.tin};
+    #CLASS {tte_params} {CLOSE};
+};
+#NOP Entry: TTE[MAIN] ([meta] main, written only when set), else ./main.tin. The READ stays at;
+#NOP top level (not inside the #IF body) so the default boot is read exactly as before.;
+#VARIABLE {_tte_main} {./main.tin};
+#IF {&{TTE[MAIN]} && "$TTE[MAIN]" != ""} {
+    #VARIABLE {_tte_main} {$TTE[MAIN]};
+};
+#IF {!$_tte_engine} {
+    #CLASS {main} {OPEN};
+};
+#READ {$_tte_main};
+#IF {!$_tte_engine} {
+    #CLASS {main} {CLOSE};
+};
+#UNVARIABLE {_tte_main};
+
+#CONFIG {LOG MODE} {PLAIN};
+#NOP Logical clock (TTE[CLOCK] = logical, written by e2e/tte run): every session gets the;
+#NOP same random seed so runs repeat (TTE[SEED]: a perturbed run's own seed, else 1012).;
+#NOP Without the key (--clock real) nothing changes.;
+#EVENT {SESSION CREATED} {
+    #LOG APPEND {$TTE[RUN_DIR]/session.log};
+    #IF {&{TTE[CLOCK]} && "$TTE[CLOCK]" == "logical"} {
+        #IF {&{TTE[SEED]}} {
+            #LINE QUIET {#CONFIG {RANDOM SEED} {$TTE[SEED]}};
+        };
+        #ELSE {
+            #LINE QUIET {#CONFIG {RANDOM SEED} {1012}};
+        };
+    };
+};
+
+#NOP State dump into RUN_DIR/<dir>/: plain WRITE skips class members, so every class;
+#NOP is written separately (CLASS WRITE keeps current runtime values).;
+#ALIAS {tte_dump} {
+    #INFO {CLASSES} {SAVE};
+    #FOREACH {*info[CLASSES][]} {_tte_i} {
+        #CLASS {$info[CLASSES][$_tte_i][arg1]} WRITE {$TTE[RUN_DIR]/%1/class_$info[CLASSES][$_tte_i][arg1].tin};
+    };
+    #WRITE {$TTE[RUN_DIR]/%1/_noclass.tin};
+};
+
+#NOP Finish: dump state, stop reconnects, exit. Never use ZAP here (tt++ 2.02.61 crashes).;
+#ALIAS {tte_finish} {
+    tte_dump {state_s1};
+    #gts tte_dump {state_gts};
+    #VARIABLE {Session[NO_RECONNECT]} {1};
+    #gts #VARIABLE {Session[NO_RECONNECT]} {1};
+    #SHOWME {@@TTE:DONE@@};
+    #END {\};
+};
+
+#NOP In-band control: the fake MUD sends this line when the scenario is done.;
+#NOP Without a live connection the harness types tte_finish instead.;
+#ACTION {^@@TTE:DUMP@@$} {
+    tte_finish;
+};
+
+#NOP Scenario-specific configuration ([meta] setup), after modules load.;
+#IF {$_tte_engine} {
+    class_read {tte_setup} {./e2e/harness/setup.tin};
+} {
+    #CLASS {tte_setup} {OPEN};
+    #READ {./e2e/harness/setup.tin};
+    #CLASS {tte_setup} {CLOSE};
+};
+
+#NOP Network guard (after setup, right before conn): every configured server points at;
+#NOP the local fake MUD and no proxy is used.;
+#FOREACH {*Servers[]} {_tte_srv} {
+    #VARIABLE {Servers[$_tte_srv]} {{HOST}{127.0.0.1}{PORT}{$TTE[PORT]}};
+};
+#UNVARIABLE {_tte_srv};
+#UNVARIABLE {Proxy};
+#IF {$_tte_engine} {
+    reload_entry_end {./e2e/harness/entry.tin};
+    #IF {!@ReloadActive{}} {
+        conn $TTE[USER];
+    };
+} {
+    conn $TTE[USER];
+};

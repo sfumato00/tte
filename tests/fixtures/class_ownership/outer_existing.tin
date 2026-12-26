@@ -1,0 +1,3 @@
+#NOP {Fixture for tests/class_ownership.test.tin (iv): writes keys of a variable created outside the class.};
+#VARIABLE {CoExisting[A]} {9};
+#VARIABLE {CoExisting[B]} {2};

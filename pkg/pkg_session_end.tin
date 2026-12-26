@@ -1,0 +1,372 @@
+#NOP Session end: why every session ended (task 11-08-session-end-reason);
+#NOP {One journal kind, session_end (log/events/<login>.jsonl, pkg/pkg_eventlog.tin): phase=requested when a quit is};
+#NOP {asked for (reason token, detail, context, the TAIL incident), phase=complete when the session really ends (the};
+#NOP {goodbye line, a disconnect, the end of tt++ with a request open, an external signal or a crash). The game side};
+#NOP {(pkg/pkg_quit.tin quit_for, the emergency exits) names the reason; the engine side (this file) records it.};
+#NOP {SessionEnd[REASON] lives as long as the tt++ process: every quit request re-arms the 1 s retry, so a later quit};
+#NOP {is a retry of the same intent (attempts only). DONE (complete written for this connection) is cleared on connect;};
+#NOP {CLOSED (complete written for the request) lets an explicit new reason open a new request, never the fallback.};
+
+#NOP {Needs pkg/pkg_logging.tin (IncidentRecord) and pkg/pkg_eventlog.tin (EventLog) at call time, which core loads first;};
+#NOP {it reads neither (a module test that reads pkg_quit keeps its own clock and stubs). Without them it records nothing.};
+
+#NOP {The file is read by several modules; keep a running request across re-reads.};
+#IF {&{SessionEnd[ATTEMPTS]} == 0} {
+    state_init {SessionEnd[REASON]} {};
+    state_init {SessionEnd[DETAIL]} {};
+    state_init {SessionEnd[REQUESTED_AT]} {0};
+    state_init {SessionEnd[ATTEMPTS]} {0};
+    state_init {SessionEnd[RECORDED]} {0};
+    state_init {SessionEnd[CLOSED]} {0};
+    state_init {SessionEnd[DONE]} {0};
+    state_init {SessionEnd[OPENED]} {0};
+};
+#NOP {An unrequested disconnect keeps a TAIL at most once per DISCONNECT_TAIL_T seconds per tt++ process (a reconnect};
+#NOP {storm: a full server drops every login); the others write the line with incident_error=throttled. The time is};
+#NOP {mirrored to gts like the request, so the next s1 keeps it.};
+#IF {&{SessionEnd[DISCONNECT_TAIL_AT]} == 0} {
+    state_init {SessionEnd[DISCONNECT_TAIL_AT]} {0};
+    #VARIABLE {SessionEnd[DISCONNECT_TAIL_T]} {600};
+};
+#NOP {SessionEnd[TMUX]: the tmux session of this bot (scripts/run.sh starts it as TTV3_SESSION=<name> tt++ …), the name};
+#NOP {of its end marker. Empty (a bot not started by run.sh, the harness): no marker is read.};
+#IF {&{SessionEnd[TMUX]} == 0} {
+    #VARIABLE {SessionEnd[TMUX]} {};
+    #SCRIPT {_SessionEndTmux} {printf '%s\n' "$TTV3_SESSION"};
+    #IF {&{_SessionEndTmux[1]} && "$_SessionEndTmux[1]" == "{^[A-Za-z0-9_]+$}"} {
+        #VARIABLE {SessionEnd[TMUX]} {$_SessionEndTmux[1]};
+    };
+    #UNVARIABLE {_SessionEndTmux};
+};
+
+#NOP {@SessionId{}: canonical per-session identifier (Config[SESSION_ID] -> SessionEnd[TMUX] -> Profile[username]),};
+#NOP {validated against ^[A-Za-z0-9_]+$; empty when none is valid.};
+#FUNCTION {SessionId} {
+    #IF {&{Config[SESSION_ID]} && "$Config[SESSION_ID]" == "{^[A-Za-z0-9_]+$}"} {
+        #RETURN {$Config[SESSION_ID]};
+    };
+    #IF {&{SessionEnd[TMUX]} && "$SessionEnd[TMUX]" == "{^[A-Za-z0-9_]+$}"} {
+        #RETURN {$SessionEnd[TMUX]};
+    };
+    #IF {&{Profile[username]} && "$Profile[username]" == "{^[A-Za-z0-9_]+$}"} {
+        #RETURN {$Profile[username]};
+    };
+    #RETURN {};
+};
+
+#NOP {@SessionEndQuiet{}: 1 in gts while another session exists. gts has no socket, so its quit reaches no server: a};
+#NOP {timer or hook that gts inherited (#SESSION copies gts's lists, the harness setup #DELAY) runs try_quit in both};
+#NOP {and only the session's quit counts. gts alone (a unit test, between reconnects) records. The crash path is apart.};
+#FUNCTION {SessionEndQuiet} {
+    #INFO {SESSION} {SAVE};
+    #IF {"$info[SESSION][NAME]" !== "gts"} {
+        #RETURN {0};
+    };
+    #INFO {SESSIONS} {SAVE};
+    #LOCAL ses {};
+    #FOREACH {*info[SESSIONS][]} {ses} {
+        #IF {"$ses" !== "gts"} {
+            #RETURN {1};
+        };
+    };
+    #RETURN {0};
+};
+
+#NOP {@SessionEndToken{text}: text when it is a reason / by token ([a-z][a-z0-9_]*), else empty.};
+#FUNCTION {SessionEndToken} {
+    #IF {"%1" == "{^[a-z][a-z0-9_]*$}"} {
+        #RETURN {%1};
+    };
+    #RETURN {};
+};
+
+#NOP {session_end_mark {reason} {detail}: name the reason of a quit about to be sent (variable writes only, no file):};
+#NOP {the emergency exits mark before their burst and record after it. An open request keeps its reason; once a};
+#NOP {complete line closed it, an explicit reason opens a new request (the unspecified fallback never does).};
+#NOP {SessionEnd[OPENED] 1 when this call opened the request.};
+#ALIAS {session_end_mark} {
+    #IF {@SessionEndQuiet{}} {
+        #RETURN;
+    };
+    #VARIABLE {SessionEnd[OPENED]} {0};
+    #LOCAL reason {@SessionEndToken{%1}};
+    #IF {"$reason" === ""} {
+        #LOCAL reason {unspecified};
+    };
+    #IF {"$SessionEnd[REASON]" !== "" && (!$SessionEnd[CLOSED] || "$reason" === "unspecified")} {
+        #RETURN;
+    };
+    #VARIABLE {SessionEnd[REASON]} {$reason};
+    #VARIABLE {SessionEnd[DETAIL]} {%2};
+    #VARIABLE {SessionEnd[REQUESTED_AT]} {@Epoch{}};
+    #VARIABLE {SessionEnd[ATTEMPTS]} {0};
+    #VARIABLE {SessionEnd[RECORDED]} {0};
+    #VARIABLE {SessionEnd[CLOSED]} {0};
+    #VARIABLE {SessionEnd[OPENED]} {1};
+    _session_end_save;
+};
+
+#NOP {_session_end_save: copy the request state to gts. A reconnect makes a new s1 (#SESSION copies gts's variables),};
+#NOP {so the request outlives its s1 for the whole tt++ process (a later quit is a retry, zombie reconnect F1/F4). The};
+#NOP {values go as alias arguments: they are substituted here, before #gts runs the body in gts. DONE stays per s1.};
+#ALIAS {_session_end_save} {
+    #INFO {SESSION} {SAVE};
+    #IF {"$info[SESSION][NAME]" === "gts"} {
+        #RETURN;
+    };
+    _session_end_save_to {$SessionEnd[REASON]} {$SessionEnd[DETAIL]} {$SessionEnd[REQUESTED_AT]} {$SessionEnd[ATTEMPTS]} {$SessionEnd[RECORDED]} {$SessionEnd[CLOSED]};
+};
+#ALIAS {_session_end_save_tail_at} {
+    #INFO {SESSION} {SAVE};
+    #IF {"$info[SESSION][NAME]" !== "gts"} {
+        #gts {#VARIABLE {SessionEnd[DISCONNECT_TAIL_AT]} {%1}};
+    };
+};
+#ALIAS {_session_end_save_to} {
+    #gts {
+        #VARIABLE {SessionEnd[REASON]} {%1};
+        #VARIABLE {SessionEnd[DETAIL]} {%2};
+        #VARIABLE {SessionEnd[REQUESTED_AT]} {%3};
+        #VARIABLE {SessionEnd[ATTEMPTS]} {%4};
+        #VARIABLE {SessionEnd[RECORDED]} {%5};
+        #VARIABLE {SessionEnd[CLOSED]} {%6};
+    };
+};
+
+#NOP {session_end_record: the evidence of the marked request, once: the TAIL incident (cause quit) and the};
+#NOP {phase=requested line with the context.};
+#ALIAS {session_end_record} {
+    #IF {"$SessionEnd[REASON]" === "" || $SessionEnd[RECORDED] || $SessionEnd[CLOSED]} {
+        #RETURN;
+    };
+    #VARIABLE {SessionEnd[RECORDED]} {1};
+    _session_end_row_reset;
+    #VARIABLE {_SessionEndRow[phase]} {requested};
+    #VARIABLE {_SessionEndRow[source]} {game};
+    #VARIABLE {_SessionEndRow[reason]} {$SessionEnd[REASON]};
+    #VARIABLE {_SessionEndRow[detail]} {$SessionEnd[DETAIL]};
+    _session_end_save;
+    _session_end_incident {quit} {session end requested} {reason=$SessionEnd[REASON] detail=$SessionEnd[DETAIL]};
+    _session_end_line;
+};
+
+#NOP {session_end_request {reason} {detail}: mark and record at once (every quit path but the emergency bursts).};
+#ALIAS {session_end_request} {
+    session_end_mark {%1} {%2};
+    session_end_record;
+};
+
+#NOP {Send point (pkg/pkg_command_engine.tin Cmd publishes Events[COMMAND][QUIT_SENT] before the quit goes out): a quit};
+#NOP {with no reason gets unspecified (via=cmd) and is recorded first; every quit counts as an attempt. A marked request};
+#NOP {that is not recorded yet (an emergency burst in flight) is only counted: no file work between its commands. A quit};
+#NOP {after the request was closed (the 1 s retry after a reconnect) re-opens it: the next complete names the same reason.};
+#NOP {hook-leaf Events[COMMAND][QUIT_SENT] Hooks[COMMAND][QUIT_SENT][session_end] 10};
+#EVENT {VARIABLE UPDATED Hooks[COMMAND][QUIT_SENT][session_end]} {
+    #IF {@SessionEndQuiet{}} {
+        #RETURN;
+    };
+    #IF {"$SessionEnd[REASON]" === ""} {
+        session_end_request {unspecified} {via=cmd};
+    };
+    #VARIABLE {SessionEnd[CLOSED]} {0};
+    #MATH {SessionEnd[ATTEMPTS]} {$SessionEnd[ATTEMPTS] + 1};
+    _session_end_save;
+};
+
+#NOP {hook-leaf Events[SESSION][CONNECTED] Hooks[SESSION][CONNECTED][session_end] 45};
+#EVENT {VARIABLE UPDATED Hooks[SESSION][CONNECTED][session_end]} {
+    #VARIABLE {SessionEnd[DONE]} {0};
+};
+
+#NOP {session_end_quit_complete: the server's goodbye (QUIT_COMPLETE; the adapter's quit_record leaf calls it).};
+#ALIAS {session_end_quit_complete} {
+    _session_end_complete {game} {quit_complete} {unspecified} {} {} {};
+};
+
+#NOP {session_end_disconnected: the link closed (the DISCONNECTED leaf below; the operator's exit calls it before its #END).};
+#ALIAS {session_end_disconnected} {
+    _session_end_complete {game} {disconnect} {disconnect} {} {} {};
+};
+
+#NOP {hook-leaf Events[SESSION][DISCONNECTED] Hooks[SESSION][DISCONNECTED][session_end] 8 -- the end is recorded before fight's emergency end (#END) and the fault package react to the disconnect};
+#EVENT {VARIABLE UPDATED Hooks[SESSION][DISCONNECTED][session_end]} {
+    session_end_disconnected;
+};
+
+#NOP {End of tt++ (#END) with a request still open, e.g. the emergency exit's fallback end: complete it. A bare #END};
+#NOP {(the harness, an operator) adds nothing; the program_termination incident (pkg/pkg_log.tin) has it.};
+#NOP {hook-leaf Events[PROGRAM][TERMINATION] Hooks[PROGRAM][TERMINATION][session_end] 15};
+#EVENT {VARIABLE UPDATED Hooks[PROGRAM][TERMINATION][session_end]} {
+    #IF {"$SessionEnd[REASON]" === "" || $SessionEnd[CLOSED]} {
+        #RETURN;
+    };
+    _session_end_complete {game} {program_end} {unspecified} {} {} {};
+};
+
+#NOP {session_end_signal {signal} {message}: tt++ is ending on a signal (pkg/pkg_log.tin's crash leaf). SIGHUP / SIGTERM:};
+#NOP {an external end (restart, stop, heartbeat): the reason comes from the marker the script wrote before its kill,};
+#NOP {else external_unknown; TAIL evidence. Any other signal or error: a crash, with the system_crash BUFFER incident.};
+#ALIAS {session_end_signal} {
+    #LOCAL sig {%1};
+    #IF {"$sig" == "{1|15}"} {
+        _session_end_marker_take;
+        #LOCAL reason {$_SessionEndMarker[reason]};
+        #IF {"$reason" === ""} {
+            #LOCAL reason {external_unknown};
+        };
+        _session_end_complete {external} {signal} {$reason} {$_SessionEndMarker[by]} {$_SessionEndMarker[detail]} {$sig};
+        #RETURN;
+    };
+    _session_end_complete {crash} {signal} {crash} {} {%2} {$sig};
+};
+
+#NOP {_session_end_marker_take: read and remove this bot's end marker (scripts/session_end_marker.sh validates the name};
+#NOP {and every field, and ignores a marker older than 10 minutes) into _SessionEndMarker[reason|by|detail].};
+#ALIAS {_session_end_marker_take} {
+    #VARIABLE {_SessionEndMarker} {{reason}{}{by}{}{detail}{}};
+    #IF {"$SessionEnd[TMUX]" != "{^[A-Za-z0-9_]+$}"} {
+        #RETURN;
+    };
+    #SCRIPT {_SessionEndMarkerLine} {bash ./scripts/session_end_marker.sh take "$SessionEnd[TMUX]"};
+    #IF {&{_SessionEndMarkerLine[1]}} {
+        #REGEXP {$_SessionEndMarkerLine[1]} {{^reason=([a-z][a-z0-9_]*) by=([a-z][a-z0-9_]*) detail=([A-Za-z0-9_=.:,/-]*) at=[0-9]+$}} {
+            #VARIABLE {_SessionEndMarker[reason]} {&2};
+            #VARIABLE {_SessionEndMarker[by]} {&3};
+            #VARIABLE {_SessionEndMarker[detail]} {&4};
+        };
+    };
+    #UNVARIABLE {_SessionEndMarkerLine};
+};
+
+#NOP {_session_end_complete {source} {how} {reason} {by} {detail} {signal}: the phase=complete line, once per connection. An open};
+#NOP {request names the reason (and is closed); otherwise the given reason, with TAIL evidence (cause session_end) for};
+#NOP {an unrequested end. A crash has its system_crash BUFFER incident from pkg/pkg_log.tin instead.};
+#ALIAS {_session_end_complete} {
+    #IF {$SessionEnd[DONE]} {
+        #RETURN;
+    };
+    #IF {"%1" !== "crash" && "%1" !== "external" && @SessionEndQuiet{}} {
+        #RETURN;
+    };
+    #VARIABLE {SessionEnd[DONE]} {1};
+    _session_end_row_reset;
+    #VARIABLE {_SessionEndRow[phase]} {complete};
+    #VARIABLE {_SessionEndRow[source]} {%1};
+    #VARIABLE {_SessionEndRow[how]} {%2};
+    #VARIABLE {_SessionEndRow[by]} {%4};
+    #VARIABLE {_SessionEndRow[detail]} {%5};
+    #VARIABLE {_SessionEndRow[signal]} {%6};
+    #LOCAL open {0};
+    #IF {"$SessionEnd[REASON]" !== "" && !$SessionEnd[CLOSED]} {
+        #LOCAL open {1};
+    };
+    #IF {$open && "%1" === "game"} {
+        #VARIABLE {_SessionEndRow[reason]} {$SessionEnd[REASON]};
+        #VARIABLE {_SessionEndRow[detail]} {$SessionEnd[DETAIL]};
+    };
+    #ELSE {
+        #VARIABLE {_SessionEndRow[reason]} {%3};
+        #IF {$open} {
+            #VARIABLE {_SessionEndRow[pending]} {$SessionEnd[REASON]};
+        };
+    };
+    #IF {$open} {
+        #VARIABLE {_SessionEndRow[attempts]} {$SessionEnd[ATTEMPTS]};
+        #VARIABLE {_SessionEndRow[requested_at]} {$SessionEnd[REQUESTED_AT]};
+        #VARIABLE {SessionEnd[CLOSED]} {1};
+        _session_end_save;
+    };
+    #IF {"%1" === "crash"} {
+        _session_end_incident {system_crash} {TinTin system crash} {signal=%6 message=%5};
+    };
+    #ELSEIF {!$open && "%2" === "disconnect" && @Epoch{} - $SessionEnd[DISCONNECT_TAIL_AT] < $SessionEnd[DISCONNECT_TAIL_T]} {
+        #VARIABLE {_SessionEndRow[incident_error]} {throttled};
+    };
+    #ELSE {
+        #IF {!$open || "%1" !== "game"} {
+            #IF {"%2" === "disconnect"} {
+                #VARIABLE {SessionEnd[DISCONNECT_TAIL_AT]} {@Epoch{}};
+                _session_end_save_tail_at {$SessionEnd[DISCONNECT_TAIL_AT]};
+            };
+            _session_end_incident {session_end} {session ended} {source=%1 how=%2 reason=$_SessionEndRow[reason]};
+        };
+    };
+    _session_end_line;
+};
+
+#ALIAS {_session_end_row_reset} {
+    #VARIABLE {_SessionEndRow} {
+        {phase} {} {source} {} {reason} {} {detail} {} {how} {} {by} {} {signal} {} {pending} {}
+        {attempts} {} {requested_at} {} {incident} {} {tail} {} {buffer} {} {incident_error} {}
+    };
+};
+
+#NOP {_session_end_incident {cause} {summary} {detail}: IncidentRecord, then its id and evidence path into the row. Trusted};
+#NOP {only when Incident[SEQ] moved and Incident[LAST] is this cause: a suppressed record (Incident[BUSY], e.g. a signal};
+#NOP {during another incident's #SCRIPT) leaves the previous incident's LAST in place.};
+#ALIAS {_session_end_incident} {
+    #IF {&{Incident[Policy]} == 0 || &{Incident[SEQ]} == 0} {
+        #VARIABLE {_SessionEndRow[incident_error]} {no_logging};
+        #RETURN;
+    };
+    #LOCAL seq {$Incident[SEQ]};
+    IncidentRecord {%1} {%2} {%3};
+    #IF {$Incident[SEQ] == $seq} {
+        #VARIABLE {_SessionEndRow[incident_error]} {not_recorded};
+        #RETURN;
+    };
+    #IF {"$Incident[LAST][CAUSE]" !== "%1" || "$Incident[LAST][RESULT]" !== "OK"} {
+        #VARIABLE {_SessionEndRow[incident_error]} {failed};
+        #RETURN;
+    };
+    #VARIABLE {_SessionEndRow[incident]} {$Incident[LAST][ID]};
+    #VARIABLE {_SessionEndRow[tail]} {$Incident[LAST][TAIL_PATH]};
+    #VARIABLE {_SessionEndRow[buffer]} {$Incident[LAST][BUFFER_PATH]};
+};
+
+#NOP {_session_end_line: the journal line of _SessionEndRow plus the context of the moment (the incident journal's fields};
+#NOP {and the CE queue length). Values go to EventLog by name (locals), never as arguments.};
+#ALIAS {_session_end_line} {
+    #IF {&{EventLog[DIR]} == 0} {
+        #RETURN;
+    };
+    #LOCAL phase {$_SessionEndRow[phase]};
+    #LOCAL source {$_SessionEndRow[source]};
+    #LOCAL reason {$_SessionEndRow[reason]};
+    #LOCAL detail {$_SessionEndRow[detail]};
+    #LOCAL how {$_SessionEndRow[how]};
+    #LOCAL by {$_SessionEndRow[by]};
+    #LOCAL signal {$_SessionEndRow[signal]};
+    #LOCAL pending {$_SessionEndRow[pending]};
+    #LOCAL attempts {$_SessionEndRow[attempts]};
+    #LOCAL requested_at {$_SessionEndRow[requested_at]};
+    #LOCAL incident {$_SessionEndRow[incident]};
+    #LOCAL tail {$_SessionEndRow[tail]};
+    #LOCAL buffer {$_SessionEndRow[buffer]};
+    #LOCAL incident_error {$_SessionEndRow[incident_error]};
+    #LOCAL room {};
+    #LOCAL combat {};
+    #LOCAL task {};
+    #LOCAL task_state {};
+    #LOCAL hp {};
+    #LOCAL hp_max {};
+    #LOCAL kin {};
+    #LOCAL kin_max {};
+    #LOCAL qi {};
+    #LOCAL qi_max {};
+    #LOCAL exp {};
+    #LOCAL queue {};
+    #IF {&{Env[room_key]}} {#LOCAL room {$Env[room_key]};};
+    #IF {&{Char[State][combat]}} {#LOCAL combat {$Char[State][combat]};};
+    #IF {&{Task[MODULE]}} {#LOCAL task {$Task[MODULE]};};
+    #IF {&{Task[STATE]}} {#LOCAL task_state {$Task[STATE]};};
+    #IF {&{Vitals[气血]}} {#LOCAL hp {$Vitals[气血]};};
+    #IF {&{Vitals[气血_max]}} {#LOCAL hp_max {$Vitals[气血_max]};};
+    #IF {&{Vitals[精神]}} {#LOCAL kin {$Vitals[精神]};};
+    #IF {&{Vitals[精神_max]}} {#LOCAL kin_max {$Vitals[精神_max]};};
+    #IF {&{Vitals[内力]}} {#LOCAL qi {$Vitals[内力]};};
+    #IF {&{Vitals[内力_max]}} {#LOCAL qi_max {$Vitals[内力_max]};};
+    #IF {&{Vitals[经验]}} {#LOCAL exp {$Vitals[经验]};};
+    #IF {&{Command[COMMAND][SIZE]}} {#LOCAL queue {$Command[COMMAND][SIZE]};};
+    EventLog {session_end} {INFO} {phase;source;reason;detail;how;by;signal;pending;attempts;requested_at;incident;tail;buffer;incident_error;room;combat;task;task_state;hp;hp_max;kin;kin_max;qi;qi_max;exp;queue};
+};

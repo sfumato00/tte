@@ -1,0 +1,40 @@
+#NOP {tests/lib/type_keys.sh keys / text (task 12-02-ui-keys): the script returns once the bytes are in this tt++'s};
+#NOP {tte-tmux: calls tests/lib/type_keys.sh which requires a private tmux server socket};
+#NOP {terminal input queue (FIONREAD), else prints TYPE_KEYS TIMEOUT. Checked here: no timeout (the pane tty is found and};
+#NOP {read), a key runs its #MACRO, typed text plus Enter runs a line. Not checkable: a wait that returns early. tmux};
+#NOP {writes the pane within a millisecond, so without the wait this test and e2e/scenarios/ui_keys (logical clock,};
+#NOP {seeds 0-2) still pass (task 12-02-ui-keys, mutation). The wait is the ordering guarantee e2e/ttekit/ttpp.py};
+#NOP {type_line gives typed lines, for a loaded host. Private tmux server only (the script's guard).};
+
+#CLASS {test_kit} {READ} {./tests/lib/kit.tin};
+TestBegin {TYPE_KEYS};
+TestStubLog {silent};
+
+#SCRIPT {tk_guard} {sh tests/lib/type_keys.sh check};
+#IF {"$tk_guard[1]" != "GUARD OK %*"} {
+    Fail {TK-0 typing guard: $tk_guard[1]};
+    TestEnd;
+    #END {\};
+};
+
+#NOP {F9 (tmux sends \e[20~) runs a macro; typed text plus Enter runs an alias with the text as its argument.};
+#VARIABLE {tk_hits} {0};
+#MACRO {\e[20~} {#MATH {tk_hits} {$tk_hits + 1}};
+#VARIABLE {tk_arg} {};
+#ALIAS {tk_typed %1} {#VARIABLE {tk_arg} {%1}};
+
+#DELAY {0.2} {
+    #SCRIPT {tk_out1} {sh tests/lib/type_keys.sh keys F9};
+};
+#DELAY {0.5} {
+    Expect {<$tk_out1[1]>} {<>} {TK-1 keys returns without a timeout};
+    Expect {$tk_hits} {1} {TK-2 the key reached tt++ by the next pulse: its macro ran once};
+    #SCRIPT {tk_out2} {sh tests/lib/type_keys.sh text 'tk_typed abc'};
+    #SCRIPT {tk_out3} {sh tests/lib/type_keys.sh keys Enter};
+};
+#DELAY {0.8} {
+    Expect {<$tk_out2[1]|$tk_out3[1]>} {<|>} {TK-3 text and keys Enter return without a timeout};
+    Expect {<$tk_arg>} {<abc>} {TK-4 the typed line ran its alias};
+    TestEnd;
+    #END {\};
+};

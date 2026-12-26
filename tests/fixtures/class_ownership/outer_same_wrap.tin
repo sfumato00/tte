@@ -1,0 +1,4 @@
+#NOP {Fixture for tests/class_ownership.test.tin (ii-b): as outer_same.tin, read while class co_wrap is open.};
+#FUNCTION {CoWrapBefore} {#RETURN 1};
+#CLASS {co_same_w} {READ} {./tests/fixtures/class_ownership/inner_same.tin};
+#FUNCTION {CoWrapAfter} {#RETURN 1};

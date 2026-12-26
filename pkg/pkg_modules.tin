@@ -1,0 +1,32 @@
+#NOP {Module loader (task 10-09-oss-c1-decouple S10f): loadm {name} READs ./pkg/pkg_<name>.tin into class <name>,};
+#NOP {killm {name} KILLs that class. The task framework loads Task[DEPENDENCY] packages with loadm (pkg/pkg_task.tin).};
+#NOP {Moved verbatim from the operator API file that main.tin reads only at conn: the engine has it from boot. One};
+#NOP {definition only (a redefined name keeps the class that defined it first; tests stub loadm before or after).};
+
+#ALIAS loadm {
+    #SWITCH {"%1"} {
+
+        #CASE {""} {
+            Error {请指定模块名称！};
+        };
+
+        #DEFAULT {
+            Info {加载 %1 模块};
+            class_read {%1} {./pkg/pkg_%1.tin};
+        };
+    };
+} {5};
+
+#ALIAS killm {
+    #SWITCH {"%1"} {
+
+        #CASE {""} {
+            Error {请指定模块名称！};
+        };
+
+        #DEFAULT {
+            Info {卸载 %1 模块};
+            class_kill {%1};
+        };
+    };
+};

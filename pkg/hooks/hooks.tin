@@ -1,0 +1,256 @@
+#NOP {Fan-out of Events[...] / Exception[...] to the Hooks[...] leaves of their subscribers: only Hooks[...] are};
+#NOP {written here (.trellis/spec/backend/architecture-contracts.md). Hook registry (docs/e2e-testing.md, Hook};
+#NOP {registry): a subscriber declares its leaf in its own file, next to its handler, with a hook-leaf line};
+#NOP {(source, key, order, optional first / last / after: / before: constraints with a reason), then runs};
+#NOP {e2e/tte hooks, which writes the leaf block of every fan-out below its hook-fanout marker. Never edit a block};
+#NOP {by hand: tte unit (hook_registry) fails on a stale block. Framework keys (bare keys, task slots, dynamic};
+#NOP {owner leaves, public leaves) are declared here, above their fan-out. Guards and switches stay hand-written.};
+#NOP {Engine fan-outs only: a fan-out stays here while an engine file (scripts/oss/public.allowlist) writes its source or};
+#NOP {subscribes one of its leaves; the others and the adapter's framework keys live in the adapter's own fan-out file};
+#NOP {(another pkg/hooks/*.tin; task 10-09-oss-c1-decouple S5, S12d).};
+
+#NOP {hook-leaf Events[PROGRAM][START] Hooks[PROGRAM][START] 10};
+#NOP {hook-fanout Events[PROGRAM][START] {1}};
+#EVENT {VARIABLE UPDATED Events[PROGRAM][START]} {
+    #VARIABLE Hooks[PROGRAM][START] {1};
+};
+
+#NOP {hook-leaf Events[PROGRAM][TERMINATION] Hooks[PROGRAM][TERMINATION] 40};
+#NOP {hook-fanout Events[PROGRAM][TERMINATION] {1}};
+#EVENT {VARIABLE UPDATED Events[PROGRAM][TERMINATION]} {
+    #VARIABLE Hooks[PROGRAM][TERMINATION][session_end] {1};
+    #VARIABLE Hooks[PROGRAM][TERMINATION][monitoring] {1};
+    #VARIABLE Hooks[PROGRAM][TERMINATION] {1};
+};
+
+#NOP {hook-leaf Events[SESSION][CONNECTED] Hooks[SESSION][CONNECTED] 10};
+#NOP {hook-leaf Events[SESSION][CONNECTED] Hooks[SESSION][CONNECTED][heartbeat] 30 -- public: subscribed only outside the scanned tree (runs/, root run scripts, tests/)};
+#NOP {hook-fanout Events[SESSION][CONNECTED] {1}};
+#EVENT {VARIABLE UPDATED Events[SESSION][CONNECTED]} {
+    #VARIABLE Hooks[SESSION][CONNECTED] {1};
+    #VARIABLE Hooks[SESSION][CONNECTED][connect] {1};
+    #VARIABLE Hooks[SESSION][CONNECTED][session] {1};
+    #VARIABLE Hooks[SESSION][CONNECTED][heartbeat] {1};
+    #VARIABLE Hooks[SESSION][CONNECTED][session_end] {1};
+    #VARIABLE Hooks[SESSION][CONNECTED][capture] {1};
+    #VARIABLE Hooks[SESSION][CONNECTED][command_engine] {1};
+    #VARIABLE Hooks[SESSION][CONNECTED][ui] {1};
+};
+
+#NOP {hook-leaf Events[SESSION][ALREADY_LOGGED_IN] Hooks[SESSION][ALREADY_LOGGED_IN] 10};
+#NOP {hook-fanout Events[SESSION][ALREADY_LOGGED_IN] {1}};
+#EVENT {VARIABLE UPDATED Events[SESSION][ALREADY_LOGGED_IN]} {
+    #VARIABLE Hooks[SESSION][ALREADY_LOGGED_IN] {1};
+    #VARIABLE Hooks[SESSION][ALREADY_LOGGED_IN][session] {1};
+};
+
+#NOP {hook-leaf Events[SESSION][LOGIN] Hooks[SESSION][LOGIN] 10};
+#NOP {hook-fanout Events[SESSION][LOGIN] {1}};
+#EVENT {VARIABLE UPDATED Events[SESSION][LOGIN]} {
+    #VARIABLE Hooks[SESSION][LOGIN] {1};
+    #VARIABLE Hooks[SESSION][LOGIN][session] {1};
+};
+
+#NOP {LOGIN_COMPLETE fires on the login-complete or reconnected line, before this login's room arrives: its hooks run};
+#NOP {while the room is unknown (Env[room_key] empty, or the old room after a reconnect in the same process).};
+#NOP {A startup that walks or reads the room belongs on Hooks[INITIATION][COMPLETE][startup] instead.};
+#NOP {DB readiness gates initiation and startup through Events[SESSION][DB_READY].};
+#NOP {hook-leaf Events[SESSION][LOGIN_COMPLETE] Hooks[SESSION][LOGIN_COMPLETE] 20};
+#NOP {hook-leaf Events[SESSION][LOGIN_COMPLETE] Hooks[SESSION][LOGIN_COMPLETE][session] 30 -- public: subscribed only outside the scanned tree (runs/, root run scripts, tests/)};
+#NOP {hook-fanout Events[SESSION][LOGIN_COMPLETE] {1}};
+#EVENT {VARIABLE UPDATED Events[SESSION][LOGIN_COMPLETE]} {
+    #VARIABLE Hooks[SESSION][LOGIN_COMPLETE][command_ledger] {1};
+    #VARIABLE Hooks[SESSION][LOGIN_COMPLETE] {1};
+    #VARIABLE Hooks[SESSION][LOGIN_COMPLETE][session] {1};
+    #VARIABLE Hooks[SESSION][LOGIN_COMPLETE][connect] {1};
+};
+
+#NOP {hook-leaf Events[SESSION][DISCONNECTED] Hooks[SESSION][DISCONNECTED] 30};
+#NOP {hook-fanout Events[SESSION][DISCONNECTED] {1}};
+#EVENT {VARIABLE UPDATED Events[SESSION][DISCONNECTED]} {
+    #VARIABLE Hooks[SESSION][DISCONNECTED][print] {1};
+    #VARIABLE Hooks[SESSION][DISCONNECTED][session_end] {1};
+    #VARIABLE Hooks[SESSION][DISCONNECTED] {1};
+    #VARIABLE Hooks[SESSION][DISCONNECTED][session] {1};
+    #VARIABLE Hooks[SESSION][DISCONNECTED][command_engine] {1};
+    #VARIABLE Hooks[SESSION][DISCONNECTED][fault] {1};
+    #VARIABLE Hooks[SESSION][DISCONNECTED][ui] {1};
+};
+
+#NOP {hook-leaf Events[SESSION][TIMED_OUT] Hooks[SESSION][TIMED_OUT] 20};
+#NOP {hook-leaf Events[SESSION][TIMED_OUT] Hooks[SESSION][TIMED_OUT][session] 30 -- public / no subscriber in the tree};
+#NOP {hook-fanout Events[SESSION][TIMED_OUT] {1}};
+#EVENT {VARIABLE UPDATED Events[SESSION][TIMED_OUT]} {
+    #VARIABLE Hooks[SESSION][TIMED_OUT] {1};
+    #VARIABLE Hooks[SESSION][TIMED_OUT][session] {1};
+};
+
+#NOP {hook-leaf Events[SESSION][COMMAND_SENT] Hooks[SESSION][COMMAND_SENT] 30};
+#NOP {hook-fanout Events[SESSION][COMMAND_SENT] {1}};
+#EVENT {VARIABLE UPDATED Events[SESSION][COMMAND_SENT]} {
+    #VARIABLE Hooks[SESSION][COMMAND_SENT][session] {1};
+    #VARIABLE Hooks[SESSION][COMMAND_SENT] {1};
+};
+
+#NOP {hook-leaf Events[SYSTEM][ERROR][SEQ] Hooks[SYSTEM][ERROR] 30};
+#NOP {hook-fanout Events[SYSTEM][ERROR][SEQ] {$Events[SYSTEM][ERROR][SEQ]}};
+#EVENT {VARIABLE UPDATED Events[SYSTEM][ERROR][SEQ]} {
+    #VARIABLE Hooks[SYSTEM][ERROR][monitoring] {$Events[SYSTEM][ERROR][SEQ]};
+    #VARIABLE Hooks[SYSTEM][ERROR] {$Events[SYSTEM][ERROR][SEQ]};
+};
+
+#NOP {hook-leaf Events[SYSTEM][CRASH][SEQ] Hooks[SYSTEM][CRASH] 20};
+#NOP {hook-fanout Events[SYSTEM][CRASH][SEQ] {$Events[SYSTEM][CRASH][SEQ]}};
+#EVENT {VARIABLE UPDATED Events[SYSTEM][CRASH][SEQ]} {
+    #VARIABLE Hooks[SYSTEM][CRASH][monitoring] {$Events[SYSTEM][CRASH][SEQ]};
+    #VARIABLE Hooks[SYSTEM][CRASH] {$Events[SYSTEM][CRASH][SEQ]};
+};
+
+#NOP {Initiation complete: this login's first room is known (Env[room_key]) and its DB is ready};
+#NOP {(pkg/pkg_initiation.tin). Only 1 dispatches: every LOGIN_COMPLETE resets it to 0 (pkg/pkg_session.tin).};
+#NOP {[startup]: a run script's startup that needs the room (runs/util/mim.tin); use the subkey, the bare};
+#NOP {name is already taken by pkg/pkg_prefix.tin, pkg/pkg_surveil.tin and several run scripts (#EVENT is};
+#NOP {unique per name).};
+#NOP {hook-leaf Events[INITIATION][COMPLETE] Hooks[INITIATION][COMPLETE] 10};
+#NOP {hook-leaf Events[INITIATION][COMPLETE] Hooks[INITIATION][COMPLETE][startup] 40 -- public: subscribed only outside the scanned tree (runs/, root run scripts, tests/)};
+#NOP {hook-fanout Events[INITIATION][COMPLETE] {1}};
+#EVENT {VARIABLE UPDATED Events[INITIATION][COMPLETE]} {
+    #IF {"$Events[INITIATION][COMPLETE]" != "1"} {
+        #RETURN;
+    };
+    #VARIABLE Hooks[INITIATION][COMPLETE][resume_claim] {1};
+    #VARIABLE Hooks[INITIATION][COMPLETE] {1};
+    #VARIABLE Hooks[INITIATION][COMPLETE][startup] {1};
+    #VARIABLE Hooks[INITIATION][COMPLETE][resume_run] {1};
+    #VARIABLE Hooks[INITIATION][COMPLETE][fault] {1};
+};
+
+#NOP {hook-leaf Events[ROOM_SCAN][COMPLETE] Hooks[ROOM_SCAN][COMPLETE] 40 after:loc? -- pkg_task.tin's bare subscriber reads the narrowed Loc and the re-resolved Env[room_id]};
+#NOP {hook-leaf Events[ROOM_SCAN][COMPLETE] Hooks[ROOM_SCAN][COMPLETE][task] 100 -- framework slot: the live task's Task[EVENT_HANDLER]};
+#NOP {hook-fanout Events[ROOM_SCAN][COMPLETE] {1}};
+#EVENT {VARIABLE UPDATED Events[ROOM_SCAN][COMPLETE]} {
+    #VARIABLE Hooks[ROOM_SCAN][COMPLETE][drain_hint] {1};
+    #VARIABLE Hooks[ROOM_SCAN][COMPLETE] {1};
+    #VARIABLE Hooks[ROOM_SCAN][COMPLETE][task] {1};
+    #VARIABLE Hooks[ROOM_SCAN][COMPLETE][callback] {1};
+    #VARIABLE Hooks[ROOM_SCAN][COMPLETE][death] {1};
+    #VARIABLE Hooks[ROOM_SCAN][COMPLETE][session] {1};
+};
+
+#NOP {hook-leaf Events[TRAVEL][COMPLETE] Hooks[TRAVEL][COMPLETE] 10};
+#NOP {hook-fanout Events[TRAVEL][COMPLETE] {1}};
+#EVENT {VARIABLE UPDATED Events[TRAVEL][COMPLETE]} {
+    #VARIABLE Hooks[TRAVEL][COMPLETE] {1};
+    #VARIABLE Hooks[TRAVEL][COMPLETE][callback] {1};
+};
+
+#NOP {A requested stop ended the walk (pkg/pkg_travel.tin travel_stop / travel_abort): one whole-table write, one};
+#NOP {fan-out. callback before task: a task that resumes and walks again inside it arms a new callback that the};
+#NOP {[callback] subscriber must not cancel.};
+#NOP {hook-leaf Events[TRAVEL][STOPPED] Hooks[TRAVEL][STOPPED][task] 20 -- framework slot: the live task's Task[EVENT_HANDLER]};
+#NOP {hook-fanout Events[TRAVEL][STOPPED] {$Events[TRAVEL][STOPPED][SEQ]}};
+#EVENT {VARIABLE UPDATED Events[TRAVEL][STOPPED]} {
+    #VARIABLE Hooks[TRAVEL][STOPPED][callback] {$Events[TRAVEL][STOPPED][SEQ]};
+    #VARIABLE Hooks[TRAVEL][STOPPED][task] {$Events[TRAVEL][STOPPED][SEQ]};
+};
+
+#NOP {hook-leaf Events[SYSTEM][PROMPT] Hooks[SYSTEM][PROMPT] 140};
+#NOP {hook-fanout Events[SYSTEM][PROMPT] {1}};
+#EVENT {VARIABLE UPDATED Events[SYSTEM][PROMPT]} {
+    #VARIABLE Hooks[SYSTEM][PROMPT][session] {1};
+    #VARIABLE Hooks[SYSTEM][PROMPT] {1};
+};
+
+#NOP {hook-leaf Events[SYSTEM][THROTTLE] Hooks[SYSTEM][THROTTLE] 10};
+#NOP {hook-fanout Events[SYSTEM][THROTTLE] 1};
+#EVENT {VARIABLE UPDATED Events[SYSTEM][THROTTLE]} {
+    #VARIABLE Hooks[SYSTEM][THROTTLE] 1;
+    #VARIABLE Hooks[SYSTEM][THROTTLE][command_engine] 1;
+};
+
+#NOP {The throttle probe's answer: reopens a closed server throttle gate (pkg/pkg_command_engine.tin).};
+#NOP {hook-fanout Events[SYSTEM][THROTTLE_PROBE_ANSWER] {1}};
+#EVENT {VARIABLE UPDATED Events[SYSTEM][THROTTLE_PROBE_ANSWER]} {
+    #VARIABLE Hooks[SYSTEM][THROTTLE_PROBE_ANSWER][command_engine] {1};
+};
+
+#NOP {Set by _command_gate_open after the reopen (gate open, history empty): a running emergency burst is re-sent.};
+#NOP {[travel] / [task]: the owners whose queued commands the close cleared (Events[SYSTEM][THROTTLE_CLOSED][OWNERS]) re-drive};
+#NOP {themselves, after the emergency burst (task 10-23-fh-fault-tolerance E8).};
+#NOP {hook-leaf Events[SYSTEM][THROTTLE_REOPENED] Hooks[SYSTEM][THROTTLE_REOPENED][task] 30 -- framework slot: the live task's Task[EVENT_HANDLER]};
+#NOP {hook-fanout Events[SYSTEM][THROTTLE_REOPENED] {1}};
+#EVENT {VARIABLE UPDATED Events[SYSTEM][THROTTLE_REOPENED]} {
+    #VARIABLE Hooks[SYSTEM][THROTTLE_REOPENED][death] {1};
+    #VARIABLE Hooks[SYSTEM][THROTTLE_REOPENED][task] {1};
+};
+
+#NOP {hook-leaf Events[SYSTEM][FILE_NOT_FOUND][SEQ] Hooks[SYSTEM][FILE_NOT_FOUND] 20};
+#NOP {hook-fanout Events[SYSTEM][FILE_NOT_FOUND][SEQ] {$Events[SYSTEM][FILE_NOT_FOUND][SEQ]}};
+#EVENT {VARIABLE UPDATED Events[SYSTEM][FILE_NOT_FOUND][SEQ]} {
+    #VARIABLE Hooks[SYSTEM][FILE_NOT_FOUND][monitoring] {$Events[SYSTEM][FILE_NOT_FOUND][SEQ]};
+    #VARIABLE Hooks[SYSTEM][FILE_NOT_FOUND] {$Events[SYSTEM][FILE_NOT_FOUND][SEQ]};
+};
+
+#NOP {hook-leaf Events[COMMAND][LIMIT_REACHED] Hooks[COMMAND][LIMIT_REACHED] 10};
+#NOP {hook-fanout Events[COMMAND][LIMIT_REACHED] {1}};
+#EVENT {VARIABLE UPDATED Events[COMMAND][LIMIT_REACHED]} {
+    #VARIABLE Hooks[COMMAND][LIMIT_REACHED] {1};
+};
+
+#NOP {Cmd (pkg/pkg_command_engine.tin) counts every quit right before it goes out (task 11-08-session-end-reason).};
+#NOP {hook-leaf Events[COMMAND][QUIT_SENT] Hooks[COMMAND][QUIT_SENT] 20};
+#NOP {hook-fanout Events[COMMAND][QUIT_SENT] {$Events[COMMAND][QUIT_SENT]}};
+#EVENT {VARIABLE UPDATED Events[COMMAND][QUIT_SENT]} {
+    #VARIABLE Hooks[COMMAND][QUIT_SENT][session_end] {$Events[COMMAND][QUIT_SENT]};
+    #VARIABLE Hooks[COMMAND][QUIT_SENT] {$Events[COMMAND][QUIT_SENT]};
+};
+
+#NOP {hook-leaf Events[COMMAND][EMPTY] Hooks[COMMAND][EMPTY] 10};
+#NOP {hook-leaf Events[COMMAND][EMPTY] Hooks[COMMAND][EMPTY][TASK] 30 -- public / no subscriber in the tree};
+#NOP {hook-fanout Events[COMMAND][EMPTY] {1}};
+#EVENT {VARIABLE UPDATED Events[COMMAND][EMPTY]} {
+    #VARIABLE Hooks[COMMAND][EMPTY] {1};
+    #VARIABLE Hooks[COMMAND][EMPTY][SIG] {1};
+    #VARIABLE Hooks[COMMAND][EMPTY][TASK] {1};
+};
+
+#NOP {[plan] before [planner]: a plan's subscriber reloads its spec and charges the cooldown synchronously; the};
+#NOP {planner re-plans 0.1 s later (pkg/pkg_planner.tin).};
+#NOP {[preempt] after [planner]: the preempt API (pkg/pkg_preempt.tin) matches the end of the generation a holder};
+#NOP {stopped and arms Events[TASK][CLEAN] 0.1 s later, outside this fan-out; a REPLACED of it abandons the hold.};
+#NOP {hook-leaf Events[TASK][TEARDOWN][COMPLETED] Hooks[TASK][TEARDOWN][COMPLETED] 10};
+#NOP {hook-leaf Events[TASK][TEARDOWN][COMPLETED] Hooks[TASK][TEARDOWN][COMPLETED][plan] 30 before:planner -- the active plan's slot (a plan file in plans/ subscribes it while loaded): its subscriber updates the plan's state synchronously, the planner re-plans 0.1 s later (pkg/pkg_planner.tin)};
+#NOP {hook-fanout Events[TASK][TEARDOWN][COMPLETED] {1}};
+#EVENT {VARIABLE UPDATED Events[TASK][TEARDOWN][COMPLETED]} {
+    #VARIABLE Hooks[TASK][TEARDOWN][COMPLETED] {1};
+    #VARIABLE Hooks[TASK][TEARDOWN][COMPLETED][mission] {1};
+    #VARIABLE Hooks[TASK][TEARDOWN][COMPLETED][plan] {1};
+    #VARIABLE Hooks[TASK][TEARDOWN][COMPLETED][planner] {1};
+    #VARIABLE Hooks[TASK][TEARDOWN][COMPLETED][preempt] {1};
+    #VARIABLE Hooks[TASK][TEARDOWN][COMPLETED][resume] {1};
+};
+
+#NOP {LOST (stepwise travel could not tell where it is, pkg/pkg_travel.tin): like UNREACHABLE, plus};
+#NOP {callback and traverse. UNREACHABLE always comes with TRAVEL COMPLETE or a refused start; LOST};
+#NOP {never does, so the walk's owners learn of its end only here. callback runs on_fail (task: back};
+#NOP {to SETUP), traverse skips the target.};
+#NOP {hook-leaf Exception[TRAVEL][LOST] Hooks[TRAVEL][ERROR][LOST] 10};
+#NOP {hook-leaf Exception[TRAVEL][LOST] Hooks[TRAVEL][ERROR][LOST][task] 30 -- framework slot: the live task's Task[EVENT_HANDLER]};
+#NOP {hook-fanout Exception[TRAVEL][LOST] {1}};
+#EVENT {VARIABLE UPDATED Exception[TRAVEL][LOST]} {
+    #VARIABLE Hooks[TRAVEL][ERROR][LOST] {1};
+    #VARIABLE Hooks[TRAVEL][ERROR][LOST][task] {1};
+    #VARIABLE Hooks[TRAVEL][ERROR][LOST][callback] {1};
+};
+
+#NOP {monitoring before security: security can start the fight exit, whose quit can drop the link in the same call (the};
+#NOP {fault package then ends the task DISCONNECTED); monitoring's kill_attempt incident reads the live Task[NAME].};
+#NOP {hook-leaf Events[KILL][ATTEMPT] Hooks[KILL][ATTEMPT][log] 10 -- public / no subscriber in the tree};
+#NOP {hook-leaf Events[KILL][ATTEMPT] Hooks[KILL][ATTEMPT] 40};
+#NOP {hook-fanout Events[KILL][ATTEMPT] {1}};
+#EVENT {VARIABLE UPDATED Events[KILL][ATTEMPT]} {
+    #VARIABLE Hooks[KILL][ATTEMPT][log] {1};
+    #VARIABLE Hooks[KILL][ATTEMPT][monitoring] {1};
+    #VARIABLE Hooks[KILL][ATTEMPT][combat_busy_check] {1};
+    #VARIABLE Hooks[KILL][ATTEMPT] {1};
+};

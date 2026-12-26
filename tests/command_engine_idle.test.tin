@@ -1,0 +1,160 @@
+#NOP {CE drain idle path (_evacate_history, pkg/pkg_command_engine.tin; task 10-23-fh-runtime-cost C7 R9).};
+#NOP {Keepalive: while history and queue are empty, every drain writes Command[HISTORY][SIZE] 0, which the event};
+#NOP {bus turns into Events[COMMAND][EMPTY] (pkg_sig sends hp on it), so that write stays on every drain. With an};
+#NOP {unexpired history entry nothing changes, so the drain no longer rewrites SIZE. SIZE stays the sum of cnt.};
+#NOP {Tickers do not fire in the unit harness (gts): a CE ticker run is _command_engine_drain.};
+
+#CLASS {test_kit} {READ} {./tests/lib/kit.tin};
+TestBegin {COMMAND_ENGINE_IDLE};
+TestStubLog {silent};
+TestClock {1000};
+
+#NOP {Set by core/core.tin in production; pin THROTTLE_ADAPTIVE 0 so T stays fixed at 14 for the expiry arithmetic below.};
+#VARIABLE {Config[THROTTLE_ADAPTIVE]} {0};
+#VARIABLE {Command[THROTTLE][T]} {14};
+#VARIABLE {Command[THROTTLE][MAX]} {50};
+#VARIABLE {Config[DEBUG]} {0};
+#CLASS {helper} {READ} {./pkg/pkg_helper.tin};
+#CLASS {command_engine} {READ} {./pkg/pkg_command_engine.tin};
+#VARIABLE {CommandWake[OFF]} {1};
+
+#NOP {The event bus subscriber (pkg/event_bus/event_bus.tin) is replaced by a counter with the same condition:};
+#NOP {T[upd] counts SIZE writes, T[empty] the ones that would publish COMMAND EMPTY.};
+#EVENT {VARIABLE UPDATED Command[HISTORY][SIZE]} {
+    #MATH {T[upd]} {$T[upd] + 1};
+    #IF {$Command[HISTORY][SIZE] == 0 && $Command[COMMAND][SIZE] == 0} {
+        #MATH {T[empty]} {$T[empty] + 1};
+    };
+};
+#ALIAS {_t_reset} {
+    command_clear_queue;
+    #VARIABLE {Command[HISTORY]} {
+        {QUEUE} {}
+        {SIZE} {0}
+    };
+    #VARIABLE {T[upd]} {0};
+    #VARIABLE {T[empty]} {0};
+};
+#ALIAS {_t_drains} {
+    #LOOP {1} {%1} {_t_k} {
+        _command_engine_drain;
+    };
+};
+
+#NOP {K1 keepalive: empty history and queue, every drain publishes EMPTY (the hp cadence of pkg_sig).};
+_t_reset;
+_t_drains {10};
+Expect {$T[empty]/$T[upd]/$Command[HISTORY][SIZE]} {10/10/0} {K1 each idle drain writes SIZE 0 and would publish EMPTY};
+
+#NOP {I1 one unexpired entry (the hp keepalive state): 600 drains (one minute of the 0.1 s ticker) write nothing.};
+_t_reset;
+#VARIABLE {Command[HISTORY][QUEUE]} {{1}{{epoch}{1000}{cnt}{1}}};
+#VARIABLE {Command[HISTORY][SIZE]} {1};
+#VARIABLE {T[upd]} {0};
+_t_drains {600};
+Expect {$T[upd]/$T[empty]} {0/0} {I1 an unexpired entry: no SIZE write in 600 drains};
+Expect {$Command[HISTORY][SIZE]} {1} {I1 SIZE stays the sum of cnt};
+Expect {@CommandHistoryCount{}} {1} {I1 the history count is unchanged};
+
+#NOP {E1 once the entry is older than THROTTLE T it is dropped and SIZE goes to 0, publishing EMPTY once.};
+TestTick {15};
+_command_engine_drain;
+Expect {$Command[HISTORY][SIZE]/$T[empty]} {0/1} {E1 expiry empties the history and publishes EMPTY};
+Expect {&{Command[HISTORY][QUEUE][1]}} {0} {E1 the expired entry is gone};
+
+#NOP {E2 partial expiry: SIZE is the sum of the remaining cnt; the head unexpired afterwards writes nothing.};
+_t_reset;
+#VARIABLE {Command[HISTORY][QUEUE]} {
+    {1}{{epoch}{1000}{cnt}{3}}
+    {2}{{epoch}{1010}{cnt}{2}}
+    {3}{{epoch}{1012}{cnt}{4}}
+};
+#VARIABLE {Command[HISTORY][SIZE]} {9};
+#VARIABLE {Test[now]} {1020};
+#VARIABLE {T[upd]} {0};
+_command_engine_drain;
+Expect {$Command[HISTORY][SIZE]/$T[upd]/$T[empty]} {6/1/0} {E2 the expired head is dropped, SIZE = 2 + 4};
+_t_drains {5};
+Expect {$Command[HISTORY][SIZE]/$T[upd]} {6/1} {E2 an unexpired head: SIZE is not rewritten};
+#VARIABLE {Test[now]} {1025};
+_command_engine_drain;
+Expect {$Command[HISTORY][SIZE]/$T[upd]} {4/2} {E2 the next expiry rewrites SIZE};
+
+#NOP {S1 sends still count: a queued command drains through Cmd, which adds its cnt.};
+#ALIAS {look} {#NOP};
+_t_reset;
+CE {look};
+_command_engine_drain;
+Expect {$Command[HISTORY][SIZE]/@CommandHistoryCount{}} {1/1} {S1 a drained command enters the history};
+_t_drains {3};
+Expect {$Command[HISTORY][SIZE]} {1} {S1 the history holds while it is fresh};
+
+#NOP {W1-W4 CommandWindowClearIn: seconds until the newest entry leaves (its epoch + T + 1 on the whole-second clock).};
+_t_reset;
+Expect {@CommandWindowClearIn{}} {0} {W1 empty history: no wait};
+TestClock {2000};
+#VARIABLE {Command[HISTORY][QUEUE]} {{1}{{epoch}{1990}{cnt}{2}}{2}{{epoch}{1998}{cnt}{2}}};
+#VARIABLE {Command[HISTORY][SIZE]} {4};
+Expect {@CommandWindowClearIn{}} {13} {W2 the newest entry (1998) leaves at 2013, not the oldest (1990)};
+TestClock {2006};
+Expect {@CommandWindowClearIn{}} {7} {W3 the oldest is evicted, the newest still sets the wait};
+TestClock {2013};
+Expect {@CommandWindowClearIn{}} {0} {W4 at epoch + T + 1 the history is empty};
+
+#NOP {DW (task 12-11-task-zero-idle R3): no drain ticker; _command_drain_arm keeps the next drain time in CommandWake[AT]};
+#NOP {(micro epoch; 0 = the next pulse; empty = none). Ledger T is MilleEpoch (the kit clock: Test[now] * 1000).};
+TestClock {3000};
+_t_reset;
+#VARIABLE {Command[LEDGER][N]} {0};
+#VARIABLE {CommandWake[AT]} {X};
+_command_drain_arm;
+Expect {$CommandWake[AT]} {} {DW1 nothing queued, no history, no ledger: no wake};
+CE {look};
+Expect {$CommandWake[AT]} {0} {DW2 CE with room in the bucket and the gate open: the next pulse};
+_command_engine_drain;
+Expect {$Command[COMMAND][SIZE]|$Command[HISTORY][SIZE]|$CommandWake[AT]} {0|1|3015060000} {DW3 the run sent it: the next wake is when its history entry leaves (epoch + T + 1)};
+#VARIABLE {Command[HISTORY][QUEUE][1][cnt]} {49};
+#VARIABLE {Command[HISTORY][SIZE]} {49};
+CE {hp};
+Expect {$CommandWake[AT]} {3015060000} {DW4 a full bucket: the queued entry waits for that leave, no earlier wake};
+#VARIABLE {Command[LEDGER][N]} {1};
+#VARIABLE {Command[LEDGER][T]} {3001000};
+_command_drain_arm;
+Expect {$CommandWake[AT]} {3006001000} {DW5 an outstanding ledger entry: its quiet resync (T + QUIET_MS) comes first};
+#VARIABLE {Command[LEDGER][N]} {0};
+#VARIABLE {Command[DRAINING]} {1};
+_t_reset;
+_command_drain_arm;
+Expect {$CommandWake[AT]} {3006001000} {DW6 inside a run nothing is armed (the run arms when it returns)};
+#VARIABLE {Command[DRAINING]} {0};
+#VARIABLE {Command[DRAIN][IDLE]} {0};
+_command_engine_drain;
+Expect {$Command[DRAIN][IDLE]|$CommandWake[AT]} {1|} {DW7 a run with nothing to do is idle, and arms nothing};
+CE {look};
+_command_engine_drain;
+TestClock {3015};
+_command_engine_drain;
+Expect {$Command[DRAIN][IDLE]|$Command[HISTORY][SIZE]|$CommandWake[AT]} {1|0|} {DW8 a run that sent or evacuated is not idle; the empty history arms nothing};
+
+#NOP {TR1 intent trace (task 12-12-command-intent-ledger): on, a queued command drains and the history fills and empties};
+#NOP {with the same SIZE writes, EMPTY publishes, idle runs and armed wake as off; the trace saw the intent.};
+#ALIAS {_t_tr_run} {
+    TestClock {1000};
+    _t_reset;
+    #VARIABLE {Command[DRAIN][IDLE]} {0};
+    CE {tr1};
+    _t_drains {3};
+    TestClock {1020};
+    _t_drains {3};
+    #VARIABLE {T[tr][%1]} {$T[upd]/$T[empty]/$Command[DRAIN][IDLE]/$CommandWake[AT]/$Command[HISTORY][SIZE]};
+};
+_t_tr_run {off};
+command_trace 1;
+_t_tr_run {on};
+Expect {$CmdTrace[N][Q]|$CmdTrace[LOG][2]} {1|Q - $CmdTrace[ID] -} {TR1 the trace saw the queued intent (after the reset's clear)};
+command_trace 0;
+Expect {$T[tr][on]} {$T[tr][off]} {TR1 drains, keepalive writes and wake are the same with the trace on};
+
+#UNEVENT {VARIABLE UPDATED Command[HISTORY][SIZE]};
+TestEnd;
+#END {\};

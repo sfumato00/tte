@@ -1,0 +1,1991 @@
+bounds-checked dynamic substitute
+
+Refactor substitute() in src/substitute.c onto a single bounds-checked
+output sink (substitute_core) supporting both fixed-capacity mode
+(substitute / substitute_n, never writing past max_size - 1, always
+NUL-terminating, with no show_error recursion) and dynamically growing
+STR_FLAG_LIST mode (substitute_str / sub_arg_in_braces_str, capped at
+INT_MAX / 2). Preserve embedded NUL length return semantics, self-alias
+safety, and 1:1 push_call/pop_call pairing.
+
+Bound identifier copy loops in is_variable(), is_function(), and
+substitute_core() to BUFFER_SIZE - 1, guard pti[1] != '\0' on
+is_euc_head(), lazily allocate scratch stack slots, and use dynamic
+STR_FLAG_LIST buffers for @-function argument and body expansion so
+large variable expansions never overflow BUFFER_SIZE. Guard large inputs
+in sub_arg_in_braces() with STR_FLAG_LIST temporary storage so
+STR_FLAG_STACK slots do not permanently bloat.
+
+Upgrade do_variable(), do_local(), do_cat(), resetforeachtoken(),
+handlereturntoken(), and print_lines() to the dynamic path so >50 KB
+variables and tables copy losslessly without heap corruption. Bound
+smaller-than-BUFFER_SIZE callers in draw.c and mapper.c with
+substitute_n(..., sizeof(...), ...), and fix the str_alloc_stack()
+off-by-one (str_ptr->max <= size) in src/memory.c.
+
+Marker "TTV3-PATCH sub-bounds 1".
+---
+ src/draw.c       |   2 +-
+ src/mapper.c     |   4 +-
+ src/memory.c     |   2 +-
+ src/parse.c      |  47 ++-
+ src/show.c       |   6 +-
+ src/substitute.c | 872 +++++++++++++++++++++++++++++++++--------------
+ src/tintin.h     |   4 +
+ src/tokenize.c   |  19 +-
+ src/variable.c   |  22 +-
+ 9 files changed, 699 insertions(+), 279 deletions(-)
+
+diff --git a/src/draw.c b/src/draw.c
+index 5ea6c4a..6d86fef 100644
+--- a/src/draw.c
++++ b/src/draw.c
+@@ -2204,7 +2204,7 @@ DO_DRAW(draw_table_grid)
+ 
+ 	if (*arg3)
+ 	{
+-		substitute(ses, arg3, row_color, SUB_COL|SUB_LIT|SUB_ESC);
++		substitute_n(ses, arg3, row_color, sizeof(row_color), SUB_COL|SUB_LIT|SUB_ESC);
+ 	}
+ 	else
+ 	{
+diff --git a/src/mapper.c b/src/mapper.c
+index 06e083e..7a7407a 100644
+--- a/src/mapper.c
++++ b/src/mapper.c
+@@ -2693,11 +2693,11 @@ char *draw_room(struct session *ses, struct room_data *room, int line, int x, in
+ 	{
+ 		// experimental
+ 
+-		substitute(ses, room->symbol, buf, SUB_VAR|SUB_FUN|SUB_COL);
++		substitute_n(ses, room->symbol, buf, sizeof(buf), SUB_VAR|SUB_FUN|SUB_COL);
+ 
+ 		symsize = strip_color_strlen(ses, buf);
+ 
+-		substitute(ses, buf, room_symbol, SUB_ESC);
++		substitute_n(ses, buf, room_symbol, sizeof(room_symbol), SUB_ESC);
+ 
+ 		if (is_color_code(room->symbol))
+ 		{
+diff --git a/src/memory.c b/src/memory.c
+index 7e8c076..096ce62 100644
+--- a/src/memory.c
++++ b/src/memory.c
+@@ -646,7 +646,7 @@ char *str_alloc_stack(int size)
+ 		str_ptr = gtd->memory->stack[gtd->memory->stack_len++];
+ 	}
+ 
+-	if (str_ptr->max < size)
++	if (str_ptr->max <= size)
+ 	{
+ 		str_ptr = str_ptr_realloc(str_ptr, size);
+ 	}
+diff --git a/src/parse.c b/src/parse.c
+index 4060bed..6759428 100644
+--- a/src/parse.c
++++ b/src/parse.c
+@@ -716,21 +716,62 @@ char *get_arg_in_braces(struct session *ses, char *string, char *result, int fla
+ char *sub_arg_in_braces(struct session *ses, char *string, char *result, int flag, int sub)
+ {
+ 	char *buffer;
++	size_t len;
+ 
+ 	if (*string == 0)
+ 	{
+ 		*result = 0;
+-		
++
+ 		return string;
+ 	}
+ 
+ 	push_call("sub_arg_in_braces(%p,%p,%p,%d,%d)",ses,string,result,flag,sub);
+ 
+-	buffer = str_alloc_stack(strlen(string) * 2);
++	len = strlen(string);
++
++	if (len >= BUFFER_SIZE)
++	{
++		buffer = str_alloc((int) len);
++
++		string = get_arg_in_braces(ses, string, buffer, flag);
++
++		substitute(ses, buffer, result, sub);
++
++		str_free(buffer);
++	}
++	else
++	{
++		buffer = str_alloc_stack(0);
++
++		string = get_arg_in_braces(ses, string, buffer, flag);
++
++		substitute(ses, buffer, result, sub);
++	}
++
++	pop_call();
++	return string;
++}
++
++char *sub_arg_in_braces_str(struct session *ses, char *string, char **result, int flag, int sub)
++{
++	char *buffer;
++
++	if (*string == 0)
++	{
++		str_cpy(result, "");
++
++		return string;
++	}
++
++	push_call("sub_arg_in_braces_str(%p,%p,%p,%d,%d)",ses,string,result,flag,sub);
++
++	buffer = str_alloc((int) strlen(string));
+ 
+ 	string = get_arg_in_braces(ses, string, buffer, flag);
+ 
+-	substitute(ses, buffer, result, sub);
++	substitute_str(ses, buffer, result, sub);
++
++	str_free(buffer);
+ 
+ 	pop_call();
+ 	return string;
+diff --git a/src/show.c b/src/show.c
+index 52753ce..f442d8f 100644
+--- a/src/show.c
++++ b/src/show.c
+@@ -384,11 +384,13 @@ void print_lines(struct session *ses, int flags, char *color, char *format, ...)
+ 
+ 	if (flags)
+ 	{
+-		str_buf = str_alloc_stack(strlen(buffer) * 2);
++		str_buf = str_dup("");
+ 
+-		substitute(ses, buffer, str_buf, flags);
++		substitute_str(ses, buffer, &str_buf, flags);
+ 
+ 		show_lines(ses, color, str_buf);
++
++		str_free(str_buf);
+ 	}
+ 	else
+ 	{
+diff --git a/src/substitute.c b/src/substitute.c
+index 5342026..099792d 100644
+--- a/src/substitute.c
++++ b/src/substitute.c
+@@ -24,6 +24,238 @@
+ ******************************************************************************/
+ 
+ #include "tintin.h"
++#include <limits.h>
++#include <stdint.h>
++
++// ttv3 patch: identifies the build with bounds-checked and dynamic substitute().
++
++__attribute__((used)) static const char ttv3_patch_marker_sub_bounds[] = "TTV3-PATCH sub-bounds 1";
++
++#define TTV3_SUB_MAX_CAP (INT_MAX / 2)
++
++struct ttv3_sub_out
++{
++	char **dyn;
++	char  *buf;
++	size_t len;
++	size_t cap;
++	int    trunc;
++};
++
++static size_t sub_out_reserve(struct ttv3_sub_out *out, size_t add)
++{
++	size_t avail, need, new_cap;
++
++	if (add == 0)
++	{
++		return 0;
++	}
++
++	if (out->len < out->cap && add <= out->cap - out->len)
++	{
++		return add;
++	}
++
++	if (out->dyn == NULL)
++	{
++		out->trunc = 1;
++		avail = (out->len < out->cap) ? (out->cap - out->len) : 0;
++		return avail;
++	}
++
++	if (out->len >= TTV3_SUB_MAX_CAP)
++	{
++		out->trunc = 1;
++		return 0;
++	}
++
++	if (add > TTV3_SUB_MAX_CAP - out->len)
++	{
++		out->trunc = 1;
++		add = TTV3_SUB_MAX_CAP - out->len;
++		if (add == 0)
++		{
++			return 0;
++		}
++		if (out->len < out->cap && add <= out->cap - out->len)
++		{
++			return add;
++		}
++	}
++
++	need = out->len + add;
++	new_cap = out->cap < 64 ? 64 : out->cap;
++
++	while (new_cap < need)
++	{
++		if (new_cap > TTV3_SUB_MAX_CAP / 2)
++		{
++			new_cap = TTV3_SUB_MAX_CAP;
++			break;
++		}
++		new_cap *= 2;
++	}
++
++	if (new_cap < need)
++	{
++		new_cap = need;
++	}
++
++	if (new_cap > TTV3_SUB_MAX_CAP)
++	{
++		new_cap = TTV3_SUB_MAX_CAP;
++	}
++
++	if (new_cap > out->cap)
++	{
++		struct str_data *str_ptr = get_str_ptr(*out->dyn);
++
++		str_ptr = str_ptr_realloc(str_ptr, (int) new_cap);
++
++		*out->dyn = get_str_str(str_ptr);
++		out->buf  = *out->dyn;
++		out->cap  = (size_t) (str_ptr->max - 1);
++	}
++
++	avail = (out->len < out->cap) ? (out->cap - out->len) : 0;
++	if (add > avail)
++	{
++		out->trunc = 1;
++		return avail;
++	}
++	return add;
++}
++
++static void sub_out_putc(struct ttv3_sub_out *out, char c)
++{
++	if (sub_out_reserve(out, 1) == 1)
++	{
++		out->buf[out->len++] = c;
++	}
++}
++
++static void sub_out_putn(struct ttv3_sub_out *out, const char *s, size_t n)
++{
++	size_t take;
++
++	if (n == 0 || s == NULL)
++	{
++		return;
++	}
++
++	take = sub_out_reserve(out, n);
++	if (take > 0)
++	{
++		memcpy(out->buf + out->len, s, take);
++		out->len += take;
++	}
++}
++
++static void sub_out_puts(struct ttv3_sub_out *out, const char *s)
++{
++	if (s != NULL)
++	{
++		sub_out_putn(out, s, strlen(s));
++	}
++}
++
++static void sub_out_printf(struct ttv3_sub_out *out, const char *fmt, ...)
++{
++	char small[128];
++	va_list ap, ap2;
++	int need;
++
++	va_start(ap, fmt);
++	va_copy(ap2, ap);
++	need = vsnprintf(small, sizeof(small), fmt, ap);
++	va_end(ap);
++
++	if (need < 0)
++	{
++		va_end(ap2);
++		return;
++	}
++
++	if ((size_t) need < sizeof(small))
++	{
++		va_end(ap2);
++		sub_out_putn(out, small, (size_t) need);
++		return;
++	}
++
++	{
++		char *big = malloc((size_t) need + 1);
++
++		if (big != NULL)
++		{
++			vsnprintf(big, (size_t) need + 1, fmt, ap2);
++			sub_out_putn(out, big, (size_t) need);
++			free(big);
++		}
++		va_end(ap2);
++	}
++}
++
++static void sub_out_finish(struct ttv3_sub_out *out)
++{
++	if (out->buf != NULL)
++	{
++		out->buf[out->len] = '\0';
++	}
++	if (out->dyn != NULL)
++	{
++		*out->dyn = out->buf;
++		get_str_ptr(*out->dyn)->len = (int) out->len;
++	}
++}
++
++static char *sub_extract_var_expr(struct session *ses, char *pti, int i, int brace, char *temp, char *buf, int flags_neol)
++{
++	size_t tail_len, base_len;
++
++	if (brace == FALSE && pti[i] != '[')
++	{
++		substitute(ses, temp, buf, flags_neol);
++		return &pti[i];
++	}
++
++	tail_len = strlen(&pti[i]);
++	base_len = brace ? 0 : strlen(temp);
++
++	if (base_len + tail_len < BUFFER_SIZE)
++	{
++		if (brace == FALSE)
++		{
++			pti = get_arg_at_brackets(ses, &pti[i], temp + base_len);
++		}
++		else
++		{
++			pti = get_arg_in_braces(ses, &pti[i], temp, GET_ONE);
++		}
++
++		substitute(ses, temp, buf, flags_neol);
++	}
++	else
++	{
++		char *vtmp = str_alloc((int) (base_len + tail_len));
++
++		if (brace == FALSE)
++		{
++			memcpy(vtmp, temp, base_len);
++			vtmp[base_len] = '\0';
++			pti = get_arg_at_brackets(ses, &pti[i], vtmp + base_len);
++		}
++		else
++		{
++			pti = get_arg_in_braces(ses, &pti[i], vtmp, GET_ONE);
++		}
++
++		substitute(ses, vtmp, buf, flags_neol);
++		str_free(vtmp);
++	}
++
++	return pti;
++}
+ 
+ // color subs
+ 
+@@ -327,7 +559,10 @@ int is_variable(struct session *ses, char *str)
+ 
+ 	while (is_alnum(str[i]) || str[i] == '_')
+ 	{
+-		*ptt++ = str[i];
++		if (ptt - temp < BUFFER_SIZE - 1)
++		{
++			*ptt++ = str[i];
++		}
+ 
+ 		i++;
+ 	}
+@@ -367,7 +602,10 @@ int is_function(struct session *ses, char *str)
+ 
+ 	while (is_alnum(str[i]) || str[i] == '_')
+ 	{
+-		*ptt++ = str[i];
++		if (ptt - temp < BUFFER_SIZE - 1)
++		{
++			*ptt++ = str[i];
++		}
+ 
+ 		i++;
+ 	}
+@@ -1054,42 +1292,31 @@ int color_gradient(char *pti, int min, int max)
+ }
+ 
+ 
+-int substitute(struct session *ses, char *string, char *result, int flags)
++static int substitute_core(struct session *ses, char *string, struct ttv3_sub_out *out, int flags)
+ {
+ 	struct listnode *node;
+ 	struct listroot *root;
+ 	struct session *sesptr;
+-	char *temp, *buf, *buffer, *pti, *pto, *out, *ptt, *str;
+-	char *pte, old[10] = { 0 };
++	char *temp = NULL, *buf = NULL, *pti, *ptt, *str;
++	char *pte, old[12] = { 0 };
+ 	int i, skip, cnt, escape = FALSE, flags_neol = flags;
++	size_t start_len = out->len;
+ 
+-	push_call("substitute(%p,%p,%p,%d)",ses,string,result,flags);
+-
+-	temp   = str_alloc_stack(0);
+-	buf    = str_alloc_stack(0);
+-
+-	buffer = (string == result) ? str_alloc_stack(0) : result;
++	push_call("substitute_core(%p,%p,%p,%d)",ses,string,out,flags);
+ 
+ 	pti = string;
+-	pto = out = buffer;
+ 
+ 	DEL_BIT(flags_neol, SUB_EOL|SUB_LNF);
+ 
+ 	while (TRUE)
+ 	{
+-		if (HAS_BIT(ses->charset, CHARSET_FLAG_EUC) && is_euc_head(ses, pti))
++		if (HAS_BIT(ses->charset, CHARSET_FLAG_EUC) && is_euc_head(ses, pti) && pti[1] != '\0')
+ 		{
+-			*pto++ = *pti++;
+-			*pto++ = *pti++;
++			sub_out_putc(out, *pti++);
++			sub_out_putc(out, *pti++);
+ 			continue;
+ 		}
+-/*
+-		if (pto - buffer > BUFFER_SIZE - 1000)
+-		{
+-			pto += sprintf(pto, "[BUFFER OVERFLOW]"); // causes large variables to fail to load
+-			goto eol;
+-		}
+-*/
++
+ 		switch (*pti)
+ 		{
+ 			case '\0':
+@@ -1099,49 +1326,52 @@ int substitute(struct session *ses, char *string, char *result, int flags)
+ 					{
+ 						if (HAS_BIT(ses->telopts, TELOPT_FLAG_CR))
+ 						{
+-							*pto++ = '\r';
++							sub_out_putc(out, '\r');
+ 						}
+ 						if (HAS_BIT(ses->telopts, TELOPT_FLAG_LF))
+ 						{
+-							*pto++ = '\n';
++							sub_out_putc(out, '\n');
+ 						}
+ 						if (HAS_BIT(ses->telopts, TELOPT_FLAG_NUL))
+ 						{
+-							*pto++ = '\0';
++							sub_out_putc(out, '\0');
+ 						}
+ 					}
+ 					else if (HAS_BIT(ses->flags, SES_FLAG_RUN))
+ 					{
+-						*pto++ = '\r';
++						sub_out_putc(out, '\r');
+ 					}
+ 					else
+ 					{
+-						*pto++ = '\r';
+-						*pto++ = '\n';
++						sub_out_putc(out, '\r');
++						sub_out_putc(out, '\n');
+ 					}
+ 				}
+ 
+ 				if (HAS_BIT(flags, SUB_LNF))
+ 				{
+-					*pto++ = '\n';
++					sub_out_putc(out, '\n');
+ 				}
+ 
+-				*pto = 0;
++				sub_out_finish(out);
+ 
+-				if (string == result)
+-				{
+-					strcpy(result, buffer);
+-				}
+ 				pop_call();
+-				return pto - buffer;
++				return (int) (out->len - start_len);
+ 
+ 			case '@':
+ 				if (HAS_BIT(flags, SUB_FUN) && !HAS_BIT(ses->list[LIST_FUNCTION]->flags, LIST_FLAG_IGNORE))
+ 				{
++					char *farg, *fbuf, *ftmp, *fbody;
++
+ 					i = 1;
+ 					escape = FALSE;
+ 					sesptr = NULL;
+ 
++					if (!temp)
++					{
++						temp = str_alloc_stack(0);
++					}
++
+ 					while (pti[i] == '@')
+ 					{
+ 						escape = TRUE;
+@@ -1157,7 +1387,10 @@ int substitute(struct session *ses, char *string, char *result, int flags)
+ 					{
+ 						for (ptt = temp ; is_alnum(pti[i]) || pti[i] == '_' ; i++)
+ 						{
+-							*ptt++ = pti[i];
++							if (ptt - temp < BUFFER_SIZE - 1)
++							{
++								*ptt++ = pti[i];
++							}
+ 						}
+ 						*ptt = 0;
+ 					}
+@@ -1166,7 +1399,7 @@ int substitute(struct session *ses, char *string, char *result, int flags)
+ 					{
+ 						while (*pti == '@')
+ 						{
+-							*pto++ = *pti++;
++							sub_out_putc(out, *pti++);
+ 						}
+ 						continue;
+ 					}
+@@ -1184,7 +1417,7 @@ int substitute(struct session *ses, char *string, char *result, int flags)
+ 
+ 						while (*pti == '@')
+ 						{
+-							*pto++ = *pti++;
++							sub_out_putc(out, *pti++);
+ 						}
+ 						continue;
+ 					}
+@@ -1195,30 +1428,36 @@ int substitute(struct session *ses, char *string, char *result, int flags)
+ 
+ 						while (*pti == '@')
+ 						{
+-							*pto++ = *pti++;
++							sub_out_putc(out, *pti++);
+ 						}
+ 						continue;
+ 					}
+ 
+-					pti = get_arg_in_braces(ses, &pti[i], temp, GET_ONE);
++					farg = str_alloc((int) strlen(&pti[i]));
++
++					pti = get_arg_in_braces(ses, &pti[i], farg, GET_ONE);
+ 
+ 					if (sesptr)
+ 					{
+-						substitute(sesptr, temp, pto, flags_neol);
++						substitute_core(sesptr, farg, out, flags_neol);
+ 
+-						pto += strlen(pto);
++						str_free(farg);
+ 
+ 						continue;
+ 					}
+-					else
+-					{
+-						substitute(ses, temp, buf, flags_neol);
+-					}
++
++					fbuf = str_dup("");
++
++					substitute_str(ses, farg, &fbuf, flags_neol);
++
++					str_free(farg);
++
+ 					show_debug(ses, LIST_FUNCTION, node, COLOR_DEBUG "#DEBUG FUNCTION " COLOR_BRACE "{" COLOR_STRING "%s" COLOR_BRACE "}", node->arg1);
+ 
+-					RESTRING(gtd->vars[0], buf);
++					RESTRING(gtd->vars[0], fbuf);
+ 
+-					pte = buf;
++					ftmp = str_alloc((int) strlen(fbuf));
++					pte = fbuf;
+ 
+ 					for (i = 1 ; i < 100 ; i++)
+ 					{
+@@ -1233,23 +1472,31 @@ int substitute(struct session *ses, char *string, char *result, int flags)
+ 							break;
+ 						}
+ 
+-						pte = get_arg_in_braces(ses, pte, temp, GET_ALL);
++						pte = get_arg_in_braces(ses, pte, ftmp, GET_ALL);
+ 
+-						RESTRING(gtd->vars[i], temp);
++						RESTRING(gtd->vars[i], ftmp);
+ 
+ 						if (*pte == COMMAND_SEPARATOR)
+ 						{
+ 							pte++;
+ 						}
+ 					}
+-					substitute(ses, node->arg2, buf, SUB_ARG);
++
++					str_free(ftmp);
++					str_free(fbuf);
++
++					fbody = str_dup("");
++
++					substitute_str(ses, node->arg2, &fbody, SUB_ARG);
+ 
+ 					if (node->shots && --node->shots == 0)
+ 					{
+ 						delete_node_list(ses, LIST_FUNCTION, node);
+ 					}
+ 
+-					script_driver(ses, LIST_FUNCTION, node, buf);
++					script_driver(ses, LIST_FUNCTION, node, fbody);
++
++					str_free(fbody);
+ 
+ 					node = search_nest_node_ses(ses, "result");
+ 
+@@ -1261,7 +1508,7 @@ int substitute(struct session *ses, char *string, char *result, int flags)
+ 
+ 							show_nest_node(node, &str, TRUE);
+ 
+-							pto += substitute(ses, str, pto, flags_neol);
++							substitute_core(ses, str, out, flags_neol);
+ 
+ 							str_free(str);
+ 						}
+@@ -1269,21 +1516,21 @@ int substitute(struct session *ses, char *string, char *result, int flags)
+ 						{
+ 							// sub color codes
+ 
+-							pto += substitute(ses, node->arg2, pto, flags_neol);
++							substitute_core(ses, node->arg2, out, flags_neol);
+ 						}
+ 					}
+ 					else
+ 					{
+-						pto += sprintf(pto, "$result");
++						sub_out_puts(out, "$result");
+ 					}
+ 				}
+ 				else
+ 				{
+ 					if (HAS_BIT(flags, SUB_SEC) && !HAS_BIT(flags, SUB_ARG) && is_function(ses, pti))
+ 					{
+-						*pto++ = '\\';
++						sub_out_putc(out, '\\');
+ 					}
+-					*pto++ = *pti++;
++					sub_out_putc(out, *pti++);
+ 				}
+ 				break;
+ 
+@@ -1294,6 +1541,15 @@ int substitute(struct session *ses, char *string, char *result, int flags)
+ 					i = 1;
+ 					escape = FALSE;
+ 
++					if (!temp)
++					{
++						temp = str_alloc_stack(0);
++					}
++					if (!buf)
++					{
++						buf = str_alloc_stack(0);
++					}
++
+ 					while (pti[i] == '*')
+ 					{
+ 						escape = TRUE;
+@@ -1315,7 +1571,10 @@ int substitute(struct session *ses, char *string, char *result, int flags)
+ 
+ 						while (is_alnum(pti[i]) || pti[i] == '_')
+ 						{
+-							*ptt++ = pti[i];
++							if (ptt - temp < BUFFER_SIZE - 1)
++							{
++								*ptt++ = pti[i];
++							}
+ 
+ 							i++;
+ 						}
+@@ -1346,7 +1605,7 @@ int substitute(struct session *ses, char *string, char *result, int flags)
+ 					{
+ 						while (*pti == '*')
+ 						{
+-							*pto++ = *pti++;
++							sub_out_putc(out, *pti++);
+ 						}
+ 						continue;
+ 					}
+@@ -1357,29 +1616,18 @@ int substitute(struct session *ses, char *string, char *result, int flags)
+ 
+ 						while (*pti == '*')
+ 						{
+-							*pto++ = *pti++;
++							sub_out_putc(out, *pti++);
+ 						}
+ 						continue;
+ 					}
+ 
+-					if (brace == FALSE)
+-					{
+-						pti = get_arg_at_brackets(ses, &pti[i], temp + strlen(temp));
+-					}
+-					else
+-					{
+-						pti = get_arg_in_braces(ses, &pti[i], temp, GET_ONE);
+-					}
+-
+-					substitute(ses, temp, buf, flags_neol);
++					pti = sub_extract_var_expr(ses, pti, i, brace, temp, buf, flags_neol);
+ 
+ 					str = str_dup("");
+ 
+ 					get_nest_node_key(root, buf, &str, brace);
+ 
+-					substitute(ses, str, pto, flags_neol - SUB_VAR);
+-
+-					pto += strlen(pto);
++					substitute_core(ses, str, out, flags_neol - SUB_VAR);
+ 
+ 					str_free(str);
+ 				}
+@@ -1387,9 +1635,9 @@ int substitute(struct session *ses, char *string, char *result, int flags)
+ 				{
+ 					if (HAS_BIT(flags, SUB_SEC) && !HAS_BIT(flags, SUB_ARG) && is_variable(ses, pti))
+ 					{
+-						*pto++ = '\\';
++						sub_out_putc(out, '\\');
+ 					}
+-					*pto++ = *pti++;
++					sub_out_putc(out, *pti++);
+ 				}
+ 				break;
+ 
+@@ -1400,6 +1648,15 @@ int substitute(struct session *ses, char *string, char *result, int flags)
+ 					i = 1;
+ 					escape = FALSE;
+ 
++					if (!temp)
++					{
++						temp = str_alloc_stack(0);
++					}
++					if (!buf)
++					{
++						buf = str_alloc_stack(0);
++					}
++
+ 					while (pti[i] == '$')
+ 					{
+ 						escape = TRUE;
+@@ -1421,7 +1678,10 @@ int substitute(struct session *ses, char *string, char *result, int flags)
+ 
+ 						while (is_alnum(pti[i]) || pti[i] == '_')
+ 						{
+-							*ptt++ = pti[i];
++							if (ptt - temp < BUFFER_SIZE - 1)
++							{
++								*ptt++ = pti[i];
++							}
+ 
+ 							i++;
+ 						}
+@@ -1452,7 +1712,7 @@ int substitute(struct session *ses, char *string, char *result, int flags)
+ 					{
+ 						while (*pti == '$')
+ 						{
+-							*pto++ = *pti++;
++							sub_out_putc(out, *pti++);
+ 						}
+ 						continue;
+ 					}
+@@ -1463,29 +1723,18 @@ int substitute(struct session *ses, char *string, char *result, int flags)
+ 
+ 						while (*pti == '$')
+ 						{
+-							*pto++ = *pti++;
++							sub_out_putc(out, *pti++);
+ 						}
+ 						continue;
+ 					}
+ 
+-					if (brace == FALSE)
+-					{
+-						pti = get_arg_at_brackets(ses, &pti[i], temp + strlen(temp));
+-					}
+-					else
+-					{
+-						pti = get_arg_in_braces(ses, &pti[i], temp, GET_ONE);
+-					}
+-
+-					substitute(ses, temp, buf, flags_neol);
++					pti = sub_extract_var_expr(ses, pti, i, brace, temp, buf, flags_neol);
+ 
+ 					str = str_dup("");
+ 
+ 					get_nest_node_val(root, buf, &str, brace);
+ 
+-					substitute(ses, str, pto, flags_neol - SUB_VAR);
+-
+-					pto += strlen(pto);
++					substitute_core(ses, str, out, flags_neol - SUB_VAR);
+ 
+ 					str_free(str);
+ 				}
+@@ -1493,9 +1742,9 @@ int substitute(struct session *ses, char *string, char *result, int flags)
+ 				{
+ 					if (HAS_BIT(flags, SUB_SEC) && !HAS_BIT(flags, SUB_ARG) && is_variable(ses, pti))
+ 					{
+-						*pto++ = '\\';
++						sub_out_putc(out, '\\');
+ 					}
+-					*pto++ = *pti++;
++					sub_out_putc(out, *pti++);
+ 				}
+ 				break;
+ 
+@@ -1506,7 +1755,7 @@ int substitute(struct session *ses, char *string, char *result, int flags)
+ 					{
+ 						while (pti[1] == '&')
+ 						{
+-							*pto++ = *pti++;
++							sub_out_putc(out, *pti++);
+ 						}
+ 						if (is_digit(pti[1]))
+ 						{
+@@ -1514,17 +1763,14 @@ int substitute(struct session *ses, char *string, char *result, int flags)
+ 						}
+ 						else
+ 						{
+-							*pto++ = *pti++;
++							sub_out_putc(out, *pti++);
+ 						}
+ 					}
+ 					else
+ 					{
+ 						i = is_digit(pti[2]) ? (pti[1] - '0') * 10 + pti[2] - '0' : pti[1] - '0';
+ 
+-						for (cnt = 0 ; gtd->cmds[i][cnt] ; cnt++)
+-						{
+-							*pto++ = gtd->cmds[i][cnt];
+-						}
++						sub_out_puts(out, gtd->cmds[i]);
+ 						pti += is_digit(pti[2]) ? 3 : 2;
+ 					}
+ 				}
+@@ -1534,6 +1780,15 @@ int substitute(struct session *ses, char *string, char *result, int flags)
+ 					i = 1;
+ 					escape = FALSE;
+ 
++					if (!temp)
++					{
++						temp = str_alloc_stack(0);
++					}
++					if (!buf)
++					{
++						buf = str_alloc_stack(0);
++					}
++
+ 					while (pti[i] == '&')
+ 					{
+ 						escape = TRUE;
+@@ -1555,7 +1810,10 @@ int substitute(struct session *ses, char *string, char *result, int flags)
+ 
+ 						while (is_alnum(pti[i]) || pti[i] == '_')
+ 						{
+-							*ptt++ = pti[i];
++							if (ptt - temp < BUFFER_SIZE - 1)
++							{
++								*ptt++ = pti[i];
++							}
+ 
+ 							i++;
+ 						}
+@@ -1586,7 +1844,7 @@ int substitute(struct session *ses, char *string, char *result, int flags)
+ 					{
+ 						while (*pti == '&')
+ 						{
+-							*pto++ = *pti++;
++							sub_out_putc(out, *pti++);
+ 						}
+ 						continue;
+ 					}
+@@ -1597,29 +1855,18 @@ int substitute(struct session *ses, char *string, char *result, int flags)
+ 
+ 						while (*pti == '&')
+ 						{
+-							*pto++ = *pti++;
++							sub_out_putc(out, *pti++);
+ 						}
+ 						continue;
+ 					}
+ 
+-					if (brace == FALSE)
+-					{
+-						pti = get_arg_at_brackets(ses, &pti[i], temp + strlen(temp));
+-					}
+-					else
+-					{
+-						pti = get_arg_in_braces(ses, &pti[i], temp, GET_ONE);
+-					}
+-
+-					substitute(ses, temp, buf, flags_neol);
++					pti = sub_extract_var_expr(ses, pti, i, brace, temp, buf, flags_neol);
+ 
+ 					str = str_dup("");
+ 
+ 					get_nest_index(root, buf, &str, brace);
+ 
+-					substitute(ses, str, pto, flags_neol - SUB_VAR);
+-
+-					pto += strlen(pto);
++					substitute_core(ses, str, out, flags_neol - SUB_VAR);
+ 
+ 					str_free(str);
+ 				}
+@@ -1627,9 +1874,9 @@ int substitute(struct session *ses, char *string, char *result, int flags)
+ 				{
+ 					if (HAS_BIT(flags, SUB_SEC) && !HAS_BIT(flags, SUB_ARG) && is_variable(ses, pti))
+ 					{
+-						*pto++ = '\\';
++						sub_out_putc(out, '\\');
+ 					}
+-					*pto++ = *pti++;
++					sub_out_putc(out, *pti++);
+ 				}
+ 				break;
+ 
+@@ -1640,7 +1887,7 @@ int substitute(struct session *ses, char *string, char *result, int flags)
+ 					{
+ 						while (pti[1] == '%')
+ 						{
+-							*pto++ = *pti++;
++							sub_out_putc(out, *pti++);
+ 						}
+ 						if (is_digit(pti[1]))
+ 						{
+@@ -1648,7 +1895,7 @@ int substitute(struct session *ses, char *string, char *result, int flags)
+ 						}
+ 						else
+ 						{
+-							*pto++ = *pti++;
++							sub_out_putc(out, *pti++);
+ 						}
+ 					}
+ 					else
+@@ -1659,10 +1906,10 @@ int substitute(struct session *ses, char *string, char *result, int flags)
+ 
+ 						while (*ptt)
+ 						{
+-							if (HAS_BIT(ses->charset, CHARSET_FLAG_EUC) && is_euc_head(ses, ptt))
++							if (HAS_BIT(ses->charset, CHARSET_FLAG_EUC) && is_euc_head(ses, ptt) && ptt[1] != '\0')
+ 							{
+-								*pto++ = *ptt++;
+-								*pto++ = *ptt++;
++								sub_out_putc(out, *ptt++);
++								sub_out_putc(out, *ptt++);
+ 								continue;
+ 							}
+ 
+@@ -1675,32 +1922,25 @@ int substitute(struct session *ses, char *string, char *result, int flags)
+ 
+ 										if (skip)
+ 										{
+-											pto += sprintf(pto, "%.*s", skip, ptt);
++											sub_out_putn(out, ptt, strnlen(ptt, (size_t) skip));
+ 											ptt += skip - 1;
+ 										}
+ 										else
+ 										{
+-											*pto++ = *ptt;
++											sub_out_putc(out, *ptt);
+ 										}
+ 										break;
+ 
+ 									case '\\':
+-										*pto++ = '\\';
+-										*pto++ = '\\';
++										sub_out_putn(out, "\\\\", 2);
+ 										break;
+ 
+ 									case '{':
+-										*pto++ = '\\';
+-										*pto++ = 'x';
+-										*pto++ = '7';
+-										*pto++ = 'B';
++										sub_out_putn(out, "\\x7B", 4);
+ 										break;
+ 
+ 									case '}':
+-										*pto++ = '\\';
+-										*pto++ = 'x';
+-										*pto++ = '7';
+-										*pto++ = 'D';
++										sub_out_putn(out, "\\x7D", 4);
+ 										break;
+ 
+ 									case '$':
+@@ -1708,34 +1948,34 @@ int substitute(struct session *ses, char *string, char *result, int flags)
+ 									case '*':
+ 										if (is_variable(ses, ptt))
+ 										{
+-											*pto++ = '\\';
+-											*pto++ = *ptt;
++											sub_out_putc(out, '\\');
++											sub_out_putc(out, *ptt);
+ 										}
+ 										else
+ 										{
+-											*pto++ = *ptt;
++											sub_out_putc(out, *ptt);
+ 										}
+ 										break;
+ 
+ 									case '@':
+ 										if (is_function(ses, ptt))
+ 										{
+-											*pto++ = '\\';
+-											*pto++ = *ptt;
++											sub_out_putc(out, '\\');
++											sub_out_putc(out, *ptt);
+ 										}
+ 										else
+ 										{
+-											*pto++ = *ptt;
++											sub_out_putc(out, *ptt);
+ 										}
+ 										break;
+ 
+ 									case COMMAND_SEPARATOR:
+-										*pto++ = '\\';
+-										*pto++ = COMMAND_SEPARATOR;
++										sub_out_putc(out, '\\');
++										sub_out_putc(out, COMMAND_SEPARATOR);
+ 										break;
+ 
+ 									default:
+-										*pto++ = *ptt;
++										sub_out_putc(out, *ptt);
+ 										break;
+ 								}
+ 								ptt++;
+@@ -1745,28 +1985,22 @@ int substitute(struct session *ses, char *string, char *result, int flags)
+ 								switch (*ptt)
+ 								{
+ 									case '{':
+-										*pto++ = '\\';
+-										*pto++ = 'x';
+-										*pto++ = '7';
+-										*pto++ = 'B';
++										sub_out_putn(out, "\\x7B", 4);
+ 										break;
+ 
+ 									case '}':
+-										*pto++ = '\\';
+-										*pto++ = 'x';
+-										*pto++ = '7';
+-										*pto++ = 'D';
++										sub_out_putn(out, "\\x7D", 4);
+ 										break;
+ 
+ 									default:
+-										*pto++ = *ptt;
++										sub_out_putc(out, *ptt);
+ 										break;
+ 								}
+ 								ptt++;
+ 							}
+ 							else
+ 							{
+-								*pto++ = *ptt++;
++								sub_out_putc(out, *ptt++);
+ 							}
+ 						}
+ 						pti += is_digit(pti[2]) ? 3 : 2;
+@@ -1774,12 +2008,12 @@ int substitute(struct session *ses, char *string, char *result, int flags)
+ 				}
+ 				else if (pti[1] == '*') // avoid %*variable triggers
+ 				{
+-					*pto++ = *pti++;
+-					*pto++ = *pti++;
++					sub_out_putc(out, *pti++);
++					sub_out_putc(out, *pti++);
+ 				}
+ 				else
+ 				{
+-					*pto++ = *pti++;
++					sub_out_putc(out, *pti++);
+ 				}
+ 				break;
+ 
+@@ -1796,34 +2030,38 @@ int substitute(struct session *ses, char *string, char *result, int flags)
+ 						{
+ 							if (pti[1] == '9' && pti[2] == '0' && pti[3] == '0')
+ 							{
+-								pto += sprintf(pto, "%s", gtd->color_reset);
++								sub_out_puts(out, gtd->color_reset);
+ 							}
+ 							else if (pti[1] != '8' || pti[2] != '8' || pti[3] != '8')
+ 							{
+-								*pto++ = ASCII_ESC;
+-								*pto++ = '[';
++								char cbuf[32];
++								char *cp = cbuf;
++
++								*cp++ = ASCII_ESC;
++								*cp++ = '[';
+ 
+ 								switch (pti[1])
+ 								{
+ 									case '2':
+-										*pto++ = '2';
+-										*pto++ = '2';
+-										*pto++ = ';';
++										*cp++ = '2';
++										*cp++ = '2';
++										*cp++ = ';';
+ 										break;
+ 									case '8':
+ 										break;
+ 									default:
+-										*pto++ = pti[1];
+-										*pto++ = ';';
++										*cp++ = pti[1];
++										*cp++ = ';';
++										break;
+ 								}
+ 								switch (pti[2])
+ 								{
+ 									case '8':
+ 										break;
+ 									default:
+-										*pto++ = '3';
+-										*pto++ = pti[2];
+-										*pto++ = ';';
++										*cp++ = '3';
++										*cp++ = pti[2];
++										*cp++ = ';';
+ 										break;
+ 								}
+ 								switch (pti[3])
+@@ -1831,27 +2069,28 @@ int substitute(struct session *ses, char *string, char *result, int flags)
+ 									case '8':
+ 										break;
+ 									default:
+-										*pto++ = '4';
+-										*pto++ = pti[3];
+-										*pto++ = ';';
++										*cp++ = '4';
++										*cp++ = pti[3];
++										*cp++ = ';';
+ 										break;
+ 								}
+-								pto--;
+-								*pto++ = 'm';
++								cp--;
++								*cp++ = 'm';
++								sub_out_putn(out, cbuf, (size_t) (cp - cbuf));
+ 							}
+ 							pti += sprintf(old, "<%c%c%c>", pti[1], pti[2], pti[3]);
+ 						}
+ 						else if (pti[1] >= 'a' && pti[1] <= 'f' && pti[2] >= 'a' && pti[2] <= 'f' && pti[3] >= 'a' && pti[3] <= 'f' && pti[4] == '>')
+ 						{
+ 							cnt = 16 + (pti[1] - 'a') * 36 + (pti[2] - 'a') * 6 + (pti[3] - 'a');
+-							
++
+ 							if (ses->color >= 256)
+ 							{
+-								pto += sprintf(pto, "\e[22;38;5;%dm", cnt);
++								sub_out_printf(out, "\e[22;38;5;%dm", cnt);
+ 							}
+ 							else if (ses->color == 16)
+ 							{
+-								pto += sprintf(pto, "%s", c256to16_fg[cnt]);
++								sub_out_puts(out, c256to16_fg[cnt]);
+ 							}
+ 							pti += sprintf(old, "<%c%c%c>", pti[1], pti[2], pti[3]);
+ 						}
+@@ -1861,11 +2100,11 @@ int substitute(struct session *ses, char *string, char *result, int flags)
+ 
+ 							if (ses->color >= 256)
+ 							{
+-								pto += sprintf(pto, "\e[48;5;%dm", cnt);
++								sub_out_printf(out, "\e[48;5;%dm", cnt);
+ 							}
+ 							else if (ses->color == 16)
+ 							{
+-								pto += sprintf(pto, "%s", c256to16_bg[cnt]);
++								sub_out_puts(out, c256to16_bg[cnt]);
+ 							}
+ 							pti += sprintf(old, "<%c%c%c>", pti[1], pti[2], pti[3]);
+ 						}
+@@ -1875,11 +2114,11 @@ int substitute(struct session *ses, char *string, char *result, int flags)
+ 
+ 							if (ses->color >= 256)
+ 							{
+-								pto += sprintf(pto, "\e[22;38;5;%dm", cnt);
++								sub_out_printf(out, "\e[22;38;5;%dm", cnt);
+ 							}
+ 							else if (ses->color == 16)
+ 							{
+-								pto += sprintf(pto, "%s", c256to16_fg[cnt]);
++								sub_out_puts(out, c256to16_fg[URANGE(0, cnt, 255)]);
+ 							}
+ 							pti += sprintf(old, "<g%c%c>", pti[2], pti[3]);
+ 						}
+@@ -1889,50 +2128,50 @@ int substitute(struct session *ses, char *string, char *result, int flags)
+ 
+ 							if (ses->color >= 256)
+ 							{
+-								pto += sprintf(pto, "\e[48;5;%dm", cnt);
++								sub_out_printf(out, "\e[48;5;%dm", cnt);
+ 							}
+ 							else if (ses->color == 16)
+ 							{
+-								pto += sprintf(pto, "%s", c256to16_bg[cnt]);
++								sub_out_puts(out, c256to16_bg[URANGE(0, cnt, 255)]);
+ 							}
+ 							pti += sprintf(old, "<G%c%c>", pti[2], pti[3]);
+ 						}
+ 						else
+ 						{
+-							*pto++ = *pti++;
++							sub_out_putc(out, *pti++);
+ 						}
+ 					}
+ 					else if (toupper((int) pti[1]) == 'F' && is_hex(pti[2]) && is_hex(pti[3]) && is_hex(pti[4]) && pti[5] == '>')
+ 					{
+ 						if (ses->color == 4096)
+ 						{
+-							pto += sprintf(pto, "\e[38;2;%d;%d;%dm", c4096_val(pti[2], pti[2]), c4096_val(pti[3], pti[3]), c4096_val(pti[4], pti[4]));
++							sub_out_printf(out, "\e[38;2;%d;%d;%dm", c4096_val(pti[2], pti[2]), c4096_val(pti[3], pti[3]), c4096_val(pti[4], pti[4]));
+ 						}
+ 						else if (ses->color == 256)
+ 						{
+-							pto += sprintf(pto, "\033[38;5;%dm",  16 + c4096_to_256_val(pti[2], pti[2]) * 36 + c4096_to_256_val(pti[3], pti[3]) * 6 + c4096_to_256_val(pti[4], pti[4]));
++							sub_out_printf(out, "\033[38;5;%dm",  16 + c4096_to_256_val(pti[2], pti[2]) * 36 + c4096_to_256_val(pti[3], pti[3]) * 6 + c4096_to_256_val(pti[4], pti[4]));
+ 						}
+ 						else if (ses->color == 16)
+ 						{
+-							pto += sprintf(pto, "%s", c256to16_fg[16 + c4096_to_256_val(pti[2], pti[2]) * 36 + c4096_to_256_val(pti[3], pti[3]) * 6 + c4096_to_256_val(pti[4], pti[4])]);
++							sub_out_puts(out, c256to16_fg[16 + c4096_to_256_val(pti[2], pti[2]) * 36 + c4096_to_256_val(pti[3], pti[3]) * 6 + c4096_to_256_val(pti[4], pti[4])]);
+ 						}
+ 						pti += sprintf(old, "<F%c%c%c>", pti[2], pti[3], pti[4]);
+ 					}
+-					else if (toupper((int) pti[1]) == 'F' && (pti[2] == '?' || pti[3] == '?' || pti[4] == '?') && pti[5] == '>')
++					else if (toupper((int) pti[1]) == 'F' && pti[2] && pti[3] && pti[4] && (pti[2] == '?' || pti[3] == '?' || pti[4] == '?') && pti[5] == '>')
+ 					{
+ 						c4096_rnd(ses, &pti[2]);
+ 
+ 						if (ses->color == 4096)
+ 						{
+-							pto += sprintf(pto, "\e[38;2;%d;%d;%dm", c4096_val(pti[2], pti[2]), c4096_val(pti[3], pti[3]), c4096_val(pti[4], pti[4]));
++							sub_out_printf(out, "\e[38;2;%d;%d;%dm", c4096_val(pti[2], pti[2]), c4096_val(pti[3], pti[3]), c4096_val(pti[4], pti[4]));
+ 						}
+ 						else if (ses->color == 256)
+ 						{
+-							pto += sprintf(pto, "\033[38;5;%dm",  16 + c4096_to_256_val(pti[2], pti[2]) * 36 + c4096_to_256_val(pti[3], pti[3]) * 6 + c4096_to_256_val(pti[4], pti[4]));
++							sub_out_printf(out, "\033[38;5;%dm",  16 + c4096_to_256_val(pti[2], pti[2]) * 36 + c4096_to_256_val(pti[3], pti[3]) * 6 + c4096_to_256_val(pti[4], pti[4]));
+ 						}
+ 						else if (ses->color == 16)
+ 						{
+-							pto += sprintf(pto, "%s", c256to16_fg[16 + c4096_to_256_val(pti[2], pti[2]) * 36 + c4096_to_256_val(pti[3], pti[3]) * 6 + c4096_to_256_val(pti[4], pti[4])]);
++							sub_out_puts(out, c256to16_fg[16 + c4096_to_256_val(pti[2], pti[2]) * 36 + c4096_to_256_val(pti[3], pti[3]) * 6 + c4096_to_256_val(pti[4], pti[4])]);
+ 						}
+ 						pti += sprintf(old, "<F%c%c%c>", pti[2], pti[3], pti[4]);
+ 					}
+@@ -1940,15 +2179,15 @@ int substitute(struct session *ses, char *string, char *result, int flags)
+ 					{
+ 						if (ses->color == 4096)
+ 						{
+-							pto += sprintf(pto, "\e[38;2;%d;%d;%dm", c4096_val(pti[2], pti[3]), c4096_val(pti[4], pti[5]), c4096_val(pti[6], pti[7]));
++							sub_out_printf(out, "\e[38;2;%d;%d;%dm", c4096_val(pti[2], pti[3]), c4096_val(pti[4], pti[5]), c4096_val(pti[6], pti[7]));
+ 						}
+ 						else if (ses->color == 256)
+ 						{
+-							pto += sprintf(pto, "\033[38;5;%dm",  16 + c4096_to_256_val(pti[2], pti[3]) * 36 + c4096_to_256_val(pti[4], pti[5]) * 6 + c4096_to_256_val(pti[6], pti[7]));
++							sub_out_printf(out, "\033[38;5;%dm",  16 + c4096_to_256_val(pti[2], pti[3]) * 36 + c4096_to_256_val(pti[4], pti[5]) * 6 + c4096_to_256_val(pti[6], pti[7]));
+ 						}
+ 						else if (ses->color == 16)
+ 						{
+-							pto += sprintf(pto, "%s", c256to16_fg[16 + c4096_to_256_val(pti[2], pti[3]) * 36 + c4096_to_256_val(pti[4], pti[5]) * 6 + c4096_to_256_val(pti[6], pti[7])]);
++							sub_out_puts(out, c256to16_fg[16 + c4096_to_256_val(pti[2], pti[3]) * 36 + c4096_to_256_val(pti[4], pti[5]) * 6 + c4096_to_256_val(pti[6], pti[7])]);
+ 						}
+ 						pti += sprintf(old, "<F%c%c%c%c%c%c>", pti[2], pti[3], pti[4], pti[5], pti[6], pti[7]);
+ 					}
+@@ -1956,33 +2195,33 @@ int substitute(struct session *ses, char *string, char *result, int flags)
+ 					{
+ 						if (ses->color == 4096)
+ 						{
+-							pto += sprintf(pto, "\e[48;2;%d;%d;%dm", c4096_val(pti[2], pti[2]), c4096_val(pti[3], pti[3]), c4096_val(pti[4], pti[4]));
++							sub_out_printf(out, "\e[48;2;%d;%d;%dm", c4096_val(pti[2], pti[2]), c4096_val(pti[3], pti[3]), c4096_val(pti[4], pti[4]));
+ 						}
+ 						else if (ses->color == 256)
+ 						{
+-							pto += sprintf(pto, "\033[48;5;%dm",  16 + c4096_to_256_val(pti[2], pti[2]) * 36 + c4096_to_256_val(pti[3], pti[3]) * 6 + c4096_to_256_val(pti[4], pti[4]));
++							sub_out_printf(out, "\033[48;5;%dm",  16 + c4096_to_256_val(pti[2], pti[2]) * 36 + c4096_to_256_val(pti[3], pti[3]) * 6 + c4096_to_256_val(pti[4], pti[4]));
+ 						}
+ 						else if (ses->color == 16)
+ 						{
+-							pto += sprintf(pto, "%s", c256to16_bg[16 + c4096_to_256_val(pti[2], pti[2]) * 36 + c4096_to_256_val(pti[3], pti[3]) * 6 + c4096_to_256_val(pti[4], pti[4])]);
++							sub_out_puts(out, c256to16_bg[16 + c4096_to_256_val(pti[2], pti[2]) * 36 + c4096_to_256_val(pti[3], pti[3]) * 6 + c4096_to_256_val(pti[4], pti[4])]);
+ 						}
+ 						pti += sprintf(old, "<B%c%c%c>", pti[2], pti[3], pti[4]);
+ 					}
+-					else if (toupper((int) pti[1]) == 'B' && (pti[2] == '?' || pti[3] == '?' || pti[4] == '?') && pti[5] == '>')
++					else if (toupper((int) pti[1]) == 'B' && pti[2] && pti[3] && pti[4] && (pti[2] == '?' || pti[3] == '?' || pti[4] == '?') && pti[5] == '>')
+ 					{
+ 						c4096_rnd(ses, &pti[2]);
+ 
+ 						if (ses->color == 4096)
+ 						{
+-							pto += sprintf(pto, "\e[48;2;%d;%d;%dm", c4096_val(pti[2], pti[2]), c4096_val(pti[3], pti[3]), c4096_val(pti[4], pti[4]));
++							sub_out_printf(out, "\e[48;2;%d;%d;%dm", c4096_val(pti[2], pti[2]), c4096_val(pti[3], pti[3]), c4096_val(pti[4], pti[4]));
+ 						}
+ 						else if (ses->color == 256)
+ 						{
+-							pto += sprintf(pto, "\033[48;5;%dm",  16 + c4096_to_256_val(pti[2], pti[2]) * 36 + c4096_to_256_val(pti[3], pti[3]) * 6 + c4096_to_256_val(pti[4], pti[4]));
++							sub_out_printf(out, "\033[48;5;%dm",  16 + c4096_to_256_val(pti[2], pti[2]) * 36 + c4096_to_256_val(pti[3], pti[3]) * 6 + c4096_to_256_val(pti[4], pti[4]));
+ 						}
+ 						else if (ses->color == 16)
+ 						{
+-							pto += sprintf(pto, "%s", c256to16_bg[16 + c4096_to_256_val(pti[2], pti[2]) * 36 + c4096_to_256_val(pti[3], pti[3]) * 6 + c4096_to_256_val(pti[4], pti[4])]);
++							sub_out_puts(out, c256to16_bg[16 + c4096_to_256_val(pti[2], pti[2]) * 36 + c4096_to_256_val(pti[3], pti[3]) * 6 + c4096_to_256_val(pti[4], pti[4])]);
+ 						}
+ 						pti += sprintf(old, "<F%c%c%c>", pti[2], pti[3], pti[4]);
+ 					}
+@@ -1990,68 +2229,71 @@ int substitute(struct session *ses, char *string, char *result, int flags)
+ 					{
+ 						if (ses->color == 4096)
+ 						{
+-							pto += sprintf(pto, "\e[48;2;%d;%d;%dm", c4096_val(pti[2], pti[3]), c4096_val(pti[4], pti[5]), c4096_val(pti[6], pti[7]));
++							sub_out_printf(out, "\e[48;2;%d;%d;%dm", c4096_val(pti[2], pti[3]), c4096_val(pti[4], pti[5]), c4096_val(pti[6], pti[7]));
+ 						}
+ 						else if (ses->color == 256)
+ 						{
+-							pto += sprintf(pto, "\033[48;5;%dm",  16 + c4096_to_256_val(pti[2], pti[3]) * 36 + c4096_to_256_val(pti[4], pti[5]) * 6 + c4096_to_256_val(pti[6], pti[7]));
++							sub_out_printf(out, "\033[48;5;%dm",  16 + c4096_to_256_val(pti[2], pti[3]) * 36 + c4096_to_256_val(pti[4], pti[5]) * 6 + c4096_to_256_val(pti[6], pti[7]));
+ 						}
+ 						else if (ses->color == 16)
+ 						{
+-							pto += sprintf(pto, "%s", c256to16_bg[16 + c4096_to_256_val(pti[2], pti[3]) * 36 + c4096_to_256_val(pti[4], pti[5]) * 6 + c4096_to_256_val(pti[6], pti[7])]);
++							sub_out_puts(out, c256to16_bg[16 + c4096_to_256_val(pti[2], pti[3]) * 36 + c4096_to_256_val(pti[4], pti[5]) * 6 + c4096_to_256_val(pti[6], pti[7])]);
+ 						}
+ 						pti += sprintf(old, "<B%c%c%c%c%c%c>", pti[2], pti[3], pti[4], pti[5], pti[6], pti[7]);
+ 					}
+ 					else
+ 					{
+-						*pto++ = *pti++;
++						sub_out_putc(out, *pti++);
+ 					}
+ 				}
+ 				else
+ 				{
+-					*pto++ = *pti++;
++					sub_out_putc(out, *pti++);
+ 				}
+ 				break;
+ 
+ 			case '\\':
+ 				if (HAS_BIT(flags, SUB_ESC))
+ 				{
++					char ubuf[8];
++					int ulen;
++
+ 					pti++;
+ 
+ 					switch (*pti)
+ 					{
+ 						case 'a':
+-							*pto++ = '\a';
++							sub_out_putc(out, '\a');
+ 							break;
+ 						case 'b':
+-							*pto++ = '\b';
++							sub_out_putc(out, '\b');
+ 							break;
+ 						case 'c':
+ 							if (pti[1])
+ 							{
+ 								pti++;
+-								*pto++ = *pti % 32;
++								sub_out_putc(out, *pti % 32);
+ 							}
+ 							break;
+ 						case 'e':
+-							*pto++ = '\e';
++							sub_out_putc(out, '\e');
+ 							break;
+ 						case 'f':
+-							*pto++ = '\f';
++							sub_out_putc(out, '\f');
+ 							break;
+ 						case 'n':
+-							*pto++ = '\n';
++							sub_out_putc(out, '\n');
+ 							break;
+ 						case 'r':
+-							*pto++ = '\r';
++							sub_out_putc(out, '\r');
+ 							break;
+ 						case 't':
+-							*pto++ = '\t';
++							sub_out_putc(out, '\t');
+ 							break;
+ 						case 'x':
+ 							if (pti[1] && pti[2])
+ 							{
+-								*pto++ = hex_number_8bit(pti + 1);
++								sub_out_putc(out, (char) hex_number_8bit(pti + 1));
+ 								pti += 2;
+ 							}
+ 							break;
+@@ -2063,29 +2305,34 @@ int substitute(struct session *ses, char *string, char *result, int flags)
+ 								{
+ 									if (pti[4] == '}')
+ 									{
+-										pto += unicode_8_bit(pti + 2, pto);
++										ulen = unicode_8_bit(pti + 2, ubuf);
++										sub_out_putn(out, ubuf, (size_t) ulen);
+ 										pti += 4;
+ 									}
+ 									else if (pti[5] == '}')
+ 									{
+-										pto += unicode_12_bit(pti + 2, pto);
++										ulen = unicode_12_bit(pti + 2, ubuf);
++										sub_out_putn(out, ubuf, (size_t) ulen);
+ 										pti += 5;
+ 									}
+ 									else if (pti[5] && pti[6])
+ 									{
+ 										if (pti[6] == '}')
+ 										{
+-											pto += unicode_16_bit(pti + 2, pto);
++											ulen = unicode_16_bit(pti + 2, ubuf);
++											sub_out_putn(out, ubuf, (size_t) ulen);
+ 											pti += 6;
+ 										}
+ 										else if (pti[7] == '}')
+ 										{
+-											pto += unicode_20_bit(pti + 2, pto);
++											ulen = unicode_20_bit(pti + 2, ubuf);
++											sub_out_putn(out, ubuf, (size_t) ulen);
+ 											pti += 7;
+ 										}
+ 										else if (pti[7] && pti[8] == '}')
+ 										{
+-											pto += unicode_21_bit(pti + 2, pto);
++											ulen = unicode_21_bit(pti + 2, ubuf);
++											sub_out_putn(out, ubuf, (size_t) ulen);
+ 											pti += 8;
+ 										}
+ 									}
+@@ -2093,7 +2340,8 @@ int substitute(struct session *ses, char *string, char *result, int flags)
+ 							}
+ 							else if (pti[1] && pti[2] && pti[3] && pti[4])
+ 							{
+-								pto += unicode_16_bit(pti + 1, pto);
++								ulen = unicode_16_bit(pti + 1, ubuf);
++								sub_out_putn(out, ubuf, (size_t) ulen);
+ 								pti += 4;
+ 							}
+ 							break;
+@@ -2101,32 +2349,31 @@ int substitute(struct session *ses, char *string, char *result, int flags)
+ 						case 'U':
+ 							if (pti[1] && pti[2] && pti[3] && pti[4] && pti[5] && pti[6])
+ 							{
+-								pto += unicode_21_bit(pti + 1, pto);
++								ulen = unicode_21_bit(pti + 1, ubuf);
++								sub_out_putn(out, ubuf, (size_t) ulen);
+ 								pti += 6;
+ 							}
+ 							break;
+ 
+ 						case 'v':
+-							*pto++ = '\v';
++							sub_out_putc(out, '\v');
+ 							break;
+ 
+ 						case '0':
+ 							if (pti[1] == 0)
+ 							{
+-								*pto++ = 0;
++								sub_out_putc(out, 0);
+ 								DEL_BIT(flags, SUB_EOL);
+ 								DEL_BIT(flags, SUB_LNF);
+ 							}
+ 							else if (pti[1] && pti[2])
+ 							{
+-								*pto++ = oct_number(pti + 1);
++								sub_out_putc(out, (char) oct_number(pti + 1));
+ 								pti += 2;
+ 							}
+ 							break;
+ 
+ 						case '\0':
+-							*pto = 0;
+-
+ 							DEL_BIT(flags, SUB_EOL);
+ 							DEL_BIT(flags, SUB_LNF);
+ 							continue;
+@@ -2137,18 +2384,18 @@ int substitute(struct session *ses, char *string, char *result, int flags)
+ 						case '*':
+ 						case '@':
+ 						case '\\':
+-							*pto++ = *pti;
++							sub_out_putc(out, *pti);
+ 							break;
+ 
+ 						default:
+ 							if (HAS_BIT(flags, SUB_LIT))
+ 							{
+ 								pti--;
+-								*pto++ = *pti;
++								sub_out_putc(out, *pti);
+ 							}
+ 							else
+ 							{
+-								*pto++ = *pti;
++								sub_out_putc(out, *pti);
+ 							}
+ 							break;
+ 					}
+@@ -2156,27 +2403,27 @@ int substitute(struct session *ses, char *string, char *result, int flags)
+ 				}
+ 				else if (HAS_BIT(flags, SUB_SEC) && !HAS_BIT(flags, SUB_ARG))
+ 				{
+-					*pto++ = '\\';
+-					*pto++ = *pti++;
++					sub_out_putc(out, '\\');
++					sub_out_putc(out, *pti++);
+ 				}
+ 				else if (HAS_BIT(flags, SUB_LIT))
+ 				{
+-					*pto++ = *pti++;
++					sub_out_putc(out, *pti++);
+ 				}
+ 				else
+ 				{
+-					*pto++ = *pti++;
++					sub_out_putc(out, *pti++);
+ 
+ 					if (*pti)
+ 					{
+-						*pto++ = *pti++;
++						sub_out_putc(out, *pti++);
+ 					}
+ 				}
+ 				break;
+ 
+ 			case '\n':
+ 				old[0] = 0;
+-				*pto++ = *pti++;
++				sub_out_putc(out, *pti++);
+ 				break;
+ 
+ 			case ASCII_ESC:
+@@ -2190,7 +2437,7 @@ int substitute(struct session *ses, char *string, char *result, int flags)
+ 					}
+ 					else
+ 					{
+-						*pto++ = *pti++;
++						sub_out_putc(out, *pti++);
+ 					}
+ 				}
+ 				else if (HAS_BIT(flags, SUB_SEC) && !HAS_BIT(flags, SUB_ARG))
+@@ -2199,12 +2446,12 @@ int substitute(struct session *ses, char *string, char *result, int flags)
+ 
+ 					if (skip)
+ 					{
+-						pto += sprintf(pto, "%.*s", skip, pti);
++						sub_out_putn(out, pti, strnlen(pti, (size_t) skip));
+ 						pti += skip;
+ 					}
+ 					else
+ 					{
+-						*pto++ = *pti++;
++						sub_out_putc(out, *pti++);
+ 					}
+ 				}
+ 				else
+@@ -2213,19 +2460,19 @@ int substitute(struct session *ses, char *string, char *result, int flags)
+ 					{
+ 						old[0] = 0;
+ 					}
+-					*pto++ = *pti++;
++					sub_out_putc(out, *pti++);
+ 				}
+ 				break;
+ 
+ 			case COMMAND_SEPARATOR:
+ 				if (HAS_BIT(flags, SUB_SEC) && !HAS_BIT(flags, SUB_ARG))
+ 				{
+-					*pto++ = '\\';
+-					*pto++ = *pti++;
++					sub_out_putc(out, '\\');
++					sub_out_putc(out, *pti++);
+ 				}
+ 				else
+ 				{
+-					*pto++ = *pti++;
++					sub_out_putc(out, *pti++);
+ 				}
+ 				break;
+ 
+@@ -2236,29 +2483,23 @@ int substitute(struct session *ses, char *string, char *result, int flags)
+ 					switch (*pti)
+ 					{
+ 						case '{':
+-							*pto++ = '\\';
+-							*pto++ = 'x';
+-							*pto++ = '7';
+-							*pto++ = 'B';
++							sub_out_putn(out, "\\x7B", 4);
+ 							break;
+ 
+ 						case '}':
+-							*pto++ = '\\';
+-							*pto++ = 'x';
+-							*pto++ = '7';
+-							*pto++ = 'D';
++							sub_out_putn(out, "\\x7D", 4);
+ 							break;
+ 					}
+ 					pti++;
+ 				}
+ 				else
+ 				{
+-					*pto++ = *pti++;
++					sub_out_putc(out, *pti++);
+ 				}
+-				break;	
++				break;
+ 
+ 			default:
+-				*pto++ = *pti++;
++				sub_out_putc(out, *pti++);
+ 				break;
+ 		}
+ 	}
+@@ -2266,6 +2507,133 @@ int substitute(struct session *ses, char *string, char *result, int flags)
+ 	return 0;
+ }
+ 
++int substitute_n(struct session *ses, char *string, char *result, size_t max_size, int flags)
++{
++	struct ttv3_sub_out out;
++	char *alias_buf = NULL;
++	int alias_heap = 0;
++	size_t cap;
++	int len;
++
++	if (result == NULL || max_size == 0)
++	{
++		return 0;
++	}
++
++	if (string == NULL)
++	{
++		result[0] = '\0';
++		return 0;
++	}
++
++	cap = (max_size - 1 > TTV3_SUB_MAX_CAP) ? TTV3_SUB_MAX_CAP : (max_size - 1);
++
++	push_call("substitute_n(%p,%p,%p,%zu,%d)",ses,string,result,max_size,flags);
++
++	if (string == result || ((uintptr_t) string > (uintptr_t) result && (uintptr_t) string - (uintptr_t) result < max_size))
++	{
++		if (max_size <= BUFFER_SIZE)
++		{
++			alias_buf = str_alloc_stack(0);
++		}
++		else
++		{
++			alias_buf = str_alloc((int) cap);
++			alias_heap = 1;
++		}
++	}
++
++	out.dyn    = NULL;
++	out.buf    = alias_buf ? alias_buf : result;
++	out.len    = 0;
++	out.cap    = cap;
++	out.trunc  = 0;
++	out.buf[0] = '\0';
++
++	len = substitute_core(ses, string, &out, flags);
++
++	sub_out_finish(&out);
++
++	if (alias_buf)
++	{
++		memcpy(result, alias_buf, out.len + 1);
++
++		if (alias_heap)
++		{
++			str_free(alias_buf);
++		}
++	}
++
++	pop_call();
++	return len;
++}
++
++int substitute_str(struct session *ses, char *string, char **result, int flags)
++{
++	struct ttv3_sub_out out;
++	struct str_data *str_ptr;
++	int len;
++
++	if (result == NULL || *result == NULL)
++	{
++		return 0;
++	}
++
++	if (string == NULL)
++	{
++		str_cpy(result, "");
++		return 0;
++	}
++
++	str_ptr = get_str_ptr(*result);
++
++	if (string == *result || (str_ptr->max > 0 && (uintptr_t) string > (uintptr_t) *result && (uintptr_t) string - (uintptr_t) *result < (size_t) str_ptr->max))
++	{
++		char *tmp = str_dup("");
++
++		len = substitute_str(ses, string, &tmp, flags);
++
++		str_ptr = get_str_ptr(*result);
++
++		if (str_ptr->max <= len)
++		{
++			str_ptr = str_ptr_realloc(str_ptr, len);
++			*result = get_str_str(str_ptr);
++		}
++
++		memcpy(*result, tmp, (size_t) len + 1);
++		str_ptr->len = len;
++
++		str_free(tmp);
++		return len;
++	}
++
++	push_call("substitute_str(%p,%p,%p,%d)",ses,string,result,flags);
++
++	out.dyn   = result;
++	out.buf   = *result;
++	out.len   = 0;
++	out.cap   = str_ptr->max > 0 ? (size_t) (str_ptr->max - 1) : 0;
++	out.trunc = 0;
++
++	if (str_ptr->max > 0)
++	{
++		out.buf[0] = '\0';
++	}
++
++	len = substitute_core(ses, string, &out, flags);
++
++	sub_out_finish(&out);
++
++	pop_call();
++	return len;
++}
++
++int substitute(struct session *ses, char *string, char *result, int flags)
++{
++	return substitute_n(ses, string, result, BUFFER_SIZE, flags);
++}
++
+ int is_tintin_code(char *pti)
+ {
+ 	switch (*pti)
+diff --git a/src/tintin.h b/src/tintin.h
+index 5093b37..78c5599 100644
+--- a/src/tintin.h
++++ b/src/tintin.h
+@@ -2426,6 +2426,7 @@ extern void init_memory(void);
+ 
+ extern struct str_data *get_str_ptr(char *str);
+ extern char *get_str_str(struct str_data *str_ptr);
++extern struct str_data *str_ptr_realloc(struct str_data *str_ptr, int size);
+ 
+ extern  int str_len(char *str);
+ extern  int str_max(char *str);
+@@ -2567,6 +2568,7 @@ extern char *get_arg_all(struct session *ses, char *string, char *result, int ve
+ extern char *sub_arg_all(struct session *ses, char *string, char *result, int verbatim, int sub);
+ extern char *get_arg_in_braces(struct session *ses, char *string, char *result, int flag);
+ extern char *sub_arg_in_braces(struct session *ses, char *string, char *result, int flag, int sub);
++extern char *sub_arg_in_braces_str(struct session *ses, char *string, char **result, int flag, int sub);
+ extern char *get_arg_with_spaces(struct session *ses, char *string, char *result, int flag);
+ extern char *get_arg_stop_spaces(struct session *ses, char *string, char *result, int flag);
+ extern char *sub_arg_stop_spaces(struct session *ses, char *string, char *result, int flag, int sub);
+@@ -2937,6 +2939,8 @@ extern  int word_wrap_split(struct session *ses, char *textin, char *textout, in
+ DO_COMMAND(do_regexp);
+ 
+ extern int substitute(struct session *ses, char *string, char *result, int flags);
++extern int substitute_n(struct session *ses, char *string, char *result, size_t max_size, int flags);
++extern int substitute_str(struct session *ses, char *string, char **result, int flags);
+ extern int match(struct session *ses, char *str, char *exp, int flags);
+ extern int find(struct session *ses, char *str, char *exp, int sub, int flag);
+ extern int regexp_compare(struct session *ses, pcre2_code *regex, char *str, char *exp, int option, int flag);
+diff --git a/src/tokenize.c b/src/tokenize.c
+index db041a4..6414d48 100644
+--- a/src/tokenize.c
++++ b/src/tokenize.c
+@@ -258,20 +258,15 @@ void resetforeachtoken(struct session *ses, struct scriptnode *token)
+ {
+ 	char *str, *arg;
+ 
+-	arg = malloc(MALLOC_SIZE);
+-
+-	if (arg == NULL)
+-	{
+-		arg = malloc(BUFFER_SIZE);
+-	}
++	arg = str_dup("");
+ 
+ 	str = token->data->cpy;
+ 
+-	str = sub_arg_in_braces(ses, str, arg, GET_ONE, SUB_VAR|SUB_FUN);
++	str = sub_arg_in_braces_str(ses, str, &arg, GET_ONE, SUB_VAR|SUB_FUN);
+ 
+ 	RESTRING(token->data->str, arg);
+ 
+-	free(arg);
++	str_free(arg);
+ 
+ 	token->data->arg = token->data->str;
+ }
+@@ -285,9 +280,11 @@ void breakforeachtoken(struct scriptnode *token)
+ 
+ void handlereturntoken(struct session *ses, struct scriptnode *token)
+ {
+-	char arg[BUFFER_SIZE];
++	char *arg;
++
++	arg = str_dup("");
+ 
+-	substitute(ses, token->str, arg, SUB_VAR|SUB_FUN);
++	substitute_str(ses, token->str, &arg, SUB_VAR|SUB_FUN);
+ 
+ 	if (gtd->script_index == 0)
+ 	{
+@@ -302,6 +299,8 @@ void handlereturntoken(struct session *ses, struct scriptnode *token)
+ 		SET_BIT(gtd->flags, TINTIN_FLAG_LOCAL);
+ 	}
+ //	show_debug(ses, LIST_FUNCTION, NULL, COLOR_DEBUG "#DEBUG RETURN " COLOR_BRACE "{" COLOR_STRING "%s" COLOR_BRACE "}", arg);
++
++	str_free(arg);
+ }
+ 
+ void handleswitchtoken(struct session *ses, struct scriptnode *token)
+diff --git a/src/variable.c b/src/variable.c
+index 3342ab3..d823429 100644
+--- a/src/variable.c
++++ b/src/variable.c
+@@ -75,15 +75,15 @@ DO_COMMAND(do_variable)
+ 
+ 			return ses;
+ 		}
+-		str = str_alloc_stack(strlen(arg));
++		str = str_dup("");
+ 
+-		arg = sub_arg_in_braces(ses, arg, str, GET_ALL, SUB_VAR|SUB_FUN);
++		arg = sub_arg_in_braces_str(ses, arg, &str, GET_ALL, SUB_VAR|SUB_FUN);
+ 
+ 		node = set_nest_node(root, arg1, "%s", str);
+ 
+ 		while (*arg)
+ 		{
+-			arg = sub_arg_in_braces(ses, arg, str, GET_ALL, SUB_VAR|SUB_FUN);
++			arg = sub_arg_in_braces_str(ses, arg, &str, GET_ALL, SUB_VAR|SUB_FUN);
+ 
+ 			if (*str)
+ 			{
+@@ -94,6 +94,8 @@ DO_COMMAND(do_variable)
+ 		show_nest_node(node, &str, 1);
+ 
+ 		show_message(ses, LIST_VARIABLE, "#OK: VARIABLE {%s} HAS BEEN SET TO {%s}.", arg1, str);
++
++		str_free(str);
+ 	}
+ 	return ses;
+ }
+@@ -162,9 +164,9 @@ DO_COMMAND(do_local)
+ 	}
+ 	else
+ 	{
+-		str = str_alloc_stack(strlen(arg));
++		str = str_dup("");
+ 
+-		arg = sub_arg_in_braces(ses, arg, str, GET_ALL, SUB_VAR|SUB_FUN);
++		arg = sub_arg_in_braces_str(ses, arg, &str, GET_ALL, SUB_VAR|SUB_FUN);
+ 
+ 		DEL_BIT(gtd->flags, TINTIN_FLAG_LOCAL);
+ 
+@@ -174,7 +176,7 @@ DO_COMMAND(do_local)
+ 
+ 		while (*arg)
+ 		{
+-			arg = sub_arg_in_braces(ses, arg, str, GET_ALL, SUB_VAR|SUB_FUN);
++			arg = sub_arg_in_braces_str(ses, arg, &str, GET_ALL, SUB_VAR|SUB_FUN);
+ 
+ 			if (*str)
+ 			{
+@@ -185,6 +187,8 @@ DO_COMMAND(do_local)
+ 		show_nest_node(node, &str, 1);
+ 
+ 		show_message(ses, LIST_VARIABLE, "#OK: LOCAL VARIABLE {%s} HAS BEEN SET TO {%s}.", arg1, str);
++
++		str_free(str);
+ 	}
+ 	return ses;
+ }
+@@ -252,11 +256,11 @@ DO_COMMAND(do_cat)
+ 			return ses;
+ 		}
+ 
+-		str = str_alloc_stack(strlen(arg));
++		str = str_dup("");
+ 
+ 		do
+ 		{
+-			arg = sub_arg_in_braces(ses, arg, str, GET_ALL, SUB_VAR|SUB_FUN);
++			arg = sub_arg_in_braces_str(ses, arg, &str, GET_ALL, SUB_VAR|SUB_FUN);
+ 
+ 			node = add_nest_node_ses(ses, arg1, "%s", str);
+ 		}
+@@ -265,6 +269,8 @@ DO_COMMAND(do_cat)
+ 		show_nest_node(node, &str, 1);
+ 
+ 		show_message(ses, LIST_VARIABLE, "#CAT: VARIABLE {%s} HAS BEEN SET TO {%s}.", arg1, str);
++
++		str_free(str);
+ 	}
+ 	return ses;
+ }

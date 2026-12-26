@@ -1,0 +1,2 @@
+#NOP {Fixture for tests/class_ownership.test.tin (i): read by outer_diff.tin into class co_inner.};
+#FUNCTION {CoInnerDiff} {#RETURN 1};

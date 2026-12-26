@@ -1,0 +1,142 @@
+#NOP {tt++ class ownership across nested #CLASS READ.};
+#NOP {pkg/pkg_plan.tin reads a plan file into class plan_module; the plan file nests loadm planner};
+#NOP {(#CLASS planner READ) and may start work while it is read. Pinned here (observed 2026-10-19):};
+#NOP {(i)   nested READ into a DIFFERENT class: names defined after it still land in the outer class.};
+#NOP {(ii)  nested READ into the SAME class: its end closes the outer READ too; names defined after it};
+#NOP {      belong to whatever class was open before the outer READ (none, or a wrapper class), so a};
+#NOP {      KILL of the class leaves them. tasks/ nested this way under _task_load (pkg/pkg_task.tin)};
+#NOP {      until task 10-19-task-base-read-leak; they now nest with #READ (case v).};
+#NOP {(iii) #DELAY / #TICKER / new variables created synchronously during a READ, directly or by an};
+#NOP {      alias defined outside the class, belong to the class being read: KILL cancels / removes them.};
+#NOP {(iv)  keys written during a READ into a variable created outside the class stay outside it.};
+#NOP {(v)   plain #READ nesting (any depth) keeps the outer class open: every level's names, also those after};
+#NOP {      the nested #READ, belong to the outer class. tasks/ nest this way (task 10-19-task-base-read-leak).};
+#NOP {(vi)  an existing #EVENT / #FUNCTION / #ALIAS redefined while another class B is read: the body is replaced,};
+#NOP {      the name stays in the class that defined it first (A). KILL B leaves it with B's body; KILL A removes};
+#NOP {      it even while B is loaded; A's body never comes back until A is read again (observed 2026-10-23,};
+#NOP {      task 10-23-fh-guardrails; the same rule as #ACTION in references/runtime.md).};
+
+#CLASS {test_kit} {READ} {./tests/lib/kit.tin};
+TestBegin {CLASS_OWNERSHIP};
+
+#NOP {CoGone VALUE LABEL: VALUE is @Fn{}; an undefined function stays literal text, a defined one returns 1.};
+#ALIAS {CoGone} {
+    #IF {"%1" == "1"} {
+        Fail {%2 (still defined)};
+    };
+};
+
+#NOP {(i) different-class nesting.};
+#CLASS {co_outer} {READ} {./tests/fixtures/class_ownership/outer_diff.tin};
+Expect {@CoDiffAfter{}} {1} {(i) name after the nested READ is defined};
+#CLASS {co_outer} {KILL};
+CoGone {@CoDiffBefore{}} {(i) KILL co_outer removes the name defined before the nested READ};
+CoGone {@CoDiffAfter{}} {(i) KILL co_outer removes the name defined after a nested READ into another class};
+Expect {&{CoDiffVar}} {0} {(i) KILL co_outer removes the variable defined after the nested READ};
+Expect {@CoInnerDiff{}} {1} {(i) the nested file's names belong to co_inner and survive KILL co_outer};
+#CLASS {co_inner} {KILL};
+CoGone {@CoInnerDiff{}} {(i) KILL co_inner removes the nested file's names};
+
+#NOP {(ii) same-class nesting, read with no class open.};
+#CLASS {co_same} {READ} {./tests/fixtures/class_ownership/outer_same.tin};
+#FUNCTION {CoAfterRead} {#RETURN 1};
+#CLASS {co_same} {KILL};
+CoGone {@CoSameBefore{}} {(ii) KILL co_same removes the name defined before the nested same-class READ};
+CoGone {@CoInnerSame{}} {(ii) KILL co_same removes the nested file's names};
+Expect {@CoSameAfter{}} {1} {(ii) LEAK: a name defined after a nested same-class READ survives KILL co_same};
+Expect {&{CoSameVar}} {1} {(ii) LEAK: a variable defined after a nested same-class READ survives KILL co_same};
+Expect {@CoAfterRead{}} {1} {(ii) the line after the outer READ is outside any class};
+
+#NOP {(ii-b) same-class nesting while co_wrap is open: the leaked names join co_wrap.};
+#CLASS {co_wrap} {OPEN};
+#CLASS {co_same_w} {READ} {./tests/fixtures/class_ownership/outer_same_wrap.tin};
+#CLASS {co_wrap} {CLOSE};
+#CLASS {co_same_w} {KILL};
+CoGone {@CoWrapBefore{}} {(ii-b) KILL co_same_w removes the name defined before the nested READ};
+Expect {@CoWrapAfter{}} {1} {(ii-b) the name defined after the nested READ survives KILL co_same_w};
+#CLASS {co_wrap} {KILL};
+CoGone {@CoWrapAfter{}} {(ii-b) the leaked name belonged to the class open before the outer READ (co_wrap)};
+
+#NOP {(v) plain #READ nesting, two levels deep.};
+#CLASS {co_plain} {READ} {./tests/fixtures/class_ownership/outer_plain.tin};
+#FUNCTION {CoAfterPlain} {#RETURN 1};
+#SYSTEM {mkdir -p ./.state/test/class_ownership};
+#CLASS {co_plain} {WRITE} {./.state/test/class_ownership/co_plain.tin};
+ExpectFileContains {./.state/test/class_ownership/co_plain.tin} {#TICKER {co_p_ticker}} {(v) a ticker after the nested #READ belongs to the outer class};
+#CLASS {co_plain} {KILL};
+CoGone {@CoPlainBefore{}} {(v) KILL co_plain removes the name defined before the nested #READ};
+CoGone {@CoInnerSame{}} {(v) KILL co_plain removes the innermost file's names};
+CoGone {@CoPlainMid{}} {(v) KILL co_plain removes the middle file's name defined after its nested #READ};
+CoGone {@CoPlainAfter{}} {(v) KILL co_plain removes the name defined after the nested #READ};
+Expect {&{CoPlainVar}} {0} {(v) KILL co_plain removes the variable defined after the nested #READ};
+Expect {@CoAfterPlain{}} {1} {(v) the line after the outer READ is outside any class};
+
+#NOP {(iv) existing variable: keys written during the READ stay outside the class.};
+#VARIABLE {CoExisting} {{A} {1}};
+#CLASS {co_exist} {READ} {./tests/fixtures/class_ownership/outer_existing.tin};
+#CLASS {co_exist} {KILL};
+Expect {$CoExisting[A]|$CoExisting[B]} {9|2} {(iv) KILL co_exist leaves the keys it wrote into an outside variable};
+
+#NOP {(vi) an existing #EVENT / #FUNCTION / #ALIAS redefined while another class is being read.};
+#NOP {CoRedefProbe: fire the event, call the function and the alias; record which body ran (none = gone; an};
+#NOP {undefined function stays literal text).};
+#ALIAS {CoRedefProbe} {
+    #VARIABLE {CoRedefHit} {none};
+    #VARIABLE {CoRedefAlHit} {none};
+    #VARIABLE {CoRedefPing} {%1};
+    CoRedefAl;
+    #VARIABLE {CoRedefFnHit} {@CoRedefFn{}};
+};
+#CLASS {co_red_a} {READ} {./tests/fixtures/class_ownership/redef_a.tin};
+#CLASS {co_red_b} {READ} {./tests/fixtures/class_ownership/redef_b.tin};
+CoRedefProbe {1};
+Expect {$CoRedefHit|$CoRedefFnHit|$CoRedefAlHit} {B|B|B} {(vi) the second definition replaces the body};
+#SYSTEM {mkdir -p ./.state/test/class_ownership};
+#CLASS {co_red_a} {WRITE} {./.state/test/class_ownership/co_red_a.tin};
+#CLASS {co_red_b} {WRITE} {./.state/test/class_ownership/co_red_b.tin};
+ExpectFileContains {./.state/test/class_ownership/co_red_a.tin} {#EVENT {VARIABLE UPDATED CoRedefPing}} {(vi) the redefined #EVENT stays in the first definer's class};
+ExpectFileContains {./.state/test/class_ownership/co_red_a.tin} {#FUNCTION {CoRedefFn}} {(vi) the redefined #FUNCTION stays in the first definer's class};
+ExpectFileContains {./.state/test/class_ownership/co_red_a.tin} {#ALIAS {CoRedefAl}} {(vi) the redefined #ALIAS stays in the first definer's class};
+#SCRIPT {CoRedefDumpB} {grep -c CoRedef ./.state/test/class_ownership/co_red_b.tin};
+Expect {$CoRedefDumpB[1]} {0} {(vi) the redefining class owns none of them};
+#CLASS {co_red_b} {KILL};
+CoRedefProbe {2};
+Expect {$CoRedefHit|$CoRedefFnHit|$CoRedefAlHit} {B|B|B} {(vi) KILL of the redefining class leaves all three, with its body};
+#CLASS {co_red_a} {KILL};
+CoRedefProbe {3};
+Expect {$CoRedefHit|$CoRedefAlHit} {none|none} {(vi) KILL of the first definer removes the event and the alias};
+#IF {"$CoRedefFnHit" == "{^[AB]$}"} {Fail {(vi) KILL of the first definer removes the function (still defined)}};
+#CLASS {co_red_a} {READ} {./tests/fixtures/class_ownership/redef_a.tin};
+#CLASS {co_red_b} {READ} {./tests/fixtures/class_ownership/redef_b.tin};
+#CLASS {co_red_a} {KILL};
+CoRedefProbe {4};
+Expect {$CoRedefHit|$CoRedefAlHit} {none|none} {(vi) KILL of the first definer removes them while the redefining class is still loaded};
+#IF {"$CoRedefFnHit" == "{^[AB]$}"} {Fail {(vi) KILL of the first definer removes the function while the redefining class is still loaded (still defined)}};
+#CLASS {co_red_b} {KILL};
+
+#NOP {(iii) timers created synchronously during the READ. The no-class control delay must fire.};
+#VARIABLE {CoFired} {{none} {1}};
+#ALIAS {CoMakeTimers} {
+    #DELAY {co_t_alias_delay} {#VARIABLE {CoFired[alias_delay]} {1}} {0.2};
+    #TICKER {co_t_alias_ticker} {#NOP} {60};
+    #VARIABLE {CoAliasVar} {1};
+};
+#DELAY {co_t_control} {#VARIABLE {CoFired[control]} {1}} {0.2};
+#CLASS {co_timers} {READ} {./tests/fixtures/class_ownership/outer_timers.tin};
+Expect {&{CoAliasVar}} {1} {(iii) the alias ran during the READ};
+#NOP {Tickers do not fire in the unit harness: membership is read from the class dump.};
+#SYSTEM {mkdir -p ./.state/test/class_ownership};
+#CLASS {co_timers} {WRITE} {./.state/test/class_ownership/co_timers.tin};
+ExpectFileContains {./.state/test/class_ownership/co_timers.tin} {#TICKER {co_t_ticker}} {(iii) a #TICKER created by the READ belongs to the class};
+ExpectFileContains {./.state/test/class_ownership/co_timers.tin} {#TICKER {co_t_alias_ticker}} {(iii) a #TICKER created by an outside alias during the READ belongs to the class};
+#CLASS {co_timers} {KILL};
+Expect {&{CoAliasVar}} {0} {(iii) a variable created by an outside alias during the READ belongs to the class};
+
+#NOP {W2: waits past co_t_control / co_t_delay / co_t_alias_delay (0.2 s) and sorts after them, so a same-pass tie fires them first.};
+#DELAY {zz_co_t_check} {
+    Expect {&{CoFired[control]}} {1} {(iii) control: the no-class delay fired};
+    Expect {&{CoFired[direct_delay]}} {0} {(iii) a #DELAY created by the READ is cancelled by KILL};
+    Expect {&{CoFired[alias_delay]}} {0} {(iii) a #DELAY created by an outside alias during the READ is cancelled by KILL};
+    TestEnd;
+    #END {\};
+} {0.6};

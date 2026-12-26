@@ -1,0 +1,5 @@
+# Hand-written sample lines for tests/action_overlap.test.tin (docs/e2e-testing.md).
+# One row per pattern the generator cannot sample: pattern<TAB>line. The pattern is the verbatim text
+# between the #ACTION braces; the line must make that #ACTION fire (the test self-check verifies it).
+
+# The generator samples every #ACTION of the public tree: no row.

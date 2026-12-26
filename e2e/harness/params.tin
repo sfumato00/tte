@@ -1,0 +1,6 @@
+#NOP Placeholder. e2e/tte run overwrites this file inside each sandbox tree.;
+#VARIABLE {TTE} {
+    {PORT} {0}
+    {RUN_DIR} {/nonexistent}
+    {USER} {e2etest}
+};

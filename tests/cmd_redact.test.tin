@@ -1,0 +1,142 @@
+#NOP {CmdRedact (pkg/pkg_helper.tin): a sent line equal to the profile password is shown as <REDACTED> by the};
+#NOP {[CMD] echo (pkg/event_bus/event_bus.tin; e2e login_basic), the capture log (pkg/pkg_capture.tin;};
+#NOP {capture_log.test.tin) and the two CE logs that print one command (pkg/pkg_command_engine.tin; below).};
+#NOP {Whole-line, literal match only. Task 10-21-cmd-echo-redact-password.};
+
+#CLASS {test_kit} {READ} {./tests/lib/kit.tin};
+TestBegin {CMD_REDACT};
+TestStubLog {record};
+TestClock {1000};
+#CLASS {helper} {READ} {./pkg/pkg_helper.tin};
+
+#FORMAT {T[cr]} {%a} {13};
+
+#NOP {No password, or an empty one: nothing is masked.};
+Expect {@CmdRedact{{look}}} {look} {no profile: a command is kept};
+#VARIABLE {Profile} {{username}{u1}{password}{}};
+Expect {@CmdRedact{{}}} {} {empty password: an empty line is not masked};
+Expect {@CmdRedact{{look$T[cr]}}} {look} {empty password: CR dropped, text kept};
+
+#VARIABLE {Profile} {{username}{u1}{password}{Secr3t}}; #NOP {oss-scan: synthetic};
+Expect {@CmdRedact{{Secr3t}}} {<REDACTED>} {the password line is masked};
+Expect {@CmdRedact{{Secr3t$T[cr]}}} {<REDACTED>} {the password line with its trailing CR is masked};
+Expect {@CmdRedact{{look$T[cr]}}} {look} {another line: CR dropped, text kept};
+Expect {@CmdRedact{{say Secr3t}}} {say Secr3t} {whole-line match only: a line containing it is kept};
+Expect {@CmdRedact{{Secr3}}} {Secr3} {a prefix of the password is kept};
+Expect {@CmdRedact{{secr3t}}} {secr3t} {the match is case-sensitive};
+
+#NOP {Literal comparison: a pattern character in the password matches only itself.};
+#VARIABLE {Profile[password]} {S*t}; #NOP {oss-scan: synthetic};
+Expect {@CmdRedact{{Secr3t}}} {Secr3t} {a * in the password is not a wildcard};
+Expect {@CmdRedact{{S*t}}} {<REDACTED>} {a password with * is masked};
+#NOP {Expect breaks on " and ;, so these compare literally.};
+#VARIABLE {Profile[password]} {ab"cd}; #NOP {oss-scan: synthetic};
+#VARIABLE {T[r]} {@CmdRedact{{ab"cd}}};
+#VARIABLE {T[quote]} {0};
+#IF {{$T[r]} === {<REDACTED>}} {
+    #VARIABLE {T[quote]} {1};
+};
+Expect {$T[quote]} {1} {a password with a double quote is masked};
+Expect {@CmdRedact{{ab}}} {ab} {a line ending where the quote starts is kept};
+#VARIABLE {Profile} {{username}{u1}{password}{a;b}}; #NOP {oss-scan: synthetic};
+#VARIABLE {T[r]} {@CmdRedact{{a;b}}};
+#VARIABLE {T[semi]} {0};
+#IF {{$T[r]} === {<REDACTED>}} {
+    #VARIABLE {T[semi]} {1};
+};
+Expect {$T[semi]} {1} {a password with ; is masked};
+#VARIABLE {T[r]} {@CmdRedact{{a}}};
+Expect {$T[r]} {a} {a line equal to the part before ; is kept};
+
+#NOP {CE logs. Set by core/core.tin in production.};
+#VARIABLE {Command[THROTTLE][T]} {14};
+#VARIABLE {Command[THROTTLE][MAX]} {50};
+#VARIABLE {Config[DEBUG]} {0};
+#CLASS {command_engine} {READ} {./pkg/pkg_command_engine.tin};
+#VARIABLE {CommandWake[OFF]} {1};
+
+#NOP {A password starting with # is refused by CE (a tt++ command) and logged in an Error.};
+#VARIABLE {Profile[password]} {#Pw1}; #NOP {oss-scan: synthetic};
+#VARIABLE {Test[log][Error][count]} {0};
+CE {#Pw1};
+Expect {$Test[log][Error][count]} {1} {CE refuses a #-password with an Error};
+#VARIABLE {T[masked]} {0};
+#IF {{$Test[log][Error][last]} == {%*已丢弃: <REDACTED>}} {
+    #VARIABLE {T[masked]} {1};
+};
+Expect {$T[masked]} {1} {the Error shows <REDACTED> for the password};
+#VARIABLE {T[leak]} {0};
+#IF {{$Test[log][Error][last]} == {%*Pw1%*}} {
+    #VARIABLE {T[leak]} {1};
+};
+Expect {$T[leak]} {0} {the Error does not show the password};
+
+#NOP {A password starting with _ that was an alias when queued and is gone by the drain is logged in a Debug.};
+command_clear_queue;
+#VARIABLE {Profile[password]} {_Pw2}; #NOP {oss-scan: synthetic};
+#VARIABLE {Test[log][Debug][count]} {0};
+#ALIAS {_Pw2} {#NOP};
+CE {_Pw2};
+#UNALIAS {_Pw2};
+_command_engine_drain;
+Expect {$Test[log][Debug][count]} {1} {the drain drops the stale entry with a Debug};
+#VARIABLE {T[masked]} {0};
+#IF {{$Test[log][Debug][last]} == {%*丢弃: <REDACTED>}} {
+    #VARIABLE {T[masked]} {1};
+};
+Expect {$T[masked]} {1} {the Debug shows <REDACTED> for the password};
+#VARIABLE {T[leak]} {0};
+#IF {{$Test[log][Debug][last]} == {%*Pw2%*}} {
+    #VARIABLE {T[leak]} {1};
+};
+Expect {$T[leak]} {0} {the Debug does not show the password};
+
+#NOP {Proxy[PASSWORD] redaction in @CmdRedact (whole-line match, CR stripped).};
+#VARIABLE {Proxy[PASSWORD]} {ProxySec99!}; #NOP {oss-scan: synthetic};
+Expect {@CmdRedact{{ProxySec99!}}} {<REDACTED>} {the proxy password line is masked};
+Expect {@CmdRedact{{ProxySec99!$T[cr]}}} {<REDACTED>} {the proxy password with CR is masked};
+Expect {@CmdRedact{{say ProxySec99!}}} {say ProxySec99!} {proxy password whole-line match only};
+
+#NOP {cmd_transient debug Warns redact both Profile[password] and Proxy[PASSWORD] (including #all <secret>).};
+#VARIABLE {Profile[password]} {Secr3t}; #NOP {oss-scan: synthetic};
+#VARIABLE {Config[DEBUG]} {1};
+#VARIABLE {Test[log][Warn][count]} {0};
+#VARIABLE {Command[GATE][CLOSED]} {1};
+cmd_transient {look;Secr3t;#all Secr3t;ProxySec99!;hp};
+Expect {$Test[log][Warn][count]} {1} {closed gate debug Warn fires};
+Expect {$Test[log][Warn][last]} {Server throttle gate closed, rejecting commands: look; <REDACTED>; #all <REDACTED>; <REDACTED>; hp} {closed gate debug Warn redacts all secrets};
+#VARIABLE {Command[GATE][CLOSED]} {0};
+
+#VARIABLE {Test[log][Warn][count]} {0};
+#VARIABLE {Command[HISTORY][SIZE]} {50};
+cmd_transient {Secr3t;#all ProxySec99!};
+Expect {$Test[log][Warn][count]} {1} {throttle limit debug Warn fires};
+Expect {$Test[log][Warn][last]} {Command throttle limit reached, rejecting commands: <REDACTED>; #all <REDACTED>} {throttle limit debug Warn redacts all secrets};
+
+#NOP {Double quotes in rejected commands preserve "; " separator and still redact secrets.};
+#VARIABLE {Profile[password]} {ab"cd}; #NOP {oss-scan: synthetic};
+#VARIABLE {Test[log][Warn][count]} {0};
+#VARIABLE {Command[GATE][CLOSED]} {1};
+cmd_transient {say "hi";ab"cd;#all ab"cd;hp};
+Expect {$Test[log][Warn][count]} {1} {quoted command closed gate debug Warn fires};
+#VARIABLE {T[q_ok]} {0};
+#IF {{$Test[log][Warn][last]} === {Server throttle gate closed, rejecting commands: say "hi"; <REDACTED>; #all <REDACTED>; hp}} {
+    #VARIABLE {T[q_ok]} {1};
+};
+Expect {$T[q_ok]} {1} {quoted command keeps separator and redacts quoted password};
+#VARIABLE {Command[GATE][CLOSED]} {0};
+
+#VARIABLE {Test[log][Warn][count]} {0};
+cmd_transient {say "yo";ab"cd};
+Expect {$Test[log][Warn][count]} {1} {quoted command throttle limit debug Warn fires};
+#VARIABLE {T[q_ok2]} {0};
+#IF {{$Test[log][Warn][last]} === {Command throttle limit reached, rejecting commands: say "yo"; <REDACTED>}} {
+    #VARIABLE {T[q_ok2]} {1};
+};
+Expect {$T[q_ok2]} {1} {throttle limit quoted command keeps separator and redacts quoted password};
+#VARIABLE {Command[HISTORY][SIZE]} {0};
+#VARIABLE {Config[DEBUG]} {0};
+#UNVARIABLE {Proxy};
+
+TestEnd;
+#END {\};

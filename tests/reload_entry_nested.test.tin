@@ -1,0 +1,47 @@
+#NOP {Hot reload of an entry chain that an outer start file read into its own class (task 12-10-hot-reload-engine):};
+#NOP {a generated per-character start file reads its entry with a raw #CLASS main READ. The chain lands in class main};
+#NOP {(Reload[ENTRY_CLASS]); the first reload KILLs it and the replay reads the chain into class entry.};
+
+#CLASS {test_kit} {READ} {./tests/lib/kit.tin};
+#NOP {Working copies live under RleDir (a variable: R005 checks only literal paths, and these exist only at run time).};
+#VARIABLE {RleDir} {./.state/test/reload_entry};
+TestBegin {RELOAD_ENTRY_NESTED};
+TestStubLog record;
+#VARIABLE {Reload[TEST_NO_EXIT]} {1};
+#VARIABLE {RleStarts} {0};
+#SYSTEM {mkdir -p ./.state/test/reload_entry};
+#ALIAS {rle_use} {#SYSTEM {cp ./tests/fixtures/reload_engine/%1 ./.state/test/reload_entry/%2}};
+#ALIAS {rle_class} {
+    #INFO {ALIASES} {SAVE};
+    #VARIABLE {Test[def]} {-};
+    #FOREACH {*info[ALIASES][]} {rle_i} {
+        #IF {"$info[ALIASES][$rle_i][arg1]" === "%1"} {
+            #VARIABLE {Test[def]} {$info[ALIASES][$rle_i][class]};
+            #BREAK;
+        };
+    };
+};
+
+rle_use entry_outer_v1.tin outer.tin;
+rle_use entry_mid.tin mid.tin;
+rle_use entry_inner_v1.tin inner.tin;
+rle_use entry_mod_v1.tin mod.tin;
+#NOP {The outer start file's raw read (tests may READ raw).};
+#CLASS {main} {READ} {$RleDir/outer.tin};
+rle_class rle_outer;
+Expect {$Test[def]/$Reload[ENTRY_CLASS]/$Reload[ENTRY]/$RleStarts} {main/main/./.state/test/reload_entry/outer.tin/2} {N1 the chain is in the outer class, named in Reload[ENTRY_CLASS]};
+
+rle_use entry_outer_v2.tin outer.tin;
+rle_use entry_inner_v2.tin inner.tin;
+#VARIABLE {Config[RELOAD_ENABLED]} {1};
+#VARIABLE {Test[log][Error][count]} {0};
+reload_local;
+rle_outer;
+rle_class rle_outer;
+#CLASS {main} {SIZE} {rle_main_size};
+Expect {$RlePing/$Test[def]/$rle_main_size/&{Reload[ENTRY_CLASS]}} {outer_v2/entry/0/0} {N2 the reload KILLed class main and read the chain into class entry};
+rle_class rle_inner_gone;
+Expect {$Test[def]/$RleStarts/$Test[log][Error][count]} {-/2/0} {N3 a removed alias is gone; start commands did not re-run; no Error};
+
+TestEnd;
+#END {\};

@@ -1,0 +1,5 @@
+#NOP {Fixture for tests/class_ownership.test.tin (iii): a delay, a ticker and a variable created synchronously during};
+#NOP {the READ, directly and through CoMakeTimers (an alias defined outside the class).};
+#DELAY {co_t_delay} {#VARIABLE {CoFired[direct_delay]} {1}} {0.2};
+#TICKER {co_t_ticker} {#NOP} {60};
+CoMakeTimers;

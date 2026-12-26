@@ -1,0 +1,7 @@
+# Coverage exemptions (docs/e2e-testing.md "Coverage"). One row per definition, tab-separated:
+# id	category	reason	unlock_condition
+# Cap: 5% of the inventory. Every row needs user approval (parent task decision D2).
+# Approved by the user 2026-10-25 (C4 W6c report, decision 1 a).
+EVENT|pkg/event_bus/event_bus.tin|SESSION TIMED OUT	tt-internal	raised only when tt++ cleans up a session that never connected (src/session.c); the fake MUD always accepts the connection	a harness mode that refuses or blackholes the connect
+EVENT|pkg/hooks/hooks.tin|VARIABLE UPDATED Events[SESSION][TIMED_OUT]	tt-internal	fan-out of SESSION TIMED OUT, which fake-MUD runs cannot raise	as SESSION TIMED OUT
+EVENT|pkg/event_bus/event_bus_system.tin|SYSTEM ERROR	tt-internal	raised only by syserr_printf on failed OS calls (socket, fork, signal; src/main.c); CONNECT RETRY suppresses the connect case	a harness fault injection for OS call failures

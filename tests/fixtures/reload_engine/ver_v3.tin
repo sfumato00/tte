@@ -1,0 +1,4 @@
+#NOP {reload_engine fixture rl_ver v3: the state version changes, with a migration.};
+#VARIABLE {StateVersion[rl_ver]} {3};
+state_init {RlVer} {{shape}{v3}};
+#ALIAS {reload_migrate_rl_ver} {#VARIABLE {RlVer[shape]} {migrated %1 to %2}};

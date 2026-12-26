@@ -1,0 +1,6 @@
+#CLASS {reload} {READ} {./pkg/pkg_reload.tin};
+reload_entry_begin {$RleDir/inner.tin};
+#NOP {reload_entry fixture: the inner entry file v2 (rle_inner_gone removed): a module through class_read, a start command guarded.};
+class_read {rle_mod} {$RleDir/mod.tin};
+#IF {!@ReloadActive{}} {#MATH {RleStarts} {$RleStarts + 1}};
+reload_entry_end {$RleDir/inner.tin};

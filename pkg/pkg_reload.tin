@@ -1,0 +1,644 @@
+#NOP {Hot reload engine (task 12-10-hot-reload, its design.md; usage in docs/hot-reload.md). Every class READ and KILL};
+#NOP {goes through class_read / class_kill, which keep a per-session load registry, Reload[LOADS]. reload (gts first, then};
+#NOP {every game session) runs reload_local, which with events ignored snapshots the state_init paths, KILLs every};
+#NOP {registered code class, restores the snapshot and replays the registry, so the session runs the new code from disk};
+#NOP {and keeps its state. Config[RELOAD_ENABLED] (config.tin: 1; a host sets 0 in config_local.tin) gates reload.};
+#NOP {Read raw by the first line of every entry file (the one raw #CLASS READ the lint allows outside this file), so};
+#NOP {it is defined before any class_read; a second read (a chained entry, the replay) only redefines it.};
+
+#NOP {Holders (Reload, ReloadState, ReloadSnap, ReloadFresh): created once in class reload_rt, which the reload never};
+#NOP {KILLs (it skips *_rt classes) and nothing class_kills. A variable belongs to the class open when it is created, and a READ of this};
+#NOP {file has class reload open, so a plain #VARIABLE here would die with the first reload. Keys written later stay};
+#NOP {in reload_rt. Reload: LOADS (list of {class}{file}{depth}{boot}{opt}), SEEN[class][file], DEPTH (nesting of};
+#NOP {class_read), ACTIVE (1 during the replay), ENTRY (the outermost entry file), ENTRY_OPEN (the entry file that};
+#NOP {opened class entry, while it is read), TMP (scratch), STALE (the missing recorded paths of the last preflight),};
+#NOP {TEST_NO_EXIT (tests only: record instead of #END).};
+#IF {&{Reload} == 0} {
+    #CLASS {reload_rt} {ASSIGN} {#VARIABLE {Reload} {{ACTIVE}{0}{DEPTH}{0}{LOADS}{}{SEEN}{}}};
+};
+#IF {&{ReloadState} == 0} {
+    #CLASS {reload_rt} {ASSIGN} {#VARIABLE {ReloadState} {}};
+};
+#IF {&{ReloadSnap} == 0} {
+    #CLASS {reload_rt} {ASSIGN} {#VARIABLE {ReloadSnap} {}};
+};
+#IF {&{ReloadFresh} == 0} {
+    #CLASS {reload_rt} {ASSIGN} {#VARIABLE {ReloadFresh} {}};
+};
+
+#NOP {@ReloadActive{}: 1 while reload_local replays the registry, else 0. Entry files guard their start commands};
+#NOP {(conn, plan, mission) with it, and load-time side effects (research/side-effects.md of task};
+#NOP {12-10-hot-reload-state-init): planner_eval, an announcement. state_init sets defaults only while it is 1.};
+#FUNCTION {ReloadActive} {
+    #IF {"$Reload[ACTIVE]" == "1"} {
+        #RETURN {1};
+    };
+    #RETURN {0};
+};
+
+#NOP {_reload_record {class} {file} {opt}: one registry record per {class, file}; a re-read of a recorded pair adds};
+#NOP {nothing (a task load re-reads its dependencies), so the registry stays bounded and in first-read order. boot 1:};
+#NOP {made while the entry file is read (the replay re-reads the entry, which re-records it); depth: class_read nesting.};
+#ALIAS {_reload_record} {
+    #IF {&{Reload[SEEN][%1][%2]}} {
+        #RETURN;
+    };
+    #VARIABLE {Reload[SEEN][%1][%2]} {1};
+    #LOCAL {_rl_boot} {0};
+    #IF {&{Reload[ENTRY_OPEN]}} {
+        #LOCAL {_rl_boot} {1};
+    };
+    #LOCAL {_rl_n} {0};
+    #LIST {Reload[LOADS]} {SIZE} {_rl_n};
+    #MATH {_rl_n} {$_rl_n + 1};
+    #VARIABLE {Reload[LOADS][$_rl_n]} {{class}{%1}{file}{%2}{depth}{$Reload[DEPTH]}{boot}{$_rl_boot}{opt}{%3}};
+};
+
+#NOP {class_read {class} {file} [optional]: #CLASS {class} {READ} {file}, recorded. optional: a missing file is no};
+#NOP {error (read under #LINE QUIET, as config_local was) and the preflight skips it while it is missing.};
+#ALIAS {class_read} {
+    #IF {"%3" == "optional"} {
+        _reload_record {%1} {%2} {1};
+        #MATH {Reload[DEPTH]} {$Reload[DEPTH] + 1};
+        #LINE QUIET {#CLASS {%1} {READ} {%2}};
+        #MATH {Reload[DEPTH]} {$Reload[DEPTH] - 1};
+        #RETURN;
+    };
+    _reload_record {%1} {%2} {0};
+    #MATH {Reload[DEPTH]} {$Reload[DEPTH] + 1};
+    #CLASS {%1} {READ} {%2};
+    #MATH {Reload[DEPTH]} {$Reload[DEPTH] - 1};
+};
+
+#NOP {_reload_forget {class}: drop the records and state paths of a class (its next load records them again).};
+#ALIAS {_reload_forget} {
+    #IF {&{Reload[SEEN][%1]} == 0 && &{ReloadState[%1]} == 0} {
+        #RETURN;
+    };
+    #UNVARIABLE {Reload[SEEN][%1]};
+    #UNVARIABLE {ReloadState[%1]};
+    #LOCAL {_rl_n} {0};
+    #LIST {Reload[LOADS]} {SIZE} {_rl_n};
+    #LOCAL {_rl_i} {$_rl_n};
+    #WHILE {$_rl_i > 0} {
+        #IF {"$Reload[LOADS][$_rl_i][class]" === "%1"} {
+            #LIST {Reload[LOADS]} {DELETE} {$_rl_i};
+        };
+        #MATH {_rl_i} {$_rl_i - 1};
+    };
+};
+
+#NOP {class_kill {class}: #CLASS {class} {KILL} (a missing class says so, as before), then its runtime class class_rt};
+#NOP {when it has members (silently), and its records. Teardown keeps its meaning: a module's runtime timers go too.};
+#ALIAS {class_kill} {
+    #CLASS {%1} {KILL};
+    #CLASS {%1_rt} {SIZE} {Reload[TMP]};
+    #IF {$Reload[TMP] > 0} {
+        #CLASS {%1_rt} {KILL};
+    };
+    _reload_forget {%1};
+};
+
+#NOP {State declarations (design.md §4): a declared path is copied before the KILL and put back after the replay, which};
+#NOP {reads the new code as a fresh boot would (guards fire, defaults are set, whole-table constants and load-time #LIST};
+#NOP {ADDs run). A declared path missing at the snapshot (deleted at runtime) is deleted again after the replay. Never};
+#NOP {declare a root that also holds constants: declare its runtime keys. Load-time code sees defaults during the replay.};
+
+#NOP {_reload_declare {path}: record the path under the open class in ReloadState[class][h<hash of path>] (a keyed};
+#NOP {lookup: a linear duplicate scan made 300 calls cost 250 ms). The "h" keeps the key a string: tt++ compares numeric};
+#NOP {keys as doubles, so two 64-bit hashes closer than 2^11 were one key (Command[GATE][CLOSED] hid [CLOSES]).};
+#NOP {No open class: nothing to KILL, nothing to record.};
+#ALIAS {_reload_declare} {
+    #INFO {SESSION} {SAVE};
+    #LOCAL {_rl_cls} {$info[SESSION][CLASS]};
+    #IF {"$_rl_cls" == ""} {
+        #RETURN;
+    };
+    #LOCAL {_rl_h} {};
+    #FORMAT {_rl_h} {h%H} {%1};
+    #IF {&{ReloadState[$_rl_cls][$_rl_h]}} {
+        #RETURN;
+    };
+    #VARIABLE {ReloadState[$_rl_cls][$_rl_h]} {%1};
+};
+
+#NOP {state_init {path} {default}: a state initialiser. On a normal load it is #VARIABLE {path} {default}; during a};
+#NOP {replay it sets the default only when the path is missing (a root no KILLed class owns keeps its value; the};
+#NOP {restore after the replay puts a KILLed one back). The variable belongs to the class being read (called during the READ). The default is an alias argument, substituted once more than a #VARIABLE};
+#NOP {argument: $$x would become the value of x (lint R025 refuses it).};
+#NOP {A path state_init creates during a replay is recorded in ReloadFresh (path and value): when the old version did};
+#NOP {not declare it (a state key new in this version), it gets this value again after the restore, which may};
+#NOP {have put back a whole declared ancestor without it.};
+#ALIAS {state_init} {
+    #IF {"$Reload[ACTIVE]" != "1"} {
+        #VARIABLE {%1} {%2};
+    } {
+        #IF {&{%1} == 0} {
+            #VARIABLE {%1} {%2};
+            #LOCAL {_rl_n} {&{ReloadFresh[]}};
+            #MATH {_rl_n} {$_rl_n + 1};
+            #VARIABLE {ReloadFresh[$_rl_n][path]} {%1};
+            #VARIABLE {ReloadFresh[$_rl_n][value]} {$%1};
+        };
+    };
+    _reload_declare {%1};
+};
+
+#NOP {state_keep {path}: a runtime key under a load-time root (written only by definition bodies). Declared, never set:};
+#NOP {a load creates nothing, a reload keeps the live value (or its absence). Put it in the file that sets up the root.};
+#ALIAS {state_keep} {
+    _reload_declare {%1};
+};
+
+#NOP {state_rebuilt {path}: a path definition bodies write that the replay rebuilds from code or files (a plan's};
+#NOP {rules, a list read from a config file). Not kept: after a reload it holds what the new code builds. Lint R025};
+#NOP {reads it as a declaration; it does nothing at run time.};
+#NOP {The body names %1: an alias body without one gets the arguments appended (they would be sent as a command).};
+#ALIAS {state_rebuilt} {
+    #NOP {%1};
+};
+
+#NOP {Entry files (docs/entry-points.md). The first line reads this file raw, the second is reload_entry_begin {own};
+#NOP {path}, the last is reload_entry_end {own path}. The outermost file wins Reload[ENTRY]; a file opens class entry};
+#NOP {only when no class is open and closes it only if it opened it, so a chain (run_fight -> run -> main) is one class.};
+#NOP {An outermost entry file read inside a class that an outer start file opened (a generated per-character start};
+#NOP {file reading its entry into class main) leaves the chain in that class: Reload[ENTRY_CLASS] names it and the};
+#NOP {first reload KILLs it too (the replay then reads the chain into class entry).};
+#ALIAS {reload_entry_begin} {
+    #INFO {SESSION} {SAVE};
+    #IF {&{Reload[ENTRY]} == 0} {
+        #VARIABLE {Reload[ENTRY]} {%1};
+        #IF {"$info[SESSION][CLASS]" != ""} {
+            #VARIABLE {Reload[ENTRY_CLASS]} {$info[SESSION][CLASS]};
+        };
+    };
+    #IF {"$info[SESSION][CLASS]" == ""} {
+        #VARIABLE {Reload[ENTRY_OPEN]} {%1};
+        #CLASS {entry} {OPEN};
+    };
+};
+
+#ALIAS {reload_entry_end} {
+    #IF {&{Reload[ENTRY_OPEN]} && "$Reload[ENTRY_OPEN]" === "%1"} {
+        #UNVARIABLE {Reload[ENTRY_OPEN]};
+        #CLASS {entry} {CLOSE};
+    };
+};
+
+#NOP {reload: reload_local in gts first (the template every reconnect copies, design.md §7), then in every other};
+#NOP {session by name. Refused with a Warn while Config[RELOAD_ENABLED] is not 1.};
+#NOP {Journal (_reload_journal): every session writes its own outcome row, then this alias writes outcome end: the ops deploy};
+#NOP {agent waits for end (or exit, or the process gone).};
+#ALIAS {reload} {
+    #IF {"$Config[RELOAD_ENABLED]" != "1"} {
+        Warn {[reload] 未启用（Config[RELOAD_ENABLED] 不是 1）：不重载。};
+        _reload_journal {refused} {disabled};
+        _reload_journal {end};
+        #RETURN;
+    };
+    #gts {reload_local};
+    #INFO {SESSIONS} {SAVE};
+    #LOCAL {_rl_sessions} {$info[SESSIONS]};
+    #LOCAL {_rl_ses} {};
+    #NOP {A #PORT listener is the one session with HOST localhost and no IP (tt++ port.c; a #SESSION has the resolved IP,};
+    #NOP {a #RUN session's HOST is its command line): skipped.};
+    #FOREACH {*_rl_sessions[]} {_rl_ses} {
+        #IF {"$_rl_ses" === "gts"} {
+            #CONTINUE;
+        };
+        #IF {"$_rl_sessions[$_rl_ses][HOST]" === "localhost" && "$_rl_sessions[$_rl_ses][IP]" === ""} {
+            #CONTINUE;
+        };
+        #{$_rl_ses} {reload_local};
+    };
+    _reload_journal {end};
+};
+
+#NOP {_reload_journal {outcome} {reason} {detail}: one row kind=reload in the event journal (log/events/<login>.jsonl,};
+#NOP {pkg/pkg_eventlog.tin; gts holds the profile too, so its rows go to the same file). The hosts keep no text log: this is};
+#NOP {what the ops deploy agent reads (docs/ops-agent.md). outcome: done (counts from Reload[LAST]), refused (reason};
+#NOP {disabled|busy|open_class|preflight; stale with detail), exit (reason failed_load|version, detail), end (the reload};
+#NOP {alias is through). Severity INFO; WARN for an exit and a stale refusal (expected, the deploy agent restarts the};
+#NOP {session); ERROR for a preflight refusal (the tree on disk is broken: a restart would load it too). Skipped when};
+#NOP {the journal module is not loaded (EventLog[DIR] is};
+#NOP {its constant: a unit fixture, a replay that failed): an unknown alias in a game session would go to the server.};
+#ALIAS {_reload_journal} {
+    #IF {&{EventLog[DIR]} == 0} {
+        #RETURN;
+    };
+    #INFO {SESSION} {SAVE};
+    #LOCAL {outcome} {%1};
+    #LOCAL {session} {$info[SESSION][NAME]};
+    #IF {"$outcome" === "done"} {
+        #LOCAL {classes} {$Reload[LAST][classes]};
+        #LOCAL {kept} {$Reload[LAST][kept]};
+        #LOCAL {migrated} {$Reload[LAST][migrated]};
+        #LOCAL {ms} {$Reload[LAST][total_ms]};
+        #LOCAL {dropped} {&{Reload[LAST][dropped][]}};
+        EventLog {reload} {INFO} {outcome;session;classes;kept;migrated;ms;dropped};
+    };
+    #ELSEIF {"$outcome" === "refused"} {
+        #LOCAL {reason} {%2};
+        #IF {"$reason" === "preflight"} {
+            EventLog {reload} {ERROR} {outcome;session;reason};
+        };
+        #ELSEIF {"$reason" === "stale"} {
+            #LOCAL {detail} {%3};
+            EventLog {reload} {WARN} {outcome;session;reason;detail};
+        };
+        #ELSE {
+            EventLog {reload} {INFO} {outcome;session;reason};
+        };
+    };
+    #ELSEIF {"$outcome" === "exit"} {
+        #LOCAL {reason} {%2};
+        #LOCAL {detail} {%3};
+        EventLog {reload} {WARN} {outcome;session;reason;detail};
+    };
+    #ELSE {
+        EventLog {reload} {INFO} {outcome;session};
+    };
+};
+
+#NOP {_reload_preflight: before any change, every registry file and the entry file exists and its braces and comments};
+#NOP {balance (scripts/reload_preflight.sh: paths and counts only, never content). A missing optional file is skipped.};
+#NOP {Returns 1 when the reload may go on; 2 when the only failures are recorded loads other than the entry file that};
+#NOP {are missing (a module a deploy deleted: a stale record, not a broken tree; their paths in Reload[STALE], each};
+#NOP {logged as Warn); 0 otherwise (each failing line logged as Error).};
+#FUNCTION {_ReloadPreflight} {
+    #LOCAL {_rl_files} {};
+    #IF {&{Reload[ENTRY]}} {
+        #LOCAL {_rl_files} {$Reload[ENTRY]};
+    };
+    #LOCAL {_rl_i} {};
+    #FOREACH {*Reload[LOADS][]} {_rl_i} {
+        #IF {"$Reload[LOADS][$_rl_i][opt]" == "1"} {
+            #LOCAL {_rl_files} {$_rl_files ?$Reload[LOADS][$_rl_i][file]};
+        } {
+            #LOCAL {_rl_files} {$_rl_files $Reload[LOADS][$_rl_i][file]};
+        };
+    };
+    #SCRIPT {_rl_out} {bash ./scripts/reload_preflight.sh $_rl_files};
+    #VARIABLE {Reload[STALE]} {};
+    #LOCAL {_rl_ok} {0};
+    #LOCAL {_rl_hard} {0};
+    #LOCAL {_rl_stale} {};
+    #LOCAL {_rl_line} {};
+    #LOCAL {_rl_path} {};
+    #FOREACH {$_rl_out[%*]} {_rl_line} {
+        #IF {"$_rl_line" == "PREFLIGHT OK %*"} {
+            #LOCAL {_rl_ok} {1};
+        };
+        #ELSEIF {"$_rl_line" == "PREFLIGHT FAIL %*"} {
+            #LOCAL {_rl_path} {};
+            #IF {"$_rl_line" == "PREFLIGHT FAIL %S missing"} {
+                #LOCAL {_rl_path} {$_rl_line};
+                #REPLACE {_rl_path} {^PREFLIGHT FAIL } {};
+                #REPLACE {_rl_path} { missing$} {};
+            };
+            #IF {"$_rl_path" != "" && "$_rl_path" !== "$Reload[ENTRY]"} {
+                Warn {[reload] stale: $_rl_line};
+                #IF {"$_rl_stale" == ""} {
+                    #LOCAL {_rl_stale} {$_rl_path};
+                } {
+                    #LOCAL {_rl_stale} {$_rl_stale $_rl_path};
+                };
+            } {
+                #LOCAL {_rl_hard} {1};
+                Error {[reload] $_rl_line};
+            };
+        };
+    };
+    #UNVARIABLE {_rl_out};
+    #IF {$_rl_ok == 0 && $_rl_hard == 0 && "$_rl_stale" != ""} {
+        #VARIABLE {Reload[STALE]} {$_rl_stale};
+        #RETURN {2};
+    };
+    #RETURN {$_rl_ok};
+};
+
+#NOP {_reload_snap_one {i} {path} / _reload_restore_one {i} {path}: an in-memory copy by name (probe P3/P6: lossless};
+#NOP {for $, ; and nested tables; never #CLASS SAVE / WRITE, which re-expand $name).};
+#ALIAS {_reload_snap_one} {
+    #VARIABLE {ReloadSnap[%1][value]} {$%2};
+};
+
+#ALIAS {_reload_restore_one} {
+    #VARIABLE {%2} {$ReloadSnap[%1][value]};
+};
+
+#ALIAS {_reload_fresh_one} {
+    #VARIABLE {%2} {$ReloadFresh[%1][value]};
+};
+
+#NOP {_reload_exists {path}: Reload[TMP] = &{path} (a path held in a variable, checked by name).};
+#ALIAS {_reload_exists} {
+    #VARIABLE {Reload[TMP]} {&{%1}};
+};
+
+#NOP {_reload_exit {reason} {detail}: the incompatible (reason version) / failed-load (failed_load) exit (design.md §5): end};
+#NOP {the process, never quit (the character stays; the host's restart, or the deploy agent, brings a new session). The};
+#NOP {journal row first. On a version exit every class loaded, so the session-end module is there: each game session marks};
+#NOP {a requested end (reason reload_exit), and the ops probe reads the exit as intended, not as a vanished session (gts};
+#NOP {records nothing while a game session exists, SessionEndQuiet). Reload[TEST_NO_EXIT] (tests only) records the reason};
+#NOP {in Reload[EXITED] instead of ending.};
+#ALIAS {_reload_exit} {
+    Error {[reload] exit: %2};
+    _reload_journal {exit} {%1} {%2};
+    #IF {"%1" === "version" && &{SessionEnd[ATTEMPTS]}} {
+        #INFO {SESSIONS} {SAVE};
+        #LOCAL {_rl_all} {$info[SESSIONS]};
+        #LOCAL {_rl_s} {};
+        #FOREACH {*_rl_all[]} {_rl_s} {
+            #IF {"$_rl_s" === "gts" || ("$_rl_all[$_rl_s][HOST]" === "localhost" && "$_rl_all[$_rl_s][IP]" === "")} {
+                #CONTINUE;
+            };
+            #{$_rl_s} {session_end_request {reload_exit} {version}};
+        };
+    };
+    #IF {"$Reload[TEST_NO_EXIT]" == "1"} {
+        #VARIABLE {Reload[EXITED]} {%2};
+        #RETURN;
+    };
+    #END {\};
+};
+
+#NOP {_reload_has_alias {name}: 1 in Reload[TMP] when an alias of that exact name exists.};
+#ALIAS {_reload_has_alias} {
+    #VARIABLE {Reload[TMP]} {0};
+    #INFO {ALIASES} {SAVE};
+    #LOCAL {_rl_i} {};
+    #FOREACH {*info[ALIASES][]} {_rl_i} {
+        #IF {"$info[ALIASES][$_rl_i][arg1]" === "%1"} {
+            #VARIABLE {Reload[TMP]} {1};
+            #BREAK;
+        };
+    };
+};
+
+#NOP {reload_local: the reload of this session (design.md §1, §4-§6, §9). One synchronous run: no server line is};
+#NOP {processed between its steps. Order: flag, preflight, events off, snapshot, KILL, replay, class sizes, restore,};
+#NOP {StateVersion, dropped roots, events on, Info, Events[RELOAD][DONE]. A failed load or an incompatible};
+#NOP {state version ends the process (_reload_exit); every other path turns events back on.};
+#ALIAS {reload_local} {
+    #IF {"$Config[RELOAD_ENABLED]" != "1"} {
+        Warn {[reload] 未启用（Config[RELOAD_ENABLED] 不是 1）：不重载。};
+        _reload_journal {refused} {disabled};
+        #RETURN;
+    };
+    #IF {"$Reload[ACTIVE]" == "1"} {
+        Error {[reload] 重载进行中，不能嵌套。};
+        _reload_journal {refused} {busy};
+        #RETURN;
+    };
+    #INFO {SESSION} {SAVE};
+    #LOCAL {_rl_ses} {$info[SESSION][NAME]};
+    #IF {"$info[SESSION][CLASS]" != ""} {
+        Error {[reload] class $info[SESSION][CLASS] 处于打开状态，不重载。};
+        _reload_journal {refused} {open_class};
+        #RETURN;
+    };
+    #LOCAL {_rl_t0} {};
+    #FORMAT {_rl_t0} {%U};
+    #LOCAL {_rl_pf} {@_ReloadPreflight{}};
+    #IF {$_rl_pf == 2} {
+        Warn {[reload] 记录的模块已被删除（$Reload[STALE]）：未做任何改动，需要重启会话。};
+        _reload_journal {refused} {stale} {$Reload[STALE]};
+        #RETURN;
+    };
+    #IF {$_rl_pf != 1} {
+        Error {[reload] preflight 未通过：未做任何改动，继续运行旧代码。};
+        _reload_journal {refused} {preflight};
+        #RETURN;
+    };
+    #LOCAL {_rl_tp} {};
+    #FORMAT {_rl_tp} {%U};
+
+    #IGNORE {EVENTS} {ON};
+
+    #NOP {The registry as it was: the KILL list and the post-boot loads to replay. The holders stay in reload_rt.};
+    #LOCAL {_rl_loads} {$Reload[LOADS]};
+    #LOCAL {_rl_kill} {};
+    #LOCAL {_rl_i} {};
+    #FOREACH {*_rl_loads[]} {_rl_i} {
+        #LOCAL {_rl_kill[$_rl_loads[$_rl_i][class]]} {1};
+    };
+    #LOCAL {_rl_kill[reload]} {1};
+    #CLASS {entry} {SIZE} {Reload[TMP]};
+    #IF {$Reload[TMP] > 0} {
+        #LOCAL {_rl_kill[entry]} {1};
+    };
+    #LOCAL {_rl_entry_class} {};
+    #IF {&{Reload[ENTRY_CLASS]}} {
+        #LOCAL {_rl_entry_class} {$Reload[ENTRY_CLASS]};
+        #LOCAL {_rl_kill[$_rl_entry_class]} {1};
+    };
+    #LOCAL {_rl_size} {};
+    #LOCAL {_rl_c} {};
+    #FOREACH {*_rl_kill[]} {_rl_c} {
+        #CLASS {$_rl_c} {SIZE} {Reload[TMP]};
+        #LOCAL {_rl_size[$_rl_c]} {$Reload[TMP]};
+    };
+
+    #NOP {Roots the killed classes own (for the dropped-root Warn) and their owners (the restore re-creates a root in};
+    #NOP {the class that owned it, so a key path of a shared root such as Config does not move the root).};
+    #LOCAL {_rl_owner} {};
+    #INFO {VARIABLES} {SAVE};
+    #FOREACH {*info[VARIABLES][]} {_rl_i} {
+        #LOCAL {_rl_c} {$info[VARIABLES][$_rl_i][class]};
+        #IF {"$_rl_c" != "" && "$_rl_kill[$_rl_c]" == "1"} {
+            #LOCAL {_rl_owner[$info[VARIABLES][$_rl_i][arg1]]} {$_rl_c};
+        };
+    };
+    #UNVARIABLE {info[VARIABLES]};
+
+    #NOP {Snapshot: every declared state path, by in-memory copy; a declared path missing now is noted (missing 1) so the};
+    #NOP {restore after the replay deletes what the replay re-creates for it.};
+    #VARIABLE {ReloadSnap} {};
+    #LOCAL {_rl_ns} {0};
+    #LOCAL {_rl_path} {};
+    #LOCAL {_rl_root} {};
+    #VARIABLE {ReloadFresh} {};
+    #LOCAL {_rl_old} {};
+    #LOCAL {_rl_h} {};
+    #FOREACH {*ReloadState[]} {_rl_c} {
+        #FOREACH {*ReloadState[$_rl_c][]} {_rl_h} {
+            #LOCAL {_rl_old[$_rl_h]} {1};
+        };
+        #FOREACH {$ReloadState[$_rl_c][%*]} {_rl_path} {
+            #MATH {_rl_ns} {$_rl_ns + 1};
+            #VARIABLE {ReloadSnap[$_rl_ns][path]} {$_rl_path};
+            _reload_exists {$_rl_path};
+            #IF {$Reload[TMP] == 0} {
+                #VARIABLE {ReloadSnap[$_rl_ns][missing]} {1};
+                #CONTINUE;
+            };
+            #LOCAL {_rl_root} {$_rl_path};
+            #REPLACE {_rl_root} {[%*} {};
+            #VARIABLE {ReloadSnap[$_rl_ns][owner]} {$_rl_owner[$_rl_root]};
+            _reload_snap_one {$_rl_ns} {$_rl_path};
+        };
+    };
+    #LOCAL {_rl_ver_old} {};
+    #IF {&{StateVersion}} {
+        #LOCAL {_rl_ver_old} {$StateVersion};
+    };
+
+    #NOP {KILL every registered code class, this engine's last. Nothing is restored before the replay: it reads the new};
+    #NOP {code as a fresh boot would (every "#IF {&{X} == 0}" guard fires, state_init sets its default), and the restore};
+    #NOP {after it puts the declared live state back.};
+    #FOREACH {*_rl_kill[]} {_rl_c} {
+        #IF {"$_rl_c" !== "reload"} {
+            #CLASS {$_rl_c} {KILL};
+        };
+    };
+    #VARIABLE {ReloadState} {};
+    #VARIABLE {Reload[LOADS]} {};
+    #VARIABLE {Reload[SEEN]} {};
+    #VARIABLE {Reload[DEPTH]} {0};
+    #VARIABLE {Reload[ACTIVE]} {1};
+    #UNVARIABLE {Reload[ENTRY_CLASS]};
+    #CLASS {reload} {KILL};
+
+    #NOP {Replay: the entry file (which reads this engine first and re-records every boot load), else this engine; then};
+    #NOP {every load in its original order that this replay has not read yet (Reload[SEEN]): a post-boot load, and a};
+    #NOP {nested one its parent did not read again (it came from an event or a call during the parent's READ, not from};
+    #NOP {its top level: class quit read during the profile's READ was left empty).};
+    #IF {&{Reload[ENTRY]}} {
+        #READ {$Reload[ENTRY]};
+    } {
+        #CLASS {reload} {READ} {./pkg/pkg_reload.tin};
+    };
+    #FOREACH {*_rl_loads[]} {_rl_i} {
+        #IF {&{Reload[SEEN][$_rl_loads[$_rl_i][class]][$_rl_loads[$_rl_i][file]]}} {
+            #CONTINUE;
+        };
+        #IF {"$_rl_loads[$_rl_i][opt]" == "1"} {
+            class_read {$_rl_loads[$_rl_i][class]} {$_rl_loads[$_rl_i][file]} {optional};
+        } {
+            class_read {$_rl_loads[$_rl_i][class]} {$_rl_loads[$_rl_i][file]};
+        };
+    };
+    #VARIABLE {Reload[ACTIVE]} {0};
+
+    #NOP {A class that had members and has none now failed to load (a READ error is not observable while events are};
+    #NOP {ignored, probe P4): the session would run a mix of versions, so it exits. Not the outer entry class: the};
+    #NOP {replay moved its chain into class entry.};
+    #LOCAL {_rl_failed} {};
+    #FOREACH {*_rl_kill[]} {_rl_c} {
+        #IF {"$_rl_c" === "$_rl_entry_class"} {
+            #CONTINUE;
+        };
+        #CLASS {$_rl_c} {SIZE} {Reload[TMP]};
+        #IF {$_rl_size[$_rl_c] > 0 && $Reload[TMP] == 0} {
+            #LOCAL {_rl_failed} {$_rl_failed $_rl_c};
+        };
+    };
+    #IF {"$_rl_failed" != ""} {
+        _reload_exit {failed_load} {$_rl_ses: 加载失败的 class:$_rl_failed};
+        #IGNORE {EVENTS} {OFF};
+        #RETURN;
+    };
+
+    #NOP {Restore (after the empty-class check: restoring into a class that failed to load would hide it): the replay set};
+    #NOP {every declared path afresh (a default, a whole-table constant init, a load-time #LIST ADD). Put the live value};
+    #NOP {back (into its old owner when the replay did not re-create the root), delete a path that was missing, then give a};
+    #NOP {state path new in this version (ReloadFresh, not declared before) its default again.};
+    #LOCAL {_rl_kept} {0};
+    #LOCAL {_rl_ns_i} {1};
+    #WHILE {$_rl_ns_i <= $_rl_ns} {
+        #LOCAL {_rl_path} {$ReloadSnap[$_rl_ns_i][path]};
+        #IF {"$ReloadSnap[$_rl_ns_i][missing]" == "1"} {
+            _reload_exists {$_rl_path};
+            #IF {$Reload[TMP] != 0} {
+                #UNVARIABLE {$_rl_path};
+            };
+        } {
+            #LOCAL {_rl_root} {$_rl_path};
+            #REPLACE {_rl_root} {[%*} {};
+            #LOCAL {_rl_c} {$ReloadSnap[$_rl_ns_i][owner]};
+            _reload_exists {$_rl_root};
+            #IF {$Reload[TMP] == 0 && "$_rl_c" != ""} {
+                #CLASS {$_rl_c} {OPEN};
+                _reload_restore_one {$_rl_ns_i} {$_rl_path};
+                #CLASS {$_rl_c} {CLOSE};
+            } {
+                _reload_restore_one {$_rl_ns_i} {$_rl_path};
+            };
+            #MATH {_rl_kept} {$_rl_kept + 1};
+        };
+        #MATH {_rl_ns_i} {$_rl_ns_i + 1};
+    };
+    #VARIABLE {ReloadSnap} {};
+    #FOREACH {*ReloadFresh[]} {_rl_i} {
+        #LOCAL {_rl_path} {$ReloadFresh[$_rl_i][path]};
+        #FORMAT {_rl_h} {h%H} {$_rl_path};
+        #IF {&{_rl_old[$_rl_h]}} {
+            #CONTINUE;
+        };
+        _reload_exists {$_rl_path};
+        #IF {$Reload[TMP] == 0} {
+            _reload_fresh_one {$_rl_i} {$_rl_path};
+        };
+    };
+    #VARIABLE {ReloadFresh} {};
+
+    #NOP {StateVersion[<class>] (a plain constant, 0 when absent): a change needs reload_migrate_<class> {old} {new}.};
+    #NOP {0 -> 1 is none: version 1 names the shape a module had when it was first versioned.};
+    #LOCAL {_rl_migrated} {0};
+    #LOCAL {_rl_ver_new} {};
+    #IF {&{StateVersion}} {
+        #LOCAL {_rl_ver_new} {$StateVersion};
+    };
+    #LOCAL {_rl_vc} {};
+    #LOCAL {_rl_vcs} {};
+    #FOREACH {*_rl_ver_old[]} {_rl_vc} {
+        #LOCAL {_rl_vcs[$_rl_vc]} {1};
+    };
+    #FOREACH {*_rl_ver_new[]} {_rl_vc} {
+        #LOCAL {_rl_vcs[$_rl_vc]} {1};
+    };
+    #FOREACH {*_rl_vcs[]} {_rl_vc} {
+        #LOCAL {_rl_vo} {0};
+        #LOCAL {_rl_vn} {0};
+        #IF {&{_rl_ver_old[$_rl_vc]}} {
+            #LOCAL {_rl_vo} {$_rl_ver_old[$_rl_vc]};
+        };
+        #IF {&{_rl_ver_new[$_rl_vc]}} {
+            #LOCAL {_rl_vn} {$_rl_ver_new[$_rl_vc]};
+        };
+        #IF {"$_rl_vo" === "$_rl_vn" || ("$_rl_vo" === "0" && "$_rl_vn" === "1")} {
+            #CONTINUE;
+        };
+        _reload_has_alias {reload_migrate_$_rl_vc};
+        #IF {"$Reload[TMP]" != "1"} {
+            _reload_exit {version} {$_rl_ses: $_rl_vc state v$_rl_vo → v$_rl_vn，没有迁移};
+            #IGNORE {EVENTS} {OFF};
+            #RETURN;
+        };
+        reload_migrate_$_rl_vc {$_rl_vo} {$_rl_vn};
+        #MATH {_rl_migrated} {$_rl_migrated + 1};
+    };
+
+    #NOP {A root a code class owned before, now neither restored nor re-created: a state root that is not state_init.};
+    #LOCAL {_rl_r} {};
+    #LOCAL {_rl_dropped} {};
+    #FOREACH {*_rl_owner[]} {_rl_r} {
+        _reload_exists {$_rl_r};
+        #IF {$Reload[TMP] == 0} {
+            Warn {[reload] dropped root $_rl_r ($_rl_owner[$_rl_r])};
+            #LIST {_rl_dropped} {add} {$_rl_r};
+        };
+    };
+
+    #IGNORE {EVENTS} {OFF};
+    #LOCAL {_rl_t1} {};
+    #FORMAT {_rl_t1} {%U};
+    #LOCAL {_rl_n} {&{_rl_kill[]}};
+    #MATH {_rl_tp} {($_rl_tp - $_rl_t0) / 1000};
+    #MATH {_rl_t1} {($_rl_t1 - $_rl_t0) / 1000};
+    #VARIABLE {Reload[LAST]} {{classes}{$_rl_n}{kept}{$_rl_kept}{migrated}{$_rl_migrated}{preflight_ms}{$_rl_tp}{total_ms}{$_rl_t1}{dropped}{$_rl_dropped}};
+    Info {[reload] done: $_rl_ses $_rl_n classes, $_rl_kept state roots kept, $_rl_migrated migrated, $_rl_t1 ms (preflight $_rl_tp ms)};
+    _reload_journal {done};
+    #VARIABLE {Events[RELOAD][DONE]} {$_rl_ses};
+};

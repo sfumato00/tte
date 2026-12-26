@@ -1,0 +1,345 @@
+#NOP Travel Callback: go to a room, then run an alias once its room snapshot is settled.;
+#NOP Contract: docs/task-workflow.md, Room and travel flow.;
+#NOP {Actions are alias NAMES. tt++ expands every $var of a braced argument when the caller's};
+#NOP {line runs, so an inline body would carry departure-time values; it is rejected.};
+#NOP {The pending slot Callback is not a class member and is never reset at load, so a};
+#NOP {re-read (loadm callback, pkg_travel.tin after a KILL) keeps a pending callback.};
+
+#IF {&{Callback_seq} == 0} {
+    state_init {Callback_seq} {0};
+};
+
+#NOP callback {room} {on_arrive} [{on_fail}];
+#ALIAS callback {
+    _callback_arm {%1} {%2} {%3} {};
+};
+
+#NOP Drop the pending callback without running anything.;
+#ALIAS callback_cancel {
+    #UNDELAY {delay_callback_scan_wait};
+    #UNVARIABLE Callback;
+};
+
+#FUNCTION CallbackArmed {
+    #IF {&{Callback[ON_ARRIVE]}} {
+        #RETURN 1;
+    };
+    #RETURN 0;
+};
+
+#NOP Token of the pending callback, 0 when none. Lets a caller tell its own arm apart from;
+#NOP one armed by an alias that already fired inside the same call.;
+#FUNCTION CallbackToken {
+    #IF {&{Callback[TOKEN]}} {
+        #RETURN $Callback[TOKEN];
+    };
+    #RETURN 0;
+};
+
+#NOP Token armed by the most recent _callback_arm, 0 when that call armed nothing. Written;
+#NOP when the call returns, so arms made by aliases fired inside it do not leak into it.;
+#FUNCTION CallbackLastArm {
+    #IF {&{Callback_last_token}} {
+        #RETURN $Callback_last_token;
+    };
+    #RETURN 0;
+};
+
+#FUNCTION _callback_is_alias {
+    #LOCAL name {%1};
+    #NOP A #LOCAL set inside a #REGEX branch does not reach this scope.;
+    #VARIABLE {_callback_single_token} {0};
+    #REGEX {$name} {^%S$} {
+        #VARIABLE {_callback_single_token} {1};
+    };
+    #LOCAL single_token {$_callback_single_token};
+    #UNVARIABLE {_callback_single_token};
+    #IF {!$single_token} {
+        #RETURN 0;
+    };
+    #INFO {ALIASES} {SAVE};
+    #LOCAL i {};
+    #FOREACH {*info[ALIASES][]} {i} {
+        #IF {"$info[ALIASES][$i][arg1]" == "$name"} {
+            #RETURN 1;
+        };
+    };
+    #RETURN 0;
+};
+
+#NOP A room scan is in flight while the overlay's scan class GamePort[SCAN_CLASS] is loaded (killed on publish).;
+#NOP No port: never in flight. Not &{_Room}: an exits line with no scan armed creates _Room outside the class.;
+#FUNCTION _callback_scan_in_flight {
+    #IF {&{GamePort[SCAN_CLASS]} == 0 || "$GamePort[SCAN_CLASS]" == ""} {
+        #RETURN 0;
+    };
+    #INFO {CLASSES} {SAVE};
+    #LOCAL i {};
+    #FOREACH {*info[CLASSES][]} {i} {
+        #IF {"$info[CLASSES][$i][arg1]" == "$GamePort[SCAN_CLASS]"} {
+            #RETURN 1;
+        };
+    };
+    #RETURN 0;
+};
+
+#NOP {travel_ensure, @Travel, @IsRoomEqualToCurrentRoom, @LocNeedsProbe: game ports (the overlay defines them, core/core.tin};
+#NOP {checks at boot; docs/task-workflow.md "Game ports").};
+#NOP _callback_arm {room} {on_arrive} {on_fail} {owner} [{pipe}]. owner is TASK or empty.;
+#NOP {pipe: the walk's pipe reserve (a number, task 12-05-travel-pipelined-walker E1), kept as Callback[PIPE] so a deferred};
+#NOP {walk (RETRY after the scan in flight) still asks for it; empty: no request.};
+#ALIAS _callback_arm {
+    travel_ensure;
+    #LOCAL room_id {%1};
+    #LOCAL on_arrive {%2};
+    #LOCAL on_fail {%3};
+    #LOCAL owner {%4};
+    #LOCAL pipe {%5};
+    #VARIABLE Callback_last_token {0};
+
+    #IF {!@_callback_is_alias{{$on_arrive}}} {
+        Error {[Callback] 回调必须是已定义的 alias 名称: {$on_arrive}};
+        #RETURN;
+    };
+    #IF {"$on_fail" != "" && !@_callback_is_alias{{$on_fail}}} {
+        Error {[Callback] 失败回调必须是已定义的 alias 名称: {$on_fail}};
+        #RETURN;
+    };
+
+    #IF {"$Travel[started]" == "1"} {
+        Error {[Callback] 正在进行移动。无法执行 Callback};
+        #RETURN;
+    };
+    #NOP A scan wait is a move in progress too. Replacing it would strand its owner.;
+    #IF {"$Callback[PHASE]" == "SCAN"} {
+        Error {[Callback] 正在等待房间扫描。无法执行 Callback};
+        #RETURN;
+    };
+
+    #IF {@_callback_scan_in_flight{}} {
+        _callback_store {$room_id} {$on_arrive} {$on_fail} {$owner} {SCAN} {$pipe};
+        #VARIABLE Callback[RETRY] {1};
+        _callback_wait_scan;
+        #VARIABLE Callback_last_token {$Callback[TOKEN]};
+        Info {[Callback] 等待房间扫描完成: $on_arrive};
+        #RETURN;
+    };
+
+    #NOP {A room Loc cannot tell from its twins is not "already there": the walk probes first (pkg_travel).};
+    #IF {@IsRoomEqualToCurrentRoom{$room_id} && !@LocNeedsProbe{}} {
+        #UNDELAY {delay_callback_scan_wait};
+        #UNVARIABLE Callback;
+        $on_arrive;
+        #VARIABLE Callback_last_token {0};
+        #RETURN;
+    };
+
+    _callback_travel {$room_id} {$on_arrive} {$on_fail} {$owner} {} {$pipe};
+};
+
+#NOP Arm FIRST, then travel: an empty-path travel completes inside @Travel itself.;
+#NOP A deferred call (retry) has no caller left to see the refusal, so it fails instead.;
+#NOP {_callback_travel {room} {on_arrive} {on_fail} {owner} {deferred} {pipe}. A pipe request reaches the walk as TravelPipeReq,};
+#NOP {set on the line before @Travel and gone after it (@Travel takes it on every path; the unset here covers a port that};
+#NOP {does not), so it never leaks into another walk.};
+#ALIAS _callback_travel {
+    #LOCAL room_id {%1};
+    #LOCAL deferred {%5};
+    #LOCAL pipe {%6};
+    _callback_store {$room_id} {%2} {%3} {%4} {TRAVEL} {$pipe};
+    #LOCAL token {$Callback[TOKEN]};
+
+    Info {[Callback] Callback: %2};
+    travel_ensure;
+    #IF {"$pipe" != ""} {
+        #VARIABLE {TravelPipeReq} {$pipe};
+    };
+    #LOCAL status @Travel{$Env[room_id];$room_id};
+    #IF {&{TravelPipeReq}} {
+        #UNVARIABLE {TravelPipeReq};
+    };
+    Info {[Callback] 前往回调指定的房间 $room_id (status: $status)};
+    #IF {"$status" != "1"} {
+        Error {[Callback] 无法前往回调指定的房间. 卸载 Callback 模块.};
+        #VARIABLE Callback_last_token {0};
+        #IF {"@CallbackToken{}" != "$token"} {
+            #RETURN;
+        };
+        #IF {"$deferred" == "1"} {
+            _callback_fire_fail {无法开始移动};
+            #VARIABLE Callback_last_token {0};
+            #RETURN;
+        };
+        #UNDELAY {delay_callback_scan_wait};
+        #UNVARIABLE Callback;
+        #RETURN;
+    };
+    #IF {"@CallbackToken{}" == "$token"} {
+        #VARIABLE Callback_last_token {$token};
+    } {
+        #VARIABLE Callback_last_token {0};
+    };
+};
+
+#NOP {Ownership (task 10-23-fh-resource-ownership E4): TASK records the live task's GEN; a bare callback armed inside};
+#NOP {a task's owner context (OwnCtx T<gen>: its cycle, a TASK callback, a task_delay) becomes TASK of that gen. An};
+#NOP {explicit owner (a module's own tag, OPERATOR) keeps its tag and has no GEN.};
+#ALIAS _callback_store {
+    #MATH {Callback_seq} {$Callback_seq + 1};
+    #UNDELAY {delay_callback_scan_wait};
+    #UNVARIABLE Callback;
+    #VARIABLE Callback[ROOM] {%1};
+    #VARIABLE Callback[ON_ARRIVE] {%2};
+    #IF {"%3" != ""} {
+        #VARIABLE Callback[ON_FAIL] {%3};
+    };
+    #IF {"%4" != ""} {
+        #VARIABLE Callback[OWNER] {%4};
+        #IF {"%4" === "TASK" && "$Task[GEN]" != ""} {
+            #VARIABLE Callback[GEN] {$Task[GEN]};
+        };
+    };
+    #ELSEIF {&{OwnCtx} && "$OwnCtx" == "T%+1..d"} {
+        #LOCAL gen {$OwnCtx};
+        #REPLACE {gen} {T} {};
+        #VARIABLE Callback[OWNER] {TASK};
+        #VARIABLE Callback[GEN] {$gen};
+    };
+    #VARIABLE Callback[PHASE] {%5};
+    #IF {"%6" != ""} {
+        #VARIABLE Callback[PIPE] {%6};
+    };
+    #VARIABLE Callback[TOKEN] {$Callback_seq};
+};
+
+#NOP Bounded wait for a publish. The room-scan retry ticker looks every 10s.;
+#ALIAS _callback_wait_scan {
+    #VARIABLE Callback[PHASE] {SCAN};
+    #CLASS callback_rt ASSIGN {
+        #UNDELAY {delay_callback_scan_wait};
+        #DELAY {delay_callback_scan_wait} {
+            _callback_fire_fail {房间扫描 30 秒未完成};
+        } {30};
+    };
+};
+
+#NOP fire: clear the slot first, so the alias may arm the next callback.;
+#NOP {A TASK callback of a gen that is not the live task is dropped (Debug); one of the live gen runs inside T<gen>.};
+#ALIAS _callback_fire {
+    #LOCAL action {%1};
+    #LOCAL owner {};
+    #LOCAL gen {};
+    #IF {&{Callback[OWNER]}} {
+        #LOCAL owner {$Callback[OWNER]};
+    };
+    #IF {&{Callback[GEN]}} {
+        #LOCAL gen {$Callback[GEN]};
+    };
+    #UNDELAY {delay_callback_scan_wait};
+    #UNVARIABLE Callback;
+    #IF {"$action" == ""} {
+        #RETURN;
+    };
+    #IF {!@_callback_is_alias{{$action}}} {
+        Error {[Callback] 回调 alias 已不存在，丢弃: $action};
+        #RETURN;
+    };
+    #IF {"$owner" === "TASK" && "$gen" !== ""} {
+        #IF {&{Task[MODULE]} == 0 || "$Task[GEN]" !== "$gen"} {
+            Debug {[Callback] 回调属于已结束的任务 $gen，丢弃: $action};
+            #RETURN;
+        };
+        Info {[Callback] Callback: $action};
+        #LOCAL own_prev {};
+        #IF {&{OwnCtx}} {
+            #LOCAL own_prev {$OwnCtx};
+        };
+        #VARIABLE {OwnCtx} {T$gen};
+        $action;
+        #VARIABLE {OwnCtx} {$own_prev};
+        #RETURN;
+    };
+    Info {[Callback] Callback: $action};
+    $action;
+};
+
+#ALIAS _callback_fire_fail {
+    #LOCAL reason {%1};
+    #LOCAL on_fail {};
+    #IF {&{Callback[ON_FAIL]}} {
+        #LOCAL on_fail {$Callback[ON_FAIL]};
+    };
+    Error {[Callback] 未到达 $Callback[ROOM] ($reason)};
+    _callback_fire {$on_fail};
+};
+
+#NOP {hook-leaf Events[TRAVEL][COMPLETE] Hooks[TRAVEL][COMPLETE][callback] 20};
+#EVENT {VARIABLE UPDATED Hooks[TRAVEL][COMPLETE][callback]} {
+    #IF {"$Callback[PHASE]" != "TRAVEL"} {
+        #RETURN;
+    };
+    #IF {@_callback_scan_in_flight{}} {
+        _callback_wait_scan;
+        #RETURN;
+    };
+    #IF {@IsRoomEqualToCurrentRoom{$Callback[ROOM]}} {
+        _callback_fire {$Callback[ON_ARRIVE]};
+        #RETURN;
+    };
+    _callback_fire_fail {移动结束但不在目标房间};
+};
+
+#NOP {A requested stop ended the walk (Events[TRAVEL][STOPPED]): the callback pending when it ended is dropped};
+#NOP {silently, neither on_arrive nor on_fail runs. The token check spares one armed later.};
+#NOP {hook-leaf Events[TRAVEL][STOPPED] Hooks[TRAVEL][STOPPED][callback] 10 before:task -- a task that resumes and walks again inside this fan-out arms a new callback that the [callback] subscriber must not cancel};
+#EVENT {VARIABLE UPDATED Hooks[TRAVEL][STOPPED][callback]} {
+    #IF {"$Callback[PHASE]" != "TRAVEL"} {
+        #RETURN;
+    };
+    #IF {"@CallbackToken{}" != "$Events[TRAVEL][STOPPED][CALLBACK]"} {
+        #RETURN;
+    };
+    Info {[Callback] 行走已停止（$Events[TRAVEL][STOPPED][REASON]），取消回调: $Callback[ON_ARRIVE]};
+    callback_cancel;
+};
+
+#NOP {LOST (pkg/pkg_travel.tin): the walk stopped without TRAVEL COMPLETE, somewhere it cannot tell.};
+#NOP {Travel is already unloaded, so on_fail may start the next walk (task: back to SETUP).};
+#NOP {hook-leaf Exception[TRAVEL][LOST] Hooks[TRAVEL][ERROR][LOST][callback] 40};
+#EVENT {VARIABLE UPDATED Hooks[TRAVEL][ERROR][LOST][callback]} {
+    #IF {"$Callback[PHASE]" != "TRAVEL"} {
+        #RETURN;
+    };
+    _callback_fire_fail {迷路};
+};
+
+#NOP {hook-leaf Events[ROOM_SCAN][COMPLETE] Hooks[ROOM_SCAN][COMPLETE][callback] 130};
+#EVENT {VARIABLE UPDATED Hooks[ROOM_SCAN][COMPLETE][callback]} {
+    #IF {"$Callback[PHASE]" != "SCAN"} {
+        #RETURN;
+    };
+    #IF {@IsRoomEqualToCurrentRoom{$Callback[ROOM]} && !@LocNeedsProbe{}} {
+        _callback_fire {$Callback[ON_ARRIVE]};
+        #RETURN;
+    };
+    #IF {"$Callback[RETRY]" == "1"} {
+        #NOP The wait began before we knew where we were. Decide again on the snapshot.;
+        #LOCAL room_id {$Callback[ROOM]};
+        #LOCAL on_arrive {$Callback[ON_ARRIVE]};
+        #LOCAL on_fail {};
+        #LOCAL owner {};
+        #LOCAL pipe {};
+        #IF {&{Callback[ON_FAIL]}} {
+            #LOCAL on_fail {$Callback[ON_FAIL]};
+        };
+        #IF {&{Callback[OWNER]}} {
+            #LOCAL owner {$Callback[OWNER]};
+        };
+        #IF {&{Callback[PIPE]}} {
+            #LOCAL pipe {$Callback[PIPE]};
+        };
+        _callback_travel {$room_id} {$on_arrive} {$on_fail} {$owner} {1} {$pipe};
+        #RETURN;
+    };
+    _callback_fire_fail {扫描完成但不在目标房间};
+};

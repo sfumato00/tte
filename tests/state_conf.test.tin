@@ -1,0 +1,80 @@
+#NOP {core/state_conf.tin: the startup read of ./state.conf (TTV3_STATE_ROOT, TTV3_UI). Each case writes this test's own};
+#NOP {./state.conf (every unit test runs in its own sandbox tree) and READs the real file. Red on 0499b143, whose read used};
+#NOP {the shell's ${TTV3_UI:-0}: tt++ substituted it as one of its own variables, so TTV3_UI=1 was never seen.};
+#NOP {Default on since task 12-09-ui-rollout-close: only TTV3_UI=0 turns the UI off.};
+
+#CLASS {test_kit} {READ} {./tests/lib/kit.tin};
+TestBegin {STATE_CONF};
+
+#NOP {_tsc_read LINES: write ./state.conf with LINES (printf format), drop Config[UI] and READ the real file.};
+#ALIAS {_tsc_read} {
+    #SYSTEM {printf '%1' > ./state.conf};
+    #UNVARIABLE {Config[UI]};
+    #READ {./core/state_conf.tin};
+};
+
+_tsc_read {TTV3_STATE_ROOT=./.state/sc_root\nTTV3_UI=1\n};
+Expect {$Config[STATE_ROOT]|$Config[UI]} {./.state/sc_root|1} {TTV3_UI=1 turns the session UI on};
+
+_tsc_read {TTV3_STATE_ROOT=./.state/sc_root\n};
+Expect {$Config[STATE_ROOT]|$Config[UI]} {./.state/sc_root|1} {no TTV3_UI: on (the default)};
+
+_tsc_read {TTV3_UI=0\n};
+Expect {$Config[STATE_ROOT]|$Config[UI]} {./.state|0} {TTV3_UI=0: off, and the default state root};
+
+_tsc_read {TTV3_UI=yes\n};
+Expect {$Config[UI]} {1} {anything but 0 is on};
+
+_tsc_read {TTV3_UI=\n};
+Expect {$Config[UI]} {1} {an empty TTV3_UI is on};
+
+#NOP {Per-session TTV3_UI_SESSIONS allowlist when TTV3_UI=0 (space-, comma-, or colon-separated).};
+_tsc_read {TTV3_UI=0\nTTV3_SESSION=watch1\nTTV3_UI_SESSIONS="alpha watch1 beta"\n};
+Expect {$Config[UI]} {1} {TTV3_UI_SESSIONS space-separated match enables UI};
+
+_tsc_read {TTV3_UI=0\nTTV3_SESSION=watch2\nTTV3_UI_SESSIONS="alpha,watch2,beta"\n};
+Expect {$Config[UI]} {1} {TTV3_UI_SESSIONS comma-separated match enables UI};
+
+_tsc_read {TTV3_UI=0\nTTV3_SESSION=watch3\nTTV3_UI_SESSIONS="alpha:watch3:beta"\n};
+Expect {$Config[UI]} {1} {TTV3_UI_SESSIONS colon-separated match enables UI};
+
+_tsc_read {TTV3_UI=0\nTTV3_SESSION=watch4\nTTV3_UI_SESSIONS="alpha, watch4:beta"\n};
+Expect {$Config[UI]} {1} {TTV3_UI_SESSIONS mixed delimiters match enables UI};
+
+_tsc_read {TTV3_UI=0\nTTV3_SESSION=other\nTTV3_UI_SESSIONS="alpha,watch1:beta"\n};
+Expect {$Config[UI]} {0} {TTV3_UI_SESSIONS non-matching session stays off};
+
+_tsc_read {TTV3_UI=0\nTTV3_SESSION=watch\nTTV3_UI_SESSIONS="watch1 watch2"\n};
+Expect {$Config[UI]} {0} {TTV3_UI_SESSIONS prefix does not match longer entry};
+
+_tsc_read {TTV3_UI=0\nTTV3_SESSION=watch1\nTTV3_UI_SESSIONS="watch watch2"\n};
+Expect {$Config[UI]} {0} {TTV3_UI_SESSIONS longer session does not match prefix entry};
+
+_tsc_read {TTV3_UI=0\nTTV3_SESSION=\nTTV3_UI_SESSIONS="watch1"\n};
+Expect {$Config[UI]} {0} {TTV3_UI_SESSIONS without session stays off};
+
+#NOP {A Config[UI] set before the read (a scenario's params) is kept, in both directions.};
+#SYSTEM {printf 'TTV3_STATE_ROOT=./.state\n' > ./state.conf};
+#VARIABLE {Config[UI]} {0};
+#READ {./core/state_conf.tin};
+Expect {$Config[UI]} {0} {a preset Config[UI] 0 is kept over the default};
+#SYSTEM {printf 'TTV3_UI=0\n' > ./state.conf};
+#VARIABLE {Config[UI]} {1};
+#READ {./core/state_conf.tin};
+Expect {$Config[UI]} {1} {a preset Config[UI] 1 is kept over TTV3_UI=0};
+
+#SYSTEM {rm -f ./state.conf};
+#UNVARIABLE {Config[UI]};
+#READ {./core/state_conf.tin};
+Expect {$Config[STATE_ROOT]|$Config[UI]} {./.state|1} {no state.conf: default root, UI on};
+
+#NOP {Explicit TTV3_STATE_ROOT env var overrides ./state.conf and survives missing ./state.conf (no tt++ ${...} trap).};
+#SCRIPT {_sc_env} {python3 -I -c 'import os, re, subprocess; text = open("./core/state_conf.tin", encoding="utf-8").read(); m = re.search(r"#SCRIPT \{_state_root\} \{(.+)\};", text); assert m; cmd = m.group(1); print("NO_BRACE_VAR" if (chr(36) + chr(123)) not in cmd else "BAD_BRACE_VAR"); base = {k: v for k, v in os.environ.items() if not k.startswith("TTV3_")}; run = lambda ex: "|".join(subprocess.run(["/bin/sh", "-c", cmd], capture_output=True, text=True, env={**base, **ex}).stdout.splitlines()[:2]); open("./state.conf", "w", encoding="utf-8").write("TTV3_STATE_ROOT=./.state/file_root\nTTV3_UI=0\n"); print(run({"TTV3_STATE_ROOT": "./.state/env_root"})); print(run({"TTV3_STATE_ROOT": ""})); os.remove("./state.conf"); print(run({"TTV3_STATE_ROOT": "./.state/env_only"}))'};
+Expect {$_sc_env[1]} {NO_BRACE_VAR} {state_conf #SCRIPT avoids tt++ brace-var expansion};
+Expect {$_sc_env[2]} {./.state/env_root|0} {TTV3_STATE_ROOT env var overrides state.conf while keeping TTV3_UI from state.conf};
+Expect {$_sc_env[3]} {./.state/file_root|0} {empty TTV3_STATE_ROOT env var falls back to state.conf};
+Expect {$_sc_env[4]} {./.state/env_only|} {TTV3_STATE_ROOT env var works when state.conf is absent};
+#UNVARIABLE {_sc_env};
+
+TestEnd;
+#END {\};

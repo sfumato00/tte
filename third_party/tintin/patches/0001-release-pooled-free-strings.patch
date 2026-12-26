@@ -1,0 +1,292 @@
+release pooled free strings
+
+Stock tt++ keeps every string it ever allocated in its own pool: str_free
+only flags the entry FREE, nothing is ever free()d, so one burst of input
+processing raises RSS for the life of the process. memory_update() now
+frees the FREE entries above TTV3_POOL_KEEP (env, default 4096; -1 =
+stock), compacts the slot table when most of it is empty, and calls
+malloc_trim(0) on glibc after a release. #INFO MEMORY skips empty slots
+and prints EMPTY LEN, RELEASED, COMPACTED, POOL KEEP.
+
+The build is identified by the marker "TTV3-PATCH pool-release 1";
+CLIENT_VERSION stays stock (it is sent to the server).
+
+---
+ src/data.c   |  15 ++++++
+ src/memory.c | 148 +++++++++++++++++++++++++++++++++++++++++++++++++++
+ src/tintin.h |  13 +++++
+ src/update.c |   2 +
+ 4 files changed, 178 insertions(+)
+
+diff --git a/src/data.c b/src/data.c
+index e874daf..353195f 100644
+--- a/src/data.c
++++ b/src/data.c
+@@ -1609,6 +1609,11 @@ DO_COMMAND(do_info)
+ 					{
+ 						str_ptr = gtd->memory->list[index];
+ 
++						if (str_ptr == NULL)
++						{
++							continue;
++						}
++
+ 						if (!HAS_BIT(str_ptr->flags, STR_FLAG_FREE) && str_ptr->max != NAME_SIZE + 1 && strlen(get_str_str(str_ptr)) != str_ptr->len)
+ 						{
+ 							tintin_printf2(ses, "#ERROR: index %d len = %d/%d max = %d flags = %d (%s)", index, strlen(get_str_str(str_ptr)), str_ptr->len, str_ptr->max, str_ptr->flags, get_str_str(str_ptr));
+@@ -1637,6 +1642,11 @@ DO_COMMAND(do_info)
+ 					{
+ 						str_ptr = gtd->memory->list[gtd->memory->free[index]];
+ 
++						if (str_ptr == NULL)
++						{
++							continue;
++						}
++
+ 						if (HAS_BIT(str_ptr->flags, STR_FLAG_FREE))
+ 						{
+ 							quan += str_ptr->max;
+@@ -1653,6 +1663,11 @@ DO_COMMAND(do_info)
+ 					tintin_printf2(ses, "#INFO MEMORY: FREED  MAX: %d", gtd->memory->free_max);
+ 					tintin_printf2(ses, "#INFO MEMORY: FREED  LEN: %d", gtd->memory->free_len);
+ 
++					tintin_printf2(ses, "#INFO MEMORY: EMPTY  LEN: %d", gtd->memory->empty);
++					tintin_printf2(ses, "#INFO MEMORY: RELEASED: %lld", gtd->memory->released);
++					tintin_printf2(ses, "#INFO MEMORY: COMPACTED: %lld", gtd->memory->compacted);
++					tintin_printf2(ses, "#INFO MEMORY: POOL KEEP: %d", gtd->memory->pool_keep);
++
+ 					tintin_printf2(ses, "");
+ 
+ 					quan = 0;
+diff --git a/src/memory.c b/src/memory.c
+index 74480d3..7e8c076 100644
+--- a/src/memory.c
++++ b/src/memory.c
+@@ -25,8 +25,19 @@
+ 
+ #include "tintin.h"
+ 
++#ifdef __GLIBC__
++#include <malloc.h>
++#endif
++
+ struct str_data *str_alloc_list(int size);
+ 
++// ttv3 patch: identifies the patched build (CLIENT_VERSION is sent to the server, so it stays stock).
++
++__attribute__((used)) static const char ttv3_patch_marker[] = "TTV3-PATCH pool-release 1";
++
++#define STR_POOL_KEEP_DEFAULT          4096
++#define STR_POOL_COMPACT_MIN          65536
++
+ char *restring(char *point, char *string)
+ {
+ 	if (point)
+@@ -73,6 +84,8 @@ void init_memory(void)
+ 
+ 	gtd->memory->free      = calloc(1, sizeof(int));
+ 	gtd->memory->free_max  = 1;
++
++	gtd->memory->pool_keep = getenv("TTV3_POOL_KEEP") ? atoi(getenv("TTV3_POOL_KEEP")) : STR_POOL_KEEP_DEFAULT;
+ }
+ 
+ 
+@@ -587,6 +600,8 @@ void str_alloc_free(struct str_data *str_ptr)
+ 	SET_BIT(str_ptr->flags, STR_FLAG_FREE);
+ 
+ 	gtd->memory->free[gtd->memory->free_len++] = str_ptr->index;
++
++	gtd->memory->free_full++;
+ }
+ 
+ void str_free(char *str)
+@@ -661,8 +676,32 @@ struct str_data *str_alloc_list(int size)
+ 	{
+ 		int index = gtd->memory->free[--gtd->memory->free_len];
+ 
++		if (gtd->memory->free_low > gtd->memory->free_len)
++		{
++			gtd->memory->free_low = gtd->memory->free_len;
++		}
++
+ 		str_ptr = gtd->memory->list[index];
+ 
++		if (str_ptr == NULL)
++		{
++			// empty slot left by str_pool_release
++
++			str_ptr = (struct str_data *) calloc(1, sizeof(struct str_data) + size + 1);
++
++			str_ptr->max   = size + 1;
++			str_ptr->flags = STR_FLAG_LIST;
++			str_ptr->index = index;
++
++			gtd->memory->list[index] = str_ptr;
++
++			gtd->memory->empty--;
++
++			return str_ptr;
++		}
++
++		gtd->memory->free_full--;
++
+ 		DEL_BIT(str_ptr->flags, STR_FLAG_FREE);
+ 
+ //		if (size >= str_ptr->max)
+@@ -695,3 +734,112 @@ struct str_data *str_alloc_list(int size)
+ 
+ 	return str_ptr;
+ }
++
++// ttv3 patch: the pool used to keep every freed string forever, so a burst of
++// garbage inside one dispose window raised RSS for the life of the process.
++// Called from memory_update() after the dispose list has been emptied.
++
++static int str_pool_size(int len)
++{
++	int size = 2048;
++
++	while (size <= len)
++	{
++		size *= 2;
++	}
++	return size;
++}
++
++static void str_pool_compact(void)
++{
++	struct memory_data *mem = gtd->memory;
++	int i, j, k;
++
++	for (i = j = 0 ; i < mem->list_len ; i++)
++	{
++		if (mem->list[i])
++		{
++			mem->list[j] = mem->list[i];
++			mem->list[j]->index = j;
++			j++;
++		}
++	}
++	mem->list_len = j;
++
++	for (i = k = 0 ; i < mem->list_len ; i++)
++	{
++		if (HAS_BIT(mem->list[i]->flags, STR_FLAG_FREE))
++		{
++			mem->free[k++] = i;
++		}
++	}
++	mem->free_len  = k;
++	mem->free_full = k;
++	mem->free_low  = 0;
++	mem->empty     = 0;
++
++	mem->list_max = str_pool_size(mem->list_len + 1);
++	mem->list     = (struct str_data **) realloc(mem->list, sizeof(struct str_data *) * mem->list_max);
++
++	mem->free_max = str_pool_size(mem->free_len + 1);
++	mem->free     = (int *) realloc(mem->free, sizeof(int) * mem->free_max);
++
++	mem->compacted++;
++}
++
++void str_pool_release(void)
++{
++	struct memory_data *mem = gtd->memory;
++	int index, top, released = 0;
++	time_t now;
++
++	if (mem->pool_keep < 0 || mem->free_full <= mem->pool_keep)
++	{
++		return;
++	}
++
++	// keep the top pool_keep entries (reused first), release the older ones
++
++	top = mem->free_len - mem->pool_keep;
++
++	while (mem->free_low < top)
++	{
++		index = mem->free[mem->free_low++];
++
++		if (mem->list[index])
++		{
++			free(mem->list[index]);
++
++			mem->list[index] = NULL;
++
++			mem->free_full--;
++			mem->empty++;
++			released++;
++		}
++	}
++
++	if (released == 0)
++	{
++		return;
++	}
++
++	mem->released += released;
++
++	now = time(NULL);
++
++	if (mem->empty >= STR_POOL_COMPACT_MIN && mem->empty > mem->list_len / 2 && now - mem->last_compact >= 10)
++	{
++		mem->last_compact = now;
++
++		str_pool_compact();
++	}
++
++#ifdef __GLIBC__
++	if (now - mem->last_trim >= 1)
++	{
++		mem->last_trim = now;
++
++		malloc_trim(0);
++	}
++#endif
++}
+diff --git a/src/tintin.h b/src/tintin.h
+index 5e2e4d9..d6f508f 100644
+--- a/src/tintin.h
++++ b/src/tintin.h
+@@ -1563,6 +1563,18 @@ struct memory_data
+ 	int                     * free;
+ 	int                       free_len;
+ 	int                       free_max;
++
++	// ttv3 pool release: FREE entries above pool_keep are given back to malloc,
++	// their list slot becomes NULL (an empty slot that stays in the free queue).
++
++	int                       pool_keep;  // TTV3_POOL_KEEP, -1 = stock behaviour
++	int                       free_full;  // free queue entries that still hold a str_data
++	int                       free_low;   // free[0 .. free_low) are known empty slots
++	int                       empty;      // NULL slots in list[0 .. list_len)
++	long long                 released;
++	long long                 compacted;
++	time_t                    last_trim;
++	time_t                    last_compact;
+ };
+ 
+ struct row_data
+@@ -2439,6 +2451,7 @@ extern char *str_ins_printf(char **str, int index, char *fmt, ...);
+ extern char *str_mov(char **str, int dst, int src);
+ 
+ extern char *str_alloc_stack(int size);
++extern void str_pool_release(void);
+ 
+ #endif
+ 
+diff --git a/src/update.c b/src/update.c
+index 1be8606..3f2a96d 100644
+--- a/src/update.c
++++ b/src/update.c
+@@ -1074,6 +1074,8 @@ void memory_update(void)
+ 	{
+ 		dispose_node(gtd->dispose_list->list[--gtd->dispose_list->used]);
+ 	}
++
++	str_pool_release();
+ }
+ 
+ void time_update(void)

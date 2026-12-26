@@ -1,0 +1,10 @@
+#NOP hooks;
+
+#NOP {The Hooks root lives in class hooks_rt (task 12-10-hot-reload-runtime-classes): its leaves are fan-out triggers};
+#NOP {written at runtime, and a root first created by a fan-out during another file's READ would belong to that code};
+#NOP {class (a node's class is set at creation) and die with its hot-reload KILL. Created once, before any fan-out.};
+#IF {&{Hooks} == 0} {
+    #CLASS {hooks_rt} {ASSIGN} {#VARIABLE {Hooks} {}};
+};
+
+class_read {hooks} {./pkg/hooks/hooks.tin};

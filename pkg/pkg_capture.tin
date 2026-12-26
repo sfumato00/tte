@@ -1,0 +1,269 @@
+#NOP Opt-in capture log for e2e test data (docs/e2e-testing.md, Capture pipeline).;
+#NOP capture_start <name> [minutes] and capture_stop. Off by default, every hook is a single IF.;
+#NOP State (Capture) is mirrored into gts and s1: a reconnected s1 inherits it from gts, and the;
+#NOP auto-stop delay lives in gts so it survives reconnects. A session created later copies gts's;
+#NOP delays too, so the delay body acts only in gts (_capture_autostop) and a copy in s1 does nothing.;
+#NOP Row format: <micro-epoch> <kind> <text>. Kind S = server line before triggers (RECEIVED LINE),;
+#NOP P = newline-less prompt (RECEIVED PROMPT, follows an identical S row), C = sent line, M = marker.;
+#NOP Server text is written straight from the event argument with LOGMODE RAW: verbatim, colours kept,;
+#NOP never re-parsed (probe: task 10-04-e2e-capture-infra research/ttpp-capture-probe.md).;
+
+#ALIAS {capture_start} {
+    #LOCAL name {%1};
+    #LOCAL minutes {%2};
+    #IF {"$minutes" === ""} {
+        #LOCAL minutes {60};
+    };
+
+    #IF {&{Capture[ACTIVE]}} {
+        Warn {[Capture] already active: $Capture[FILE]};
+        #RETURN;
+    };
+
+    #NOP A LOCAL set inside a REGEXP body does not reach this scope, so IF with a regex is used.;
+    #LOCAL args_ok {0};
+    #IF {"$name" == "{^[A-Za-z0-9_]+$}" && "$minutes" == "{^[0-9]+$}"} {
+        #LOCAL args_ok {1};
+    };
+    #IF {$args_ok} {
+        #IF {$minutes < 1 || $minutes > 720} {
+            #LOCAL args_ok {0};
+        };
+    };
+    #IF {$args_ok == 0} {
+        Warn {[Capture] usage: capture_start <name: A-Z a-z 0-9 _> [minutes 1-720]};
+        #RETURN;
+    };
+
+    #LOCAL user {nouser};
+    #LOCAL _sid {@SessionId{}};
+    #IF {"$_sid" == "{^[A-Za-z0-9_-]+$}"} {
+        #LOCAL user {$_sid};
+    };
+    #ELSEIF {&{Profile[username]} && "$Profile[username]" == "{^[A-Za-z0-9_-]+$}"} {
+        #LOCAL user {$Profile[username]};
+    };
+
+    #LOCAL seconds {};
+    #MATH {seconds} {$minutes * 60};
+    #IF {&{CaptureOverride[SECONDS]}} {
+        #LOCAL seconds {$CaptureOverride[SECONDS]};
+    };
+
+    #LOCAL cap_dir {log/capture};
+    #IF {&{Config[LOG_ROOT]}} {
+        #LOCAL _cap_rlen {0};
+        #FORMAT {_cap_rlen} {%L} {$Config[LOG_ROOT]};
+        #IF {$_cap_rlen > 0} {
+            #LOCAL _lr {$Config[LOG_ROOT]};
+            #REPLACE {_lr} {{/+$}} {};
+            #LOCAL _lr_bad {0};
+            #LOCAL _lr_ok {0};
+            #REGEXP {$_lr} {{(^|/)\.\.(/|$)}} {
+                #VARIABLE {_lr_bad} {1};
+            };
+            #REGEXP {$_lr} {{^/$}} {
+                #VARIABLE {_lr_bad} {1};
+            };
+            #REGEXP {$_lr} {{^[A-Za-z0-9_./][A-Za-z0-9_./-]*$}} {
+                #VARIABLE {_lr_ok} {1};
+            };
+            #IF {$_lr_bad || !$_lr_ok} {
+                Warn {[Capture] unsafe Config[LOG_ROOT]};
+                #RETURN;
+            };
+            #IF {"$_lr" !== "./log" && "$_lr" !== "log"} {
+                #LOCAL cap_dir {$_lr/capture};
+            };
+        };
+    };
+
+    #LOCAL file {$cap_dir/$user};
+    #CAT {file} {_$name.log};
+    #SCRIPT {_cap_mk} {if [ ! -L "$cap_dir" ]; then mkdir -p -- "$cap_dir" >/dev/null 2>&1 && printf 'ok\n'; fi};
+    #LOCAL _cap_mk_ok {};
+    #IF {&{_cap_mk[1]}} {
+        #LOCAL _cap_mk_ok {$_cap_mk[1]};
+    };
+    #UNVARIABLE {_cap_mk};
+    #IF {"$_cap_mk_ok" !== "ok"} {
+        Warn {[Capture] mkdir failed for $cap_dir};
+        #RETURN;
+    };
+    _capture_everywhere {#VARIABLE {Capture} {{ACTIVE}{1}{FILE}{$file}{NAME}{$name}}};
+    _capture_row {M} {capture_start $name $minutes};
+    #{gts} {
+        #LINE QUIET {#UNDELAY {capture_autostop}};
+        #DELAY {capture_autostop} {_capture_autostop} {$seconds}
+    };
+    Info {[Capture] started: $file (auto-stop after $minutes min)};
+};
+
+#ALIAS {capture_stop} {
+    #LOCAL reason {%1};
+    #IF {"$reason" === ""} {
+        #LOCAL reason {capture_stop};
+    };
+    #IF {&{Capture[ACTIVE]} == 0} {
+        Warn {[Capture] not active};
+        #RETURN;
+    };
+    #LOCAL file {$Capture[FILE]};
+    _capture_row {M} {$reason};
+    #{gts} {#UNDELAY {capture_autostop}};
+    _capture_everywhere {#UNVARIABLE {Capture}};
+    Info {[Capture] stopped ($reason): $file};
+};
+
+#NOP Auto-stop delay body. Only gts holds the live delay: a reconnected s1 carries a copy, and that;
+#NOP copy outlives a capture_stop (UNDELAY runs in gts) and would stop the next capture early.;
+#ALIAS {_capture_autostop} {
+    #INFO {SESSION} {SAVE};
+    #IF {"$info[SESSION][NAME]" == "gts"} {
+        capture_stop {auto-stop};
+    };
+};
+
+#NOP Runs a fixed command in gts and, when it exists, in s1 (the bot's only game session).;
+#ALIAS {_capture_everywhere} {
+    #{gts} {%1};
+    #INFO {SESSIONS} {SAVE};
+    #IF {&{info[SESSIONS][s1]}} {
+        #{s1} {%1};
+    };
+};
+
+#NOP Bot-generated text only (markers, sent commands). Server text never goes through here.;
+#ALIAS {_capture_row} {
+    #LOCAL t {};
+    #FORMAT {t} {%U};
+    #LINE LOGMODE RAW {#LINE LOG {$Capture[FILE]} {$t %1 %2}};
+};
+
+#NOP Called from the SEND OUTPUT handler in pkg/event_bus/event_bus.tin, since tt++ events are unique per name.;
+#ALIAS {_capture_sent} {
+    #NOP {CmdRedact (pkg/pkg_helper.tin) drops the trailing CR and masks a password line.};
+    _capture_row {C} {@CmdRedact{{%1}}};
+};
+
+#NOP {RECEIVED LINE also serves pkg/pkg_print.tin, since tt++ events are unique per name: it is the first event of};
+#NOP {every server line tt++ processes with triggers on, so a held tail being processed ends the log hold here, before};
+#NOP {its #ACTIONs run (task 10-23-prompt-swallow-packet-patch). The capture row stays in this handler: %0 is};
+#NOP {substituted here exactly as before, never passed through an alias.};
+#NOP {Line[TAIL]: 1 while the line being processed is a newline-less tail (tt++ fires RECEIVED LINE, then RECEIVED};
+#NOP {PROMPT for it, before its #ACTIONs), else 0. A tail held past PACKET PATCH can end inside a number: an action};
+#NOP {whose pattern ends in a bare number reads it before matching (pkg/event_bus/event_bus_vitals.tin, task};
+#NOP {11-21-monitor-rate-truncation).};
+#NOP {Command response ledger (pkg/pkg_command_engine.tin): a line starting with the prompt token (GamePort[PROMPT]) closes};
+#NOP {entries, before any action of the line; any other non-empty line marks the open answer SEEN. Off: one comparison.};
+#NOP {The first line after PACKET PATCH is the held tail: it ends the ledger's hold (Command[LEDGER][HELD]), prompt or not.};
+#NOP {RECEIVED LINE has two arguments: %0 the raw line, %1 the line without colour codes (tt++ src/net.c process_one_line,};
+#NOP {src/event.c check_all_events: vars 0 and 1); %2 is a stale value of an earlier event.};
+#NOP {Line[RAW] / Line[RAW_US]: the raw line being processed and its micro-epoch; Line[PREV] / Line[PREV_US] /};
+#NOP {Line[PREV_TAIL]: the line before it and its Line[TAIL]. Read by the room-title cut recorder (task};
+#NOP {12-12-title-head-cut): a head cut off a line is the previous line, released by the hold timer (tail 1) or by a};
+#NOP {screen flush (tail 0). Line[PATCH_US] (pkg/pkg_print.tin) is the start of the last hold.};
+state_init {Line[RAW]} {};
+state_init {Line[RAW_US]} {0};
+state_init {Line[LOGIN_TAIL]} {};
+state_init {Line[LOGIN_TAIL_CAND]} {};
+state_init {Line[LOGIN_TAIL_OPEN]} {0};
+state_init {Line[SPLIT_HEAD]} {};
+state_init {Line[SPLIT_TAIL]} {};
+state_keep {Line[PREV]};
+state_keep {Line[PREV_US]};
+state_keep {Line[PREV_TAIL]};
+state_keep {Line[TAIL]};
+state_keep {Line[PATCH_US]};
+#EVENT {RECEIVED LINE} {
+    #VARIABLE {Line[PREV]} {$Line[RAW]};
+    #VARIABLE {Line[PREV_US]} {$Line[RAW_US]};
+    #VARIABLE {Line[PREV_TAIL]} {$Line[TAIL]};
+    #VARIABLE {Line[RAW]} {%0};
+    #FORMAT {Line[RAW_US]} {%U};
+    #VARIABLE {Line[TAIL]} {0};
+    #IF {"$Command[LEDGER][ON]" == "1"} {
+        #IF {{%1} == {$GamePort[PROMPT]%*}} {
+            _cmd_ledger_line {%1} {1};
+        };
+        #ELSEIF {!$Command[LEDGER][SEEN] && {%1} != {%s}} {
+            #VARIABLE {Command[LEDGER][SEEN]} {1};
+        };
+        #IF {$Command[LEDGER][HELD]} {
+            #VARIABLE {Command[LEDGER][HELD]} {0};
+        };
+    };
+    #IF {"$_PrintHold[HELD]" == "1"} {
+        _print_release;
+    };
+    #IF {&{Capture[ACTIVE]}} {
+        #LOCAL t {};
+        #FORMAT {t} {%U};
+        #LINE LOGMODE RAW {#LINE LOG {$Capture[FILE]} {$t S %0}};
+    };
+    #IF {&{Session[READY]} && !$Session[READY]} {
+        #IF {"$Line[LOGIN_TAIL_OPEN]" == "1"} {
+            #VARIABLE {Line[SPLIT_HEAD]} {$Line[LOGIN_TAIL]};
+            #VARIABLE {Line[SPLIT_TAIL]} {%1};
+            #VARIABLE {Line[LOGIN_TAIL_OPEN]} {0};
+            #IF {&{GamePort[LOGIN_SPLIT_CHECK]} && "$GamePort[LOGIN_SPLIT_CHECK]" !== ""} {
+                #LOCAL {_lsc} {$GamePort[LOGIN_SPLIT_CHECK]};
+                $_lsc;
+            };
+            #IF {!$Session[READY]} {
+                #LOCAL {_lcand} {$Line[SPLIT_HEAD]};
+                #CAT {_lcand} {$Line[SPLIT_TAIL]};
+                #LOCAL {_lclen} {0};
+                #FORMAT {_lclen} {%L} {$_lcand};
+                #IF {$_lclen <= 128} {
+                    #VARIABLE {Line[LOGIN_TAIL_CAND]} {$_lcand};
+                };
+                #ELSE {
+                    #VARIABLE {Line[LOGIN_TAIL_CAND]} {};
+                };
+            };
+            #ELSE {
+                #VARIABLE {Line[LOGIN_TAIL]} {};
+                #VARIABLE {Line[LOGIN_TAIL_CAND]} {};
+                #VARIABLE {Line[LOGIN_TAIL_OPEN]} {0};
+                #VARIABLE {Line[SPLIT_HEAD]} {};
+                #VARIABLE {Line[SPLIT_TAIL]} {};
+            };
+        };
+        #ELSE {
+            #LOCAL {_lclen} {0};
+            #FORMAT {_lclen} {%L} {%1};
+            #IF {$_lclen > 0 && $_lclen <= 128} {
+                #VARIABLE {Line[LOGIN_TAIL_CAND]} {%1};
+            };
+            #ELSE {
+                #VARIABLE {Line[LOGIN_TAIL_CAND]} {};
+            };
+        };
+    };
+};
+
+#EVENT {RECEIVED PROMPT} {
+    #VARIABLE {Line[TAIL]} {1};
+    #IF {&{Capture[ACTIVE]}} {
+        #LOCAL t {};
+        #FORMAT {t} {%U};
+        #LINE LOGMODE RAW {#LINE LOG {$Capture[FILE]} {$t P %0}};
+    };
+    #IF {&{Session[READY]} && !$Session[READY] && "$Line[LOGIN_TAIL_CAND]" !== ""} {
+        #VARIABLE {Line[LOGIN_TAIL]} {$Line[LOGIN_TAIL_CAND]};
+        #VARIABLE {Line[LOGIN_TAIL_OPEN]} {1};
+    };
+};
+
+#NOP {hook-leaf Events[SESSION][CONNECTED] Hooks[SESSION][CONNECTED][capture] 50};
+#EVENT {VARIABLE UPDATED Hooks[SESSION][CONNECTED][capture]} {
+    #VARIABLE {Line[LOGIN_TAIL]} {};
+    #VARIABLE {Line[LOGIN_TAIL_CAND]} {};
+    #VARIABLE {Line[LOGIN_TAIL_OPEN]} {0};
+    #VARIABLE {Line[SPLIT_HEAD]} {};
+    #VARIABLE {Line[SPLIT_TAIL]} {};
+    #IF {&{Capture[ACTIVE]}} {
+        _capture_row {M} {connect};
+    };
+};

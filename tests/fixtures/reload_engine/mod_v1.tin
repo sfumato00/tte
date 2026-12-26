@@ -1,0 +1,13 @@
+#NOP {reload_engine fixture rl_mod v1.};
+#VARIABLE {RlConst} {1};
+#VARIABLE {RlCfg} {{A}{1}{B}{2}};
+state_init {RlState} {{n}{0}};
+#VARIABLE {RlDrop} {v1};
+#VARIABLE {RlHooks[EV][rl_mod]} {1};
+#ALIAS {rl_ping} {#VARIABLE {RlPing} {v1}};
+#ALIAS {rl_gone} {#NOP};
+#ACTION {^rl action gone$} {#NOP};
+#EVENT {VARIABLE UPDATED RlEvGone} {#NOP};
+#ALIAS {rl_moved} {#VARIABLE {RlPing} {moved_v1}};
+#TICKER {rl_tick} {#VARIABLE {RlTick} {v1}} {60};
+#MATH {RlReads[mod]} {$RlReads[mod] + 1};

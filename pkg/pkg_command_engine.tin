@@ -1,0 +1,1619 @@
+#NOP Command Engine;
+
+#NOP {Hot reload: version of this module's state shape. Raise it when a reload must convert live state, with};
+#NOP {reload_migrate_command_engine {old} {new} (docs/hot-reload.md, State versions).};
+#VARIABLE {StateVersion[command_engine]} {1};
+
+class_read {global} {./models/state_global.tin};
+class_read {math} {./pkg/pkg_math.tin};
+
+#NOP {Server throttle gate (task 10-08, server throttle). The first throttle line (Events[SYSTEM][THROTTLE]) closes it:};
+#NOP {the CE queue is cleared, CE requests are held, cmd_transient batches and direct Cmd calls are dropped,};
+#NOP {and only the probe (GamePort[BUSY_PROBE] every PROBE_T s) goes out. Any probe answer reopens it with an empty};
+#NOP {history, so the bucket restarts from 0. CLOSED 0|1; SINCE epoch of the close; WARNED long-pause Warn};
+#NOP {logged; PROBING 1 only while the probe is inside Cmd; WARN_T long-pause Warn threshold, s.};
+#NOP {CLOSES counts close transitions per session (never reset). A flow that records @CommandGateCloses{} when};
+#NOP {it queues a sequence knows the sequence was cleared when the counter has moved past that value; a sequence};
+#NOP {queued while closed is only held, so the counter does not move for it (task 10-09-throttle-callback-recovery).};
+#NOP {A reopen publishes Events[SYSTEM][THROTTLE_REOPENED] (the quit subscriber re-sends a running emergency burst).};
+#NOP {The file is read by several modules; keep the gate and tuned values across re-reads.};
+#IF {&{Command[GATE][CLOSED]} == 0} {
+    state_init {Command[GATE][CLOSED]} {0};
+    state_keep {Command[COMMAND]};
+    state_keep {Command[HISTORY]};
+    state_keep {Command[LEDGER][CMD]};
+    state_keep {Command[LEDGER][DATA]};
+    state_keep {Command[LEDGER][DONE]};
+    state_keep {Command[LEDGER][KIND]};
+    state_keep {Command[LEDGER][N]};
+    state_keep {Command[LEDGER][ON]};
+    state_keep {Command[LEDGER][OWN]};
+    state_keep {Command[LEDGER][RE]};
+    state_keep {Command[LEDGER][SEEN]};
+    state_keep {Command[LEDGER][T]};
+    state_keep {Command[LEDGER][UNSOL]};
+    state_keep {Command[WITHDRAWN]};
+    state_keep {Command[QAT]};
+    state_keep {Command[SENT_QAT]};
+    state_keep {Command[THROTTLE][AT]};
+    state_keep {Command[THROTTLE][ON]};
+};
+#IF {&{Command[GATE][SINCE]} == 0} {
+    state_init {Command[GATE][SINCE]} {0};
+};
+#IF {&{Command[GATE][WARNED]} == 0} {
+    state_init {Command[GATE][WARNED]} {0};
+};
+#IF {&{Command[GATE][PROBING]} == 0} {
+    state_init {Command[GATE][PROBING]} {0};
+};
+#IF {&{Command[GATE][PROBE_T]} == 0} {
+    #VARIABLE {Command[GATE][PROBE_T]} {2};
+};
+#IF {&{Command[GATE][WARN_T]} == 0} {
+    #VARIABLE {Command[GATE][WARN_T]} {30};
+};
+#IF {&{Command[GATE][CLOSES]} == 0} {
+    state_init {Command[GATE][CLOSES]} {0};
+};
+#NOP {Names of _ aliases that existed when CE queued them (QUEUED_ALIAS[name] 1, never cleared). Only such an};
+#NOP {entry is dropped by the drain once its alias is gone; any other _ text (a password) goes out as queued.};
+#IF {&{Command[QUEUED_ALIAS]} == 0} {
+    state_init {Command[QUEUED_ALIAS]} {};
+};
+#NOP {TASK_SENT counts the entries owned by the live task (T<gen>) that the drain ran, per session (never reset; task};
+#NOP {10-23-fh-fault-tolerance E9: the logic watchdog's progress, B6). Read with @CommandTaskSent{}. A plain variable on};
+#NOP {the 0.1 s hot path: nothing subscribes to it. Dropped entries (stale generation, dead alias) do not count.};
+#IF {&{Command[TASK_SENT]} == 0} {
+    state_init {Command[TASK_SENT]} {0};
+};
+#NOP {Cost counters (task 12-11-task-zero-idle M0), per session, never reset; the task_cost journal row reads deltas:};
+#NOP {ISSUED = CE calls + accepted cmd_transient batches (a cycle that issued none sent nothing), DROPPED = rejected};
+#NOP {cmd_transient batches, DRAIN[N] / DRAIN[IDLE] = drain runs / runs that sent nothing, KEEPALIVE_N below. Plain variables, no subscriber.};
+#IF {&{Command[ISSUED]} == 0} {
+    state_init {Command[ISSUED]} {0};
+};
+#IF {&{Command[DROPPED]} == 0} {
+    state_init {Command[DROPPED]} {0};
+};
+#IF {&{Command[DRAIN][N]} == 0} {
+    state_init {Command[DRAIN][N]} {0};
+};
+#IF {&{Command[DRAIN][IDLE]} == 0} {
+    state_init {Command[DRAIN][IDLE]} {0};
+};
+#NOP {LAST_POP: entries the last drain run popped; DRAINING: 1 inside a run (R3: the run arms the wake when it returns).};
+#IF {&{Command[DRAIN][LAST_POP]} == 0} {
+    state_init {Command[DRAIN][LAST_POP]} {0};
+};
+#IF {&{Command[DRAINING]} == 0} {
+    state_init {Command[DRAINING]} {0};
+};
+#NOP {STATE_GEN (task 12-11-task-zero-idle M1 R5): one more for every sent command whose first word is a key of};
+#NOP {GamePort[STATE_CHANGING] (a command that can change what a slow refresh item reads), and for every change line an};
+#NOP {adapter reports (Hooks). A task's slow refresh items are stale while their answer is older than it.};
+#IF {&{Command[STATE_GEN]} == 0} {
+    state_init {Command[STATE_GEN]} {0};
+};
+#NOP {KEEPALIVE_N: keepalives queued (pkg/pkg_sig.tin).};
+#IF {&{Command[KEEPALIVE_N]} == 0} {
+    state_init {Command[KEEPALIVE_N]} {0};
+};
+#NOP {KEEPALIVE_SEQ / KEEPALIVE_RESYNCS: the ledger CLOSED count that answers the last keepalive (its place: outstanding};
+#NOP {+ queued when it was queued) and the RESYNCS then; a task refresh waits for it (task 12-11-task-zero-idle R8b).};
+#IF {&{Command[KEEPALIVE_SEQ]} == 0} {
+    state_init {Command[KEEPALIVE_SEQ]} {0};
+};
+#IF {&{Command[KEEPALIVE_RESYNCS]} == 0} {
+    state_init {Command[KEEPALIVE_RESYNCS]} {0};
+};
+#NOP {OwnCtx: the owner context (task 10-23-fh-resource-ownership E1). T<gen> while the task of that gen acts};
+#NOP {(_task_guarded, its TASK callbacks, task_delay), W<walk> while a walk queues its moves (pkg_travel), empty};
+#NOP {otherwise. Every CE entry records it in Command[COMMAND][OWNER] ("-" = none), aligned 1:1 with QUEUE. Writers};
+#NOP {save and restore it around their call; a reader tolerates its absence (unit tests without this file).};
+#IF {&{OwnCtx} == 0} {
+    state_init {OwnCtx} {};
+};
+#NOP {QUIT_SENT counts the quits Cmd sent (never reset; Events[COMMAND][QUIT_SENT], task 11-08-session-end-reason).};
+#IF {&{Events[COMMAND][QUIT_SENT]} == 0} {
+    #VARIABLE {Events[COMMAND][QUIT_SENT]} {0};
+};
+
+#FUNCTION CommandGateOpen {
+    #IF {$Command[GATE][CLOSED]} {
+        #RETURN 0;
+    };
+    #RETURN 1;
+};
+
+#FUNCTION CommandGateCloses {
+    #RETURN $Command[GATE][CLOSES];
+};
+
+#FUNCTION {CommandTaskSent} {
+    #IF {&{Command[TASK_SENT]} == 0} {
+        #RETURN {0};
+    };
+    #RETURN {$Command[TASK_SENT]};
+};
+
+#NOP {1 when an entry literally equal to %1 is in the CE queue (Command[COMMAND][QUEUE]), else 0. A flow that};
+#NOP {queues a marker alias last knows its sequence is still pending while the marker is queued; every clear};
+#NOP {(gate close, command_clear_queue from stop / emergency_quit_send) removes it.};
+#FUNCTION CommandQueued {
+    #LOCAL _q {};
+    #FOREACH {$Command[COMMAND][QUEUE][%*]} {_q} {
+        #IF {"$_q" === "%1"} {
+            #RETURN 1;
+        };
+    };
+    #RETURN 0;
+};
+
+#FUNCTION CommandHistoryCount {
+    _evacate_history;
+    #RETURN $Command[HISTORY][SIZE];
+};
+
+#FUNCTION GetSafeDelay {
+    #IF {@CommandHistoryCount{} < $Command[THROTTLE][MAX]} {
+        #RETURN 2;
+    };
+
+    #LOCAL delay @Math{$Command[HISTORY][QUEUE][1][epoch] + $Command[THROTTLE][T] - @Epoch{}};
+    #RETURN $delay;
+};
+
+#NOP {CommandWindowClearIn: whole seconds until every command sent so far has left the history (0 when empty).};
+#NOP {_evacate_history keeps an entry while now - epoch <= T, so the newest leaves at its epoch + T + 1.};
+#FUNCTION CommandWindowClearIn {
+    _evacate_history;
+    #LOCAL n {0};
+    #LIST {Command[HISTORY][QUEUE]} {SIZE} {n};
+    #IF {$n == 0} {
+        #RETURN 0;
+    };
+    #LOCAL wait {0};
+    #MATH wait {$Command[HISTORY][QUEUE][$n][epoch] + $Command[THROTTLE][T] + 1 - @Epoch{}};
+    #IF {$wait < 0} {
+        #RETURN 0;
+    };
+    #RETURN $wait;
+};
+
+#NOP {CommandHistoryBelowIn{n}: whole seconds until the history counts at most n commands (Command[HISTORY][SIZE], the};
+#NOP {sum of the entries' cnt; 0 when it already does; n < 0: until it is empty). Entries leave oldest first, entry k at};
+#NOP {its epoch + T + 1 (as above): the wait is for the first k after which the rest counts n or less.};
+#FUNCTION CommandHistoryBelowIn {
+    _evacate_history;
+    #LOCAL keep {%1};
+    #IF {$keep < 0} {
+        #LOCAL keep {0};
+    };
+    #LOCAL left {$Command[HISTORY][SIZE]};
+    #IF {$left <= $keep} {
+        #RETURN 0;
+    };
+    #LOCAL n {0};
+    #LIST {Command[HISTORY][QUEUE]} {SIZE} {n};
+    #LOCAL k {0};
+    #WHILE {$left > $keep && $k < $n} {
+        #MATH k {$k + 1};
+        #MATH left {$left - $Command[HISTORY][QUEUE][$k][cnt]};
+    };
+    #LOCAL wait {0};
+    #MATH wait {$Command[HISTORY][QUEUE][$k][epoch] + $Command[THROTTLE][T] + 1 - @Epoch{}};
+    #IF {$wait < 0} {
+        #RETURN 0;
+    };
+    #RETURN $wait;
+};
+
+#FUNCTION ExtractCmdRepetition {
+    #LOCAL origin {%1};
+    #REPLACE origin {#} {};
+
+    #LOCAL cmd $origin;
+    #REPLACE {cmd} {%d} {};
+    #REPLACE {cmd} {%s} {};
+
+    #LOCAL cnt {$origin};
+    #REPLACE cnt {$cmd} {};
+    #REPLACE cnt { } {};
+    #RETURN {
+        {cnt} {$cnt}
+        {cmd} {$cmd}
+    };
+};
+
+#NOP {@CommandCanSendNow{n}: 1 when cmd_transient would send a batch of n commands now (gate open and HISTORY + n <= MAX),};
+#NOP {else 0. Pure: it reads the two checks cmd_transient makes and changes nothing (no history evacuation), so a caller};
+#NOP {that must send now or not at all (a kill, task 11-18-kill-target-guard D3) decides on what cmd_transient will do.};
+#FUNCTION CommandCanSendNow {
+    #IF {!@CommandGateOpen{}} {
+        #RETURN 0;
+    };
+    #IF {$Command[HISTORY][SIZE] + %1 > $Command[THROTTLE][MAX]} {
+        #RETURN 0;
+    };
+    #RETURN 1;
+};
+
+#ALIAS cmd_transient {
+    #LOCAL commands {%1};
+    #LOCAL sz {};
+    #LIST commands EXPLODE {;};
+    #LIST commands SIZE sz;
+
+    #NOP {Server throttle: drop the batch (cmd_transient never queues).};
+    #LOCAL {town} {-};
+    #IF {"$CmdTrace[ON]" == "1" && &{OwnCtx} && "$OwnCtx" !== ""} {
+        #LOCAL {town} {$OwnCtx};
+    };
+    #IF {!@CommandGateOpen{}} {
+        #IF {$Config[DEBUG]} {
+            #LOCAL {_redacted} {};
+            #LOCAL {_redacted_len} {0};
+            #LOCAL {_rc} {};
+            #FOREACH {$commands[%*]} {_rc} {
+                #LOCAL {_seg} {$_rc};
+                #REPLACE {_seg} {^%+1..s} {};
+                #REPLACE {_seg} {%+1..s$} {};
+                #LOCAL {_seg_len} {0};
+                #FORMAT {_seg_len} {%L} {$_seg};
+                #IF {$_seg_len == 0} {
+                    #CONTINUE;
+                };
+                #LOCAL {_shown} {@CmdRedact{{$_seg}}};
+                #IF {{$_shown} == {#all %*} || {$_shown} == {#ALL %*}} {
+                    #LOCAL {_tail} {$_shown};
+                    #REPLACE {_tail} {^#all%+1..s} {};
+                    #REPLACE {_tail} {^#ALL%+1..s} {};
+                    #LOCAL {_rtail} {@CmdRedact{{$_tail}}};
+                    #IF {{$_rtail} === {<REDACTED>}} {
+                        #LOCAL {_shown} {#all <REDACTED>};
+                    };
+                };
+                #IF {$_redacted_len > 0} {
+                    #CAT {_redacted} {; };
+                };
+                #CAT {_redacted} {$_shown};
+                #FORMAT {_redacted_len} {%L} {$_redacted};
+            };
+            Warn {Server throttle gate closed, rejecting commands: $_redacted};
+        };
+        #MATH {Command[DROPPED]} {$Command[DROPPED] + 1};
+        #VARIABLE {Events[COMMAND][LIMIT_REACHED]} {1};
+        #IF {"$CmdTrace[ON]" == "1"} {
+            _cmd_trace_log {D} {- - $town gate n$sz};
+        };
+        #RETURN;
+    };
+
+    #NOP {The gate is open here, so @CommandCanSendNow is the history check alone (one arithmetic for both).};
+    #IF {!@CommandCanSendNow{$sz}} {
+        #IF {$Config[DEBUG]} {
+            #LOCAL {_redacted} {};
+            #LOCAL {_redacted_len} {0};
+            #LOCAL {_rc} {};
+            #FOREACH {$commands[%*]} {_rc} {
+                #LOCAL {_seg} {$_rc};
+                #REPLACE {_seg} {^%+1..s} {};
+                #REPLACE {_seg} {%+1..s$} {};
+                #LOCAL {_seg_len} {0};
+                #FORMAT {_seg_len} {%L} {$_seg};
+                #IF {$_seg_len == 0} {
+                    #CONTINUE;
+                };
+                #LOCAL {_shown} {@CmdRedact{{$_seg}}};
+                #IF {{$_shown} == {#all %*} || {$_shown} == {#ALL %*}} {
+                    #LOCAL {_tail} {$_shown};
+                    #REPLACE {_tail} {^#all%+1..s} {};
+                    #REPLACE {_tail} {^#ALL%+1..s} {};
+                    #LOCAL {_rtail} {@CmdRedact{{$_tail}}};
+                    #IF {{$_rtail} === {<REDACTED>}} {
+                        #LOCAL {_shown} {#all <REDACTED>};
+                    };
+                };
+                #IF {$_redacted_len > 0} {
+                    #CAT {_redacted} {; };
+                };
+                #CAT {_redacted} {$_shown};
+                #FORMAT {_redacted_len} {%L} {$_redacted};
+            };
+            Warn {Command throttle limit reached, rejecting commands: $_redacted};
+        };
+        #MATH {Command[DROPPED]} {$Command[DROPPED] + 1};
+        #VARIABLE {Events[COMMAND][LIMIT_REACHED]} {1};
+        #IF {"$CmdTrace[ON]" == "1"} {
+            _cmd_trace_log {D} {- - $town limit n$sz};
+        };
+        #RETURN;
+    };
+
+    #MATH {Command[ISSUED]} {$Command[ISSUED] + 1};
+    #LOCAL _c {};
+    #NOP {Intent trace: the accepted batch is one intent; its lines are its attempts.};
+    #IF {"$CmdTrace[ON]" == "1"} {
+        #MATH {CmdTrace[ID]} {$CmdTrace[ID] + 1};
+        #LOCAL {icur} {$CmdTrace[CUR]};
+        #IF {"$icur" != ""} {
+            _cmd_trace_log {T} {- $CmdTrace[ID] $town n$sz p$icur};
+        };
+        #ELSE {
+            _cmd_trace_log {T} {- $CmdTrace[ID] $town n$sz};
+        };
+        #VARIABLE {CmdTrace[CUR]} {$CmdTrace[ID]};
+        #FOREACH $commands[%*] _c {
+            Cmd {$_c};
+        };
+        #VARIABLE {CmdTrace[CUR]} {$icur};
+        #RETURN;
+    };
+    #FOREACH $commands[%*] _c {
+        Cmd {$_c};
+    };
+};
+
+#ALIAS Cmd {
+    #NOP {Server throttle: only the gate's own probe may go out while the gate is closed.};
+    #IF {!@CommandGateOpen{} && !$Command[GATE][PROBING]} {
+        #RETURN;
+    };
+    #LOCAL commands {%1};
+    #LOCAL epoch @Epoch{};
+    
+    _evacate_history;
+    #LOCAL cnt {0};
+
+    #LOCAL _c {};
+    #FOREACH $commands _c {
+        #LOCAL cmd {$_c};
+        #REPLACE cmd {^%+1..s} {};
+        #REPLACE cmd {%+1..s$} {};
+
+        #IF {"$cmd" == ""} {
+            #CONTINUE;
+        };
+
+        #IF {{$cmd} != {CE%*}} {
+            #MATH cnt {$cnt + 1};
+        };
+        #NOP {Session end (pkg/pkg_session_end.tin): every logout (GamePort[QUIT]) is counted, and one without a reason};
+        #NOP {recorded, before it goes out. Unset port: nothing is counted.};
+        #IF {&{GamePort[QUIT]} && "$cmd" === "$GamePort[QUIT]"} {
+            #MATH {Events[COMMAND][QUIT_SENT]} {$Events[COMMAND][QUIT_SENT] + 1};
+        };
+        #IF {&{GamePort[STATE_CHANGING]}} {
+            #LOCAL {head} {$cmd};
+            #REPLACE {head} { %*} {};
+            #NOP {A bare word (enable, skills) is a listing: only a command with arguments changes state.};
+            #IF {"$head" !== "$cmd" && &{GamePort[STATE_CHANGING][=$head]}} {
+                #MATH {Command[STATE_GEN]} {$Command[STATE_GEN] + 1};
+            };
+        };
+        $cmd;
+    };
+    #IF {$cnt > 0} {
+        #LIST {Command[HISTORY][QUEUE]} ADD {
+            {
+                {epoch} {$epoch}
+                {cnt} {$cnt}
+            }
+        };
+        #MATH Command[HISTORY][SIZE] {$Command[HISTORY][SIZE] + $cnt};
+        _command_drain_arm;
+    };
+};
+
+#ALIAS CE {
+    #LOCAL commands {%1};
+    #MATH {Command[ISSUED]} {$Command[ISSUED] + 1};
+    #LOCAL epoch @Epoch{};
+    #LOCAL cnt {0};
+    #LOCAL own {-};
+    #IF {&{OwnCtx} && "$OwnCtx" !== ""} {
+        #LOCAL own {$OwnCtx};
+    };
+
+    #LOCAL _c {};
+    #FOREACH $commands _c {
+        #LOCAL cmd {$_c};
+        #REPLACE cmd {^%+1..s} {};
+        #REPLACE cmd {%+1..s$} {};
+
+        #IF {"$cmd" == ""} {
+            #CONTINUE;
+        };
+
+        #IF {{$cmd} == {CE%*}} {
+            $cmd;
+        };
+        #NOP {#N cmd repeats cmd N times. %+1..d needs a digit: %d also matches none,};
+        #NOP {which turned #IF into a MUD command IF sent twice. Other #-commands cannot be};
+        #NOP {queued -- the body is split on ; and run later -- so they are refused.};
+        #ELSEIF {{$cmd} != {#%+1..d%s%*} && {$cmd} == {#%*}} {
+            Error {[CE] tt++ 命令不能放进 CE（会被拆开后延迟执行），已丢弃: @CmdRedact{{$cmd}}};
+        };
+        #ELSE {
+            #LOCAL obj {};
+            #IF {{$cmd} == {#%+1..d%s%*}} {
+                #LOCAL obj @ExtractCmdRepetition{$cmd};
+                #LOOP 1 $obj[cnt] _ {
+                    #LIST Command[COMMAND][QUEUE] ADD $obj[cmd];
+                    #LIST Command[COMMAND][OWNER] ADD {$own};
+                    #IF {"$CmdTrace[ON]" == "1"} {
+                        _cmd_trace_queued {$own};
+                    };
+                };
+            };
+            #ELSE {
+                #LIST Command[COMMAND][QUEUE] ADD $cmd;
+                #LIST Command[COMMAND][OWNER] ADD {$own};
+                #IF {"$CmdTrace[ON]" == "1"} {
+                    _cmd_trace_queued {$own};
+                };
+            };
+            #IF {{$cmd} == {_%*}} {
+                _command_note_alias {$cmd};
+            };
+            #IF {"$own" !== "-" && !&{Command[QAT][$own]}} {
+                #VARIABLE {Command[QAT][$own]} {@MilleEpoch{}};
+            };
+        };
+    };
+    #LIST Command[COMMAND][QUEUE] SIZE Command[COMMAND][SIZE];
+    _command_drain_arm;
+};
+
+
+#ALIAS command_clear_queue {
+    #IF {"$CmdTrace[ON]" == "1"} {
+        _cmd_trace_cleared;
+    };
+    #VARIABLE Command[COMMAND] {
+        {SIZE} {0}
+        {QUEUE} {}
+        {OWNER} {}
+    };
+    #UNVARIABLE {Command[QAT]};
+};
+
+#NOP {_command_withdraw_queue {owner}: drop every queued entry of owner (T<gen> / W<walk>; E3) from QUEUE and OWNER, the};
+#NOP {order of the rest kept; Command[WITHDRAWN] = the count. Entries already on the wire stay the owner's in the ledger:};
+#NOP {a pipelined walk withdraws its queued moves this way and still takes the answers of the sent ones (task};
+#NOP {12-05-travel-pipelined-walker E6).};
+#ALIAS {_command_withdraw_queue} {
+    #VARIABLE {Command[WITHDRAWN]} {0};
+    #IF {"%1" === "" || "%1" === "-"} {
+        #RETURN;
+    };
+    #LOCAL i {0};
+    #LIST Command[COMMAND][OWNER] SIZE i;
+    #LOCAL dropped {0};
+    #LOCAL first {};
+    #WHILE {$i > 0} {
+        #IF {"$Command[COMMAND][OWNER][$i]" === "%1"} {
+            #LOCAL first {$Command[COMMAND][QUEUE][$i]};
+            #LIST Command[COMMAND][QUEUE] DELETE $i;
+            #LIST Command[COMMAND][OWNER] DELETE $i;
+            #IF {"$CmdTrace[ON]" == "1" && &{CmdTrace[QI][$i]}} {
+                _cmd_trace_log {W} {- $CmdTrace[QI][$i] %1};
+                #LIST {CmdTrace[QI]} {DELETE} {$i};
+            };
+            #MATH dropped {$dropped + 1};
+        };
+        #MATH i {$i - 1};
+    };
+    #UNVARIABLE {Command[QAT][%1]};
+    #IF {$dropped > 0} {
+        #LIST Command[COMMAND][QUEUE] SIZE Command[COMMAND][SIZE];
+        Debug {[CE] 回收 %1 的 $dropped 条队列项: @CmdRedact{{$first}}};
+    };
+    #VARIABLE {Command[WITHDRAWN]} {$dropped};
+};
+
+#NOP {_command_withdraw {owner}: the owner is done. Its queued entries go (_command_withdraw_queue) and so does its ledger};
+#NOP {share (cmd_ledger_drop: closed answers forgotten, outstanding entries handed to -). Called at the first teardown pass};
+#NOP {and the end publish (pkg_task) and by travel_unload.};
+#ALIAS {_command_withdraw} {
+    #IF {"%1" === "" || "%1" === "-"} {
+        #RETURN;
+    };
+    _command_withdraw_queue {%1};
+    cmd_ledger_drop {%1};
+};
+
+#NOP {Command response ledger (task 12-05-cmd-response-ledger; contract: .trellis/spec/backend/architecture-contracts.md};
+#NOP {"Command response ledger"). Every line put on the wire after LOGIN_COMPLETE (SEND OUTPUT, pkg/event_bus/event_bus.tin)};
+#NOP {is an outstanding entry (OWN: OwnCtx or -, CMD: redacted text), oldest first; each server prompt token (GamePort[PROMPT],};
+#NOP {counted from the raw line in RECEIVED LINE, pkg/pkg_capture.tin) closes the oldest. The answer of the head entry is what};
+#NOP {arrived since the previous prompt: KIND / DATA from _cmd_ledger_note (first note wins, THROTTLE overrides), else OTHER when};
+#NOP {any text came (SEEN), else NONE. Closed answers of T<gen> / W<walk> are kept in DONE[owner] for the owner to take.};
+#NOP {ON 1 only between LOGIN_COMPLETE and the session's end and only with GamePort[PROMPT] set. T: MilleEpoch of the last};
+#NOP {progress (a prompt, or a push into an empty ledger), read by the quiet resync in the drain. UNSOL counts prompts that};
+#NOP {closed nothing. RE: the leading-prompts pattern built from the port at arming (the port is a regex-safe literal). Kept};
+#NOP {across re-READs.};
+#IF {&{Command[LEDGER]} == 0} {
+    #VARIABLE {Command[LEDGER]} {
+        {ON} {0}
+        {N} {0}
+        {OWN} {}
+        {CMD} {}
+        {KIND} {}
+        {DATA} {}
+        {SEEN} {0}
+        {T} {0}
+        {UNSOL} {0}
+        {RESYNCS} {0}
+        {RE} {}
+        {QUIET_MS} {5000}
+        {MAX} {64}
+        {DONE} {}
+    };
+};
+#NOP {RESYNCS: resyncs that dropped outstanding entries (their answers are lost to the owners). A reader that waits for};
+#NOP {answers compares it with the value at its send (task 12-05-travel-pipelined-walker E4). Added after the ledger: a};
+#NOP {re-READ of an older session's engine has no field yet.};
+#IF {&{Command[LEDGER][RESYNCS]} == 0} {
+    state_init {Command[LEDGER][RESYNCS]} {0};
+};
+#NOP {CLOSED: entries closed by a prompt since the process started, never reset (task 12-11-task-zero-idle R4: a task's};
+#NOP {refresh is answered once CLOSED reaches the count outstanding at its send).};
+#IF {&{Command[LEDGER][CLOSED]} == 0} {
+    state_init {Command[LEDGER][CLOSED]} {0};
+};
+#NOP {Push order (task 12-13-cmd-echo-held-prompt): a prompt closes only entries pushed before the read that delivered it.};
+#NOP {SEQ counts pushes (never reset); ORD holds each outstanding entry's SEQ (parallel to OWN / CMD). RSEQ is SEQ at the};
+#NOP {start of the current read (RECEIVED OUTPUT below). HELD / HSEQ: tt++ holds a newline-less tail (PACKET PATCH,};
+#NOP {_cmd_ledger_hold) delivered by the read whose RSEQ is HSEQ; the first RECEIVED LINE after it is that tail and ends it.};
+#NOP {FRESH / FALL: leading prompt tokens of the reads that came during the hold while every such read was tokens only (a};
+#NOP {held > joined with a read > X: the second token is fresh). No clock: logical-clock stamps tie within a pulse, and};
+#NOP {reading the clock moves it. Added after the ledger: a re-READ of an older engine gets them here.};
+#IF {&{Command[LEDGER][SEQ]} == 0} {
+    state_init {Command[LEDGER][SEQ]} {0};
+};
+#IF {&{Command[LEDGER][ORD]} == 0} {
+    state_init {Command[LEDGER][ORD]} {};
+};
+#NOP {Entries outstanding without an order (pushed before this field existed) get 0 in front: they close with any prompt.};
+#WHILE {&{Command[LEDGER][ORD][]} < $Command[LEDGER][N]} {
+    #LIST {Command[LEDGER][ORD]} {INSERT} {1} {0};
+};
+#IF {&{Command[LEDGER][RSEQ]} == 0} {
+    state_init {Command[LEDGER][RSEQ]} {0};
+};
+#IF {&{Command[LEDGER][HELD]} == 0} {
+    state_init {Command[LEDGER][HELD]} {0};
+    state_init {Command[LEDGER][HSEQ]} {0};
+    state_init {Command[LEDGER][FRESH]} {0};
+    state_init {Command[LEDGER][FALL]} {0};
+};
+
+#NOP {_cmd_ledger_push {owner} {text} {ord}: one line went out (SEND OUTPUT). Past MAX outstanding the ledger resyncs first.};
+#NOP {ord: the entry's push order, default SEQ + 1; 0 (the login entry) closes with any prompt.};
+#ALIAS {_cmd_ledger_push} {
+    #IF {$Command[LEDGER][N] >= $Command[LEDGER][MAX]} {
+        _cmd_ledger_resync {overflow} {0};
+    };
+    #IF {$Command[LEDGER][N] == 0} {
+        #LOCAL {now} {@MilleEpoch{}};
+        #NOP {Intent trace: QUIET_MS without progress before this push, nothing outstanding: no late prompt is due.};
+        #IF {"$CmdTrace[DRIFT]" == "1" && $now - $Command[LEDGER][T] > $Command[LEDGER][QUIET_MS]} {
+            #VARIABLE {CmdTrace[DRIFT]} {0};
+            _cmd_trace_log {Z} {- - - quiet};
+        };
+        #VARIABLE {Command[LEDGER][T]} {$now};
+        #VARIABLE {Command[LEDGER][OWN]} {};
+        #VARIABLE {Command[LEDGER][CMD]} {};
+        #VARIABLE {Command[LEDGER][ORD]} {};
+        #VARIABLE {Command[LEDGER][KIND]} {};
+        #VARIABLE {Command[LEDGER][DATA]} {};
+        #VARIABLE {Command[LEDGER][SEEN]} {0};
+    };
+    #MATH {Command[LEDGER][SEQ]} {$Command[LEDGER][SEQ] + 1};
+    #LOCAL ord {$Command[LEDGER][SEQ]};
+    #IF {"%3" != ""} {
+        #LOCAL ord {%3};
+    };
+    #LIST {Command[LEDGER][OWN]} {INSERT} {-1} {%1};
+    #LIST {Command[LEDGER][CMD]} {INSERT} {-1} {%2};
+    #LIST {Command[LEDGER][ORD]} {INSERT} {-1} {$ord};
+    #MATH {Command[LEDGER][N]} {$Command[LEDGER][N] + 1};
+    #IF {"$CmdTrace[ON]" == "1" && "$ord" != "0"} {
+        _cmd_trace_sent {$ord} {%1};
+    };
+    #NOP {The quiet resync's wake (_command_drain_arm): a push into an empty ledger starts its window.};
+    #IF {$Command[LEDGER][N] == 1} {
+        _command_drain_arm;
+    };
+};
+
+#NOP {_cmd_ledger_line {line} {order}: a server line starting with the prompt token (stripped text). Closes one entry per};
+#NOP {leading token (> > X closes two); text after the tokens is the next answer's first line (the prompt action re-shows it to};
+#NOP {the actions, which fires no RECEIVED LINE), so it marks the new head SEEN. order 1 (RECEIVED LINE): each token closes};
+#NOP {only an entry pushed before its read: a held line's last min(n, FRESH) tokens came with the current read (RSEQ), the};
+#NOP {others with the held tail (HSEQ); not held, all with the current read. order empty: no check.};
+#ALIAS {_cmd_ledger_line} {
+    #VARIABLE {_cl_pre} {};
+    #VARIABLE {_cl_rest} {};
+    #REGEXP {%1} {$Command[LEDGER][RE]} {
+        #VARIABLE {_cl_pre} {&1};
+        #VARIABLE {_cl_rest} {&2};
+    };
+    #REPLACE {_cl_pre} {{\s}} {};
+    #LOCAL n {0};
+    #LOCAL tok {1};
+    #FORMAT {n} {%L} {$_cl_pre};
+    #FORMAT {tok} {%L} {$GamePort[PROMPT]};
+    #MATH {n} {$n / $tok};
+    #LOCAL more {0};
+    #IF {{$_cl_rest} !== {}} {
+        #LOCAL more {1};
+    };
+    #UNVARIABLE {_cl_pre};
+    #UNVARIABLE {_cl_rest};
+    #VARIABLE {Command[LEDGER][T]} {@MilleEpoch{}};
+    #LOCAL {n0} {$Command[LEDGER][N]};
+    #LOCAL {snap} {};
+    #LOCAL {nh} {0};
+    #IF {"%2" == "1"} {
+        #LOCAL {snap} {$Command[LEDGER][RSEQ]};
+        #IF {$Command[LEDGER][HELD]} {
+            #LOCAL {nh} {$n};
+            #IF {$Command[LEDGER][FRESH] > 0} {
+                #MATH {nh} {$n - $Command[LEDGER][FRESH]};
+                #IF {$nh < 0} {
+                    #LOCAL {nh} {0};
+                };
+            };
+        };
+    };
+    #WHILE {$n > 0} {
+        #IF {$nh > 0} {
+            _cmd_ledger_close {$Command[LEDGER][HSEQ]};
+            #MATH {nh} {$nh - 1};
+        };
+        #ELSE {
+            _cmd_ledger_close {$snap};
+        };
+        #MATH {n} {$n - 1};
+    };
+    #NOP {All answered: the drain wake armed for the quiet resync is not needed any more (R3).};
+    #IF {$n0 > 0 && $Command[LEDGER][N] == 0} {
+        _command_drain_arm;
+    };
+    #IF {$more && $Command[LEDGER][N] > 0} {
+        #VARIABLE {Command[LEDGER][SEEN]} {1};
+    };
+};
+
+#NOP {_cmd_ledger_close {order}: one prompt token. Closes the head entry, or counts an unsolicited prompt when nothing is};
+#NOP {outstanding or (order given) when the head was pushed after the token's read: ORD grows from head to tail, so the token};
+#NOP {predates every outstanding entry. A missing ORD reads as 0 (closes with any prompt).};
+#ALIAS {_cmd_ledger_close} {
+    #IF {$Command[LEDGER][N] == 0} {
+        #MATH {Command[LEDGER][UNSOL]} {$Command[LEDGER][UNSOL] + 1};
+        #IF {"$CmdTrace[ON]" == "1"} {
+            #IF {&{CmdTrace[N][P]} == 0} {
+                #VARIABLE {CmdTrace[N][P]} {0};
+            };
+            #MATH {CmdTrace[N][P]} {$CmdTrace[N][P] + 1};
+        };
+        Debug {[ledger] 无未应答指令的提示符（累计 $Command[LEDGER][UNSOL]）};
+        #RETURN;
+    };
+    #IF {"%1" != ""} {
+        #LOCAL ord {0};
+        #IF {&{Command[LEDGER][ORD][1]} && "$Command[LEDGER][ORD][1]" != ""} {
+            #LOCAL ord {$Command[LEDGER][ORD][1]};
+        };
+        #IF {$ord > %1} {
+            #MATH {Command[LEDGER][UNSOL]} {$Command[LEDGER][UNSOL] + 1};
+            #IF {"$CmdTrace[ON]" == "1"} {
+                #IF {&{CmdTrace[N][P]} == 0} {
+                    #VARIABLE {CmdTrace[N][P]} {0};
+                };
+                #MATH {CmdTrace[N][P]} {$CmdTrace[N][P] + 1};
+            };
+            Debug {[ledger] 提示符早于未应答指令（累计 $Command[LEDGER][UNSOL]）};
+            #RETURN;
+        };
+    };
+    #LOCAL own {$Command[LEDGER][OWN][1]};
+    #LOCAL cmd {$Command[LEDGER][CMD][1]};
+    #LOCAL kind {$Command[LEDGER][KIND]};
+    #LOCAL data {$Command[LEDGER][DATA]};
+    #IF {"$kind" == ""} {
+        #IF {$Command[LEDGER][SEEN]} {
+            #LOCAL kind {OTHER};
+        };
+        #ELSE {
+            #LOCAL kind {NONE};
+        };
+    };
+    #IF {"$CmdTrace[ON]" == "1"} {
+        #LOCAL {seq} {0};
+        #IF {&{Command[LEDGER][ORD][1]} && "$Command[LEDGER][ORD][1]" != ""} {
+            #LOCAL {seq} {$Command[LEDGER][ORD][1]};
+        };
+        _cmd_trace_answer {$seq} {$kind};
+    };
+    #LIST {Command[LEDGER][OWN]} {DELETE} {1};
+    #LIST {Command[LEDGER][CMD]} {DELETE} {1};
+    #IF {&{Command[LEDGER][ORD][]}} {
+        #LIST {Command[LEDGER][ORD]} {DELETE} {1};
+    };
+    #MATH {Command[LEDGER][N]} {$Command[LEDGER][N] - 1};
+    #IF {$Command[LEDGER][N] == 0} {
+        #VARIABLE {Command[LEDGER][OWN]} {};
+        #VARIABLE {Command[LEDGER][CMD]} {};
+        #VARIABLE {Command[LEDGER][ORD]} {};
+    };
+    #MATH {Command[LEDGER][CLOSED]} {$Command[LEDGER][CLOSED] + 1};
+    #VARIABLE {Command[LEDGER][KIND]} {};
+    #VARIABLE {Command[LEDGER][DATA]} {};
+    #VARIABLE {Command[LEDGER][SEEN]} {0};
+    #IF {"$own" != "{T|W}%+1..d"} {
+        #RETURN;
+    };
+    #LIST {Command[LEDGER][DONE][$own]} {ADD} {{{cmd}{$cmd}{kind}{$kind}{data}{$data}}};
+    #IF {&{Command[LEDGER][DONE][$own][]} > $Command[LEDGER][MAX]} {
+        #LIST {Command[LEDGER][DONE][$own]} {DELETE} {1};
+        Debug {[ledger] $own 的已应答记录超过 $Command[LEDGER][MAX] 条，丢弃最旧一条};
+    };
+};
+
+#NOP {_cmd_ledger_note {kind} {data}: the head entry's answer is of this kind (ROOM {room key}, FAIL {move failure kind},};
+#NOP {THROTTLE). The first note wins; THROTTLE overrides any other. Producers: the throttle leaf below, the adapter's room};
+#NOP {and move-failure handlers. Off, or nothing outstanding: no-op.};
+#ALIAS {_cmd_ledger_note} {
+    #IF {"$Command[LEDGER][ON]" != "1" || $Command[LEDGER][N] == 0} {
+        #RETURN;
+    };
+    #IF {"$Command[LEDGER][KIND]" == "" || "%1" == "THROTTLE"} {
+        #VARIABLE {Command[LEDGER][KIND]} {%1};
+        #VARIABLE {Command[LEDGER][DATA]} {%2};
+    };
+};
+
+#NOP {_cmd_ledger_resync {reason} {keep}: drop the outstanding entries and the open answer, all but the newest when keep is};
+#NOP {1 (gate reopen: the newest is the answered probe, whose prompt is still to come). Closed answers stay. When anything};
+#NOP {was dropped: RESYNCS + 1 and one Debug.};
+#ALIAS {_cmd_ledger_resync} {
+    #LOCAL n {$Command[LEDGER][N]};
+    #LOCAL drop {$n};
+    #IF {"%2" == "1" && $n > 0} {
+        #MATH {drop} {$n - 1};
+    };
+    #IF {"$CmdTrace[ON]" == "1"} {
+        _cmd_trace_resync {%1} {$drop};
+    };
+    #IF {$drop > 0} {
+        #LIST {Command[LEDGER][OWN]} {DELETE} {1} {$drop};
+        #LIST {Command[LEDGER][CMD]} {DELETE} {1} {$drop};
+        #IF {&{Command[LEDGER][ORD][]} >= $drop} {
+            #LIST {Command[LEDGER][ORD]} {DELETE} {1} {$drop};
+        };
+        #ELSE {
+            #VARIABLE {Command[LEDGER][ORD]} {};
+        };
+        #MATH {Command[LEDGER][N]} {$n - $drop};
+        #MATH {Command[LEDGER][RESYNCS]} {$Command[LEDGER][RESYNCS] + 1};
+        Debug {[ledger] 重同步 %1: 丢弃 $drop 条未应答};
+    };
+    #IF {$Command[LEDGER][N] == 0} {
+        #VARIABLE {Command[LEDGER][OWN]} {};
+        #VARIABLE {Command[LEDGER][CMD]} {};
+        #VARIABLE {Command[LEDGER][ORD]} {};
+    };
+    #IF {$drop > 0 || $n == 0} {
+        #VARIABLE {Command[LEDGER][KIND]} {};
+        #VARIABLE {Command[LEDGER][DATA]} {};
+        #VARIABLE {Command[LEDGER][SEEN]} {0};
+    };
+    #VARIABLE {Command[LEDGER][T]} {@MilleEpoch{}};
+};
+
+#NOP {_cmd_ledger_quiet: the drain's check (its wake is armed for T + QUIET_MS while entries are outstanding): no prompt for QUIET_MS.};
+#ALIAS {_cmd_ledger_quiet} {
+    #LOCAL now {@MilleEpoch{}};
+    #IF {$now - $Command[LEDGER][T] > $Command[LEDGER][QUIET_MS]} {
+        _cmd_ledger_resync {quiet} {0};
+    };
+};
+
+#NOP {_cmd_ledger_arm: LOGIN_COMPLETE. The server writes one prompt of its own when the login input ends, after the login};
+#NOP {line, and this leaf runs before every other LOGIN_COMPLETE leaf sends: so the ledger starts with one entry (login) that};
+#NOP {this prompt closes (research/prompt-invariant.md of the task). Port unset or empty: the ledger stays off.};
+#ALIAS {_cmd_ledger_arm} {
+    _cmd_ledger_resync {login} {0};
+    #IF {&{GamePort[PROMPT]} == 0 || "$GamePort[PROMPT]" == ""} {
+        #VARIABLE {Command[LEDGER][ON]} {0};
+        #RETURN;
+    };
+    #VARIABLE {Command[LEDGER][RE]} {^{(?:$GamePort[PROMPT] *)+}%*};
+    #VARIABLE {Command[LEDGER][ON]} {1};
+    #NOP {Order 0: the login prompt can come in the read whose line fired LOGIN_COMPLETE, before this push.};
+    _cmd_ledger_push {-} {(login)} {0};
+};
+
+#NOP {_cmd_ledger_off {reason}: connect / disconnect, a new session: nothing outstanding can be answered.};
+#ALIAS {_cmd_ledger_off} {
+    _cmd_ledger_resync {%1} {0};
+    #VARIABLE {Command[LEDGER][ON]} {0};
+    #VARIABLE {Command[LEDGER][HELD]} {0};
+};
+
+#NOP {_cmd_ledger_hold: PACKET PATCH (pkg/pkg_print.tin), tt++ holds a newline-less tail of the current read. Idempotent: a};
+#NOP {tail extended by a later read keeps the first read's order.};
+#ALIAS {_cmd_ledger_hold} {
+    #IF {"$Command[LEDGER][ON]" != "1" || $Command[LEDGER][HELD]} {
+        #RETURN;
+    };
+    #VARIABLE {Command[LEDGER][HELD]} {1};
+    #VARIABLE {Command[LEDGER][HSEQ]} {$Command[LEDGER][RSEQ]};
+    #VARIABLE {Command[LEDGER][FRESH]} {0};
+    #VARIABLE {Command[LEDGER][FALL]} {1};
+};
+
+#NOP {_cmd_ledger_read_held {text}: a read came while a tail is held (stripped text). While every such read was prompt};
+#NOP {tokens only, its leading tokens are fresh: they will lead the held line after the held part.};
+#ALIAS {_cmd_ledger_read_held} {
+    #IF {!$Command[LEDGER][FALL]} {
+        #RETURN;
+    };
+    #VARIABLE {_cl_pre} {};
+    #VARIABLE {_cl_rest} {-};
+    #REGEXP {%1} {$Command[LEDGER][RE]} {
+        #VARIABLE {_cl_pre} {&1};
+        #VARIABLE {_cl_rest} {&2};
+    };
+    #REPLACE {_cl_pre} {{\s}} {};
+    #LOCAL n {0};
+    #LOCAL tok {1};
+    #FORMAT {n} {%L} {$_cl_pre};
+    #FORMAT {tok} {%L} {$GamePort[PROMPT]};
+    #MATH {Command[LEDGER][FRESH]} {$Command[LEDGER][FRESH] + $n / $tok};
+    #IF {{$_cl_rest} !== {}} {
+        #VARIABLE {Command[LEDGER][FALL]} {0};
+    };
+    #UNVARIABLE {_cl_pre};
+    #UNVARIABLE {_cl_rest};
+};
+
+#NOP {RECEIVED OUTPUT: once per read, before any line of it (tt++ src/net.c readmud; %1 the stripped read). Off: one};
+#NOP {comparison; on: the read's push order, plus the fresh-token count while a tail is held.};
+#EVENT {RECEIVED OUTPUT} {
+    #IF {"$Command[LEDGER][ON]" == "1"} {
+        #VARIABLE {Command[LEDGER][RSEQ]} {$Command[LEDGER][SEQ]};
+        #IF {$Command[LEDGER][HELD]} {
+            _cmd_ledger_read_held {%1};
+        };
+    };
+};
+
+#NOP {Reader API. @CmdLedgerCount{owner}: closed answers waiting. cmd_ledger_take {owner} {var}: moves them into var, a list of};
+#NOP {{cmd}{…}{kind}{…}{data}{…} in send order, and empties the owner's list. cmd_ledger_drop {owner}: forgets its closed};
+#NOP {answers and hands its outstanding entries to - (their prompts still come; _command_withdraw calls it).};
+#NOP {@CmdLedgerOutstanding{owner}: its entries still unanswered.};
+#FUNCTION {CmdLedgerCount} {
+    #IF {&{Command[LEDGER][DONE][%1]} == 0} {
+        #RETURN {0};
+    };
+    #RETURN {&{Command[LEDGER][DONE][%1][]}};
+};
+
+#ALIAS {cmd_ledger_take} {
+    #IF {&{Command[LEDGER][DONE][%1]} == 0} {
+        #VARIABLE {%2} {};
+        #RETURN;
+    };
+    #VARIABLE {%2} {$Command[LEDGER][DONE][%1]};
+    #UNVARIABLE {Command[LEDGER][DONE][%1]};
+};
+
+#ALIAS {cmd_ledger_drop} {
+    #IF {"%1" === "" || "%1" === "-" || &{Command[LEDGER]} == 0} {
+        #RETURN;
+    };
+    #IF {&{Command[LEDGER][DONE][%1]}} {
+        #UNVARIABLE {Command[LEDGER][DONE][%1]};
+    };
+    #LOCAL i {$Command[LEDGER][N]};
+    #WHILE {$i > 0} {
+        #IF {"$Command[LEDGER][OWN][$i]" === "%1"} {
+            #VARIABLE {Command[LEDGER][OWN][$i]} {-};
+        };
+        #MATH {i} {$i - 1};
+    };
+};
+
+#FUNCTION {CmdLedgerOutstanding} {
+    #LOCAL n {0};
+    #LOCAL i {$Command[LEDGER][N]};
+    #WHILE {$i > 0} {
+        #IF {"$Command[LEDGER][OWN][$i]" === "%1"} {
+            #MATH {n} {$n + 1};
+        };
+        #MATH {i} {$i - 1};
+    };
+    #RETURN {$n};
+};
+
+#NOP {Intent trace (task 12-12-command-intent-ledger, S1 of 12-12-command-scheduler; contract: architecture-contracts.md};
+#NOP {"Intent trace"). Observation only: it never sends, queues, arms a wake, reads the clock or changes the ledger, the};
+#NOP {queue or an owner's answers. Off (CmdTrace[ON] 0, the default from Config[CMD_TRACE]): one comparison per hook.};
+#NOP {An intent is one CE queue entry (#N repeats: N intents) or one accepted cmd_transient batch: ID counts them (from 0};
+#NOP {at each command_trace), QI holds the id of each queued CE entry (parallel to Command[COMMAND][QUEUE] while on), CUR is the intent};
+#NOP {the drain or cmd_transient runs (like OwnCtx: every line its Cmd or alias sends is one attempt of it; empty: a direct};
+#NOP {Cmd, the gate probe, manual input = unattributed -). An attempt is one ledger entry, keyed by its push order (SEQ /};
+#NOP {ORD): ATT[seq] = {intent owner} while outstanding. LOG: bounded records (LOG_MAX, the oldest dropped and counted in};
+#NOP {LOST), each {K seq intent owner extra}, - for none; N[K] counts every record of kind K. No command text: the ledger};
+#NOP {entry of the same seq holds the redacted text. Kinds: Q queued (CE), T accepted transient batch (both with p<intent> when};
+#NOP {an intent's alias body made them), D dropped transient};
+#NOP {batch (gate / limit), X queued entry dropped by the drain (stale owner / dead alias), W withdrawn unsent, C cleared};
+#NOP {unsent (command_clear_queue: gate close or a stop), G a clear's summary (cleared count, in-flight ledger owners), S};
+#NOP {sent, A answered (the ledger's answer kind), R answered by the throttle line (refused while aligned), U unknown};
+#NOP {(resync reason, or drift:<kind> for a close while DRIFT), Z realigned. P counts unsolicited prompts (no record).};
+#NOP {DRIFT 1 after a resync that dropped entries for overflow or quiet: prompts of the dropped entries may still come and};
+#NOP {close later entries, so a close is unknown, not answered, until login / connect / disconnect / reopen (the contract's};
+#NOP {aligned resync points) or a push into an empty ledger QUIET_MS after its last progress (the push's own clock read).};
+#NOP {A paired R is still no proof the line had no effect: a shifted prompt can go undetected.};
+#IF {&{Config[CMD_TRACE]} == 0} {
+    #VARIABLE {Config[CMD_TRACE]} {0};
+};
+#IF {&{CmdTrace[ON]} == 0} {
+    state_init {CmdTrace[ON]} {$Config[CMD_TRACE]};
+    state_init {CmdTrace[ID]} {0};
+    state_init {CmdTrace[CUR]} {};
+    state_init {CmdTrace[DRIFT]} {0};
+    state_init {CmdTrace[LOST]} {0};
+    state_init {CmdTrace[LOG_MAX]} {256};
+    state_keep {CmdTrace[QI]};
+    state_keep {CmdTrace[ATT]};
+    state_keep {CmdTrace[LOG]};
+    state_keep {CmdTrace[N]};
+};
+
+#NOP {_cmd_trace_log {K} {seq intent owner extra}: one record.};
+#ALIAS {_cmd_trace_log} {
+    #LIST {CmdTrace[LOG]} {ADD} {{%1 %2}};
+    #IF {&{CmdTrace[N][%1]} == 0} {
+        #VARIABLE {CmdTrace[N][%1]} {0};
+    };
+    #MATH {CmdTrace[N][%1]} {$CmdTrace[N][%1] + 1};
+    #IF {&{CmdTrace[LOG][]} > $CmdTrace[LOG_MAX]} {
+        #LIST {CmdTrace[LOG]} {DELETE} {1};
+        #MATH {CmdTrace[LOST]} {$CmdTrace[LOST] + 1};
+    };
+};
+
+#NOP {_cmd_trace_queued {owner}: CE queued one entry: a new intent, its id appended to QI. Queued while another intent runs};
+#NOP {(an alias body that calls CE): p<that intent> links the two.};
+#ALIAS {_cmd_trace_queued} {
+    #MATH {CmdTrace[ID]} {$CmdTrace[ID] + 1};
+    #LIST {CmdTrace[QI]} {ADD} {$CmdTrace[ID]};
+    #IF {"$CmdTrace[CUR]" != ""} {
+        _cmd_trace_log {Q} {- $CmdTrace[ID] %1 p$CmdTrace[CUR]};
+    };
+    #ELSE {
+        _cmd_trace_log {Q} {- $CmdTrace[ID] %1};
+    };
+};
+
+#NOP {_cmd_trace_sent {seq} {owner}: _cmd_ledger_push put a line on the wire: an attempt of the running intent.};
+#ALIAS {_cmd_trace_sent} {
+    #LOCAL {i} {-};
+    #IF {"$CmdTrace[CUR]" != ""} {
+        #LOCAL {i} {$CmdTrace[CUR]};
+    };
+    #VARIABLE {CmdTrace[ATT][%1]} {$i %2};
+    _cmd_trace_log {S} {%1 $i %2};
+};
+
+#NOP {_cmd_trace_answer {seq} {kind}: _cmd_ledger_close closed the head (seq 0: the login entry, not traced).};
+#ALIAS {_cmd_trace_answer} {
+    #IF {"%1" == "0"} {
+        #RETURN;
+    };
+    #LOCAL {a} {- -};
+    #IF {&{CmdTrace[ATT][%1]}} {
+        #LOCAL {a} {$CmdTrace[ATT][%1]};
+        #UNVARIABLE {CmdTrace[ATT][%1]};
+    };
+    #IF {"$CmdTrace[DRIFT]" == "1"} {
+        _cmd_trace_log {U} {%1 $a drift:%2};
+    };
+    #ELSEIF {"%2" == "THROTTLE"} {
+        _cmd_trace_log {R} {%1 $a THROTTLE};
+    };
+    #ELSE {
+        _cmd_trace_log {A} {%1 $a %2};
+    };
+};
+
+#NOP {_cmd_trace_resync {reason} {drop}: _cmd_ledger_resync drops the drop oldest outstanding entries: unknown outcomes.};
+#ALIAS {_cmd_trace_resync} {
+    #LOCAL {j} {1};
+    #WHILE {$j <= %2} {
+        #LOCAL {s} {0};
+        #IF {&{Command[LEDGER][ORD][$j]}} {
+            #LOCAL {s} {$Command[LEDGER][ORD][$j]};
+        };
+        #IF {"$s" != "0"} {
+            #LOCAL {a} {- -};
+            #IF {&{CmdTrace[ATT][$s]}} {
+                #LOCAL {a} {$CmdTrace[ATT][$s]};
+                #UNVARIABLE {CmdTrace[ATT][$s]};
+            };
+            _cmd_trace_log {U} {$s $a %1};
+        };
+        #MATH {j} {$j + 1};
+    };
+    #IF {"%1" == "{login|connect|disconnect|reopen}"} {
+        #VARIABLE {CmdTrace[DRIFT]} {0};
+    };
+    #ELSEIF {%2 > 0} {
+        #VARIABLE {CmdTrace[DRIFT]} {1};
+    };
+};
+
+#NOP {_cmd_trace_cleared: command_clear_queue drops every queued entry: each is cleared unsent (C, reason close<CLOSES>};
+#NOP {while the gate is closed, else clear), then one G with the count and the owners of the ledger's outstanding entries:};
+#NOP {sent lines the server may refuse, owners included that had nothing queued.};
+#ALIAS {_cmd_trace_cleared} {
+    #LOCAL {why} {clear};
+    #IF {$Command[GATE][CLOSED]} {
+        #LOCAL {why} {close$Command[GATE][CLOSES]};
+    };
+    #LOCAL {n} {0};
+    #IF {&{Command[COMMAND][QUEUE][]}} {
+        #LOCAL {n} {&{Command[COMMAND][QUEUE][]}};
+    };
+    #LOCAL {j} {1};
+    #WHILE {$j <= $n} {
+        #LOCAL {i} {-};
+        #IF {&{CmdTrace[QI][$j]}} {
+            #LOCAL {i} {$CmdTrace[QI][$j]};
+        };
+        #LOCAL {o} {-};
+        #IF {&{Command[COMMAND][OWNER][$j]} && "$Command[COMMAND][OWNER][$j]" != ""} {
+            #LOCAL {o} {$Command[COMMAND][OWNER][$j]};
+        };
+        _cmd_trace_log {C} {- $i $o $why};
+        #MATH {j} {$j + 1};
+    };
+    #LOCAL {fly} {};
+    #LOCAL {seen} {|};
+    #LOCAL {k} {1};
+    #WHILE {$k <= $Command[LEDGER][N]} {
+        #LOCAL {o} {$Command[LEDGER][OWN][$k]};
+        #IF {"$seen" != "%*|$o|%*"} {
+            #LOCAL {seen} {$seen$o|};
+            #LOCAL {fly} {$fly$o,};
+        };
+        #MATH {k} {$k + 1};
+    };
+    #IF {"$fly" == ""} {
+        #LOCAL {fly} {-};
+    };
+    _cmd_trace_log {G} {- - - $why cleared=$n inflight=$fly};
+    #VARIABLE {CmdTrace[QI]} {};
+};
+
+#NOP {command_trace {0|1}: the operator switch (overrides Config[CMD_TRACE] for the session). On: the trace starts empty (ids from 1),};
+#NOP {- for the entries already queued, DRIFT 1 when ledger entries are outstanding (their attempts are unknown). Off: the};
+#NOP {trace state is discarded (rollback); the ledger, the queue and the answers stay as they are.};
+#ALIAS {command_trace} {
+    #VARIABLE {CmdTrace[QI]} {};
+    #VARIABLE {CmdTrace[ATT]} {};
+    #VARIABLE {CmdTrace[LOG]} {};
+    #VARIABLE {CmdTrace[N]} {};
+    #VARIABLE {CmdTrace[CUR]} {};
+    #VARIABLE {CmdTrace[ID]} {0};
+    #VARIABLE {CmdTrace[LOST]} {0};
+    #VARIABLE {CmdTrace[DRIFT]} {0};
+    #IF {"%1" != "1"} {
+        #VARIABLE {CmdTrace[ON]} {0};
+        Info {[trace] intent trace off};
+        #RETURN;
+    };
+    #VARIABLE {CmdTrace[ON]} {1};
+    #LOCAL {n} {0};
+    #IF {&{Command[COMMAND][QUEUE][]}} {
+        #LOCAL {n} {&{Command[COMMAND][QUEUE][]}};
+    };
+    #NOP {#LOOP 1 0 counts down (two passes): only a non-empty queue is filled.};
+    #IF {$n > 0} {
+        #LOOP 1 $n _ {
+            #LIST {CmdTrace[QI]} {ADD} {-};
+        };
+    };
+    #IF {$Command[LEDGER][N] > 0} {
+        #VARIABLE {CmdTrace[DRIFT]} {1};
+    };
+    Info {[trace] intent trace on};
+};
+
+#NOP {_evacate_history: drop history entries older than THROTTLE T and keep SIZE = the sum of their cnt. Empty};
+#NOP {history: SIZE 0 is written on every call, as it is the keepalive (VARIABLE UPDATED SIZE -> Events[COMMAND][EMPTY]};
+#NOP {in event_bus.tin -> pkg_sig hp). Unexpired head: nothing leaves and SIZE (>= 1) is already the sum, so it is};
+#NOP {not rewritten (no update event on every drain run; task 10-23-fh-runtime-cost C7 R9).};
+#ALIAS _evacate_history {
+    #LOCAL n 0;
+    #LOCAL head 0;
+    #LOCAL next 1;
+    #LIST Command[HISTORY][QUEUE] SIZE n;
+    #LOCAL epoch @Epoch{};
+    #IF {$n == 0} {
+        #VARIABLE Command[HISTORY][SIZE] {0};
+        #RETURN;
+    };
+    #IF {$epoch - $Command[HISTORY][QUEUE][1][epoch] <= $Command[THROTTLE][T]} {
+        #RETURN;
+    };
+    #WHILE {$head < $n} {
+        #LOCAL c {$Command[HISTORY][QUEUE][$next]};
+        #IF {$epoch - $c[epoch] <= $Command[THROTTLE][T]} {
+            #BREAK;
+        };
+        #MATH head {$head + 1};
+        #MATH next {$next + 1};
+    };
+    #IF {$head > 0} {
+        #LIST Command[HISTORY][QUEUE] DELETE 1 $head;
+        #LIST Command[HISTORY][QUEUE] SIZE n;
+    };
+
+    #LOCAL size 0;
+    #IF {$n > 0} {
+        #LOOP 1 $n i {
+            #MATH size {$size + $Command[HISTORY][QUEUE][$i][cnt]};
+        };
+    };
+    #VARIABLE Command[HISTORY][SIZE] {$size};
+};
+
+#NOP {1 when an alias named literally %1 exists, else 0. Called only for entries whose first word starts with _.};
+#NOP {Only an identifier (^[A-Za-z0-9_]+$, as every _ alias of the bot) can be one: anything else is 0, which also};
+#NOP {keeps wildcard characters out of the lookup. #ALIAS {name} shows the single alias found by its exact,};
+#NOP {case-sensitive name and nothing when there is none; captured quietly, no copy of every alias (#INFO ALIASES).};
+#FUNCTION _command_alias_defined {
+    #IF {"%1" != "{^[A-Za-z0-9_]+$}"} {
+        #RETURN 0;
+    };
+    #LOCAL cad_lines {};
+    #LINE QUIET {#LINE CAPTURE {cad_lines} {#ALIAS {%1}}};
+    #IF {&{cad_lines[]} > 0} {
+        #RETURN 1;
+    };
+    #RETURN 0;
+};
+
+#NOP {CE queued %1 (first word starts with _): remember the first word when it is a defined alias now.};
+#ALIAS {_command_note_alias} {
+    #LOCAL head {%1};
+    #REPLACE {head} { %*} {};
+    #IF {@_command_alias_queued{$head}} {
+        #RETURN;
+    };
+    #IF {@_command_alias_defined{$head}} {
+        #VARIABLE {Command[QUEUED_ALIAS][$head]} {1};
+    };
+};
+
+#NOP {1 when CE once queued %1 while it was a defined alias. Literal compare over the few names, so};
+#NOP {arbitrary queued text never becomes a key.};
+#FUNCTION _command_alias_queued {
+    #LOCAL n {};
+    #FOREACH {*Command[QUEUED_ALIAS][]} {n} {
+        #IF {"$n" === "%1"} {
+            #RETURN 1;
+        };
+    };
+    #RETURN 0;
+};
+
+#NOP {One drain run of the CE queue under the bucket (_command_engine_drain_run). Run by the drain wake below; tests call};
+#NOP {_command_engine_drain directly (CommandWake[OFF] 1 in tests/lib/kit.tin).};
+#NOP {An entry whose first word was a defined _ alias when CE queued it, and is no alias now (task off or a};
+#NOP {replacing load killed task_module), is dropped with a Debug: run as is, tt++ would send the alias name to};
+#NOP {the MUD as text. A dropped entry costs no history and no drain slot. Other text starting with _ (a};
+#NOP {password queued by pkg_new_account) was never an alias and is sent unchanged.};
+#NOP {Each entry is popped (QUEUE and OWNER) before it runs, so a continuation that clears or withdraws the queue};
+#NOP {cannot shift the indexes. SIZE is recomputed once after the loop, as before: the keepalive (event_bus.tin, on};
+#NOP {every HISTORY SIZE write) must not see an empty queue in the middle of a drain and send an extra hp. An owned entry of a gen that is not the live task, or of a walk that is not the live};
+#NOP {walk, is dropped with a Debug; any other runs inside its owner's context, so CE in its body inherits it (E1 E3).};
+#NOP {@_CommandOwnerQueued{owner}: 1 while an entry of owner waits in the CE queue.};
+#FUNCTION {_CommandOwnerQueued} {
+    #LOCAL o {};
+    #FOREACH {$Command[COMMAND][OWNER][%*]} {o} {
+        #IF {"$o" === "%1"} {
+            #RETURN 1;
+        };
+    };
+    #RETURN 0;
+};
+
+#NOP {The drain (task 12-11-task-zero-idle R3): one run, then the next wake (_command_drain_arm). Cost counters (M0): N every};
+#NOP {run, IDLE a run that popped no entry, evacuated no history entry and resynced no ledger entry.};
+#ALIAS {_command_engine_drain} {
+    #MATH {Command[DRAIN][N]} {$Command[DRAIN][N] + 1};
+    #LOCAL {h0} {&{Command[HISTORY][QUEUE][]}};
+    #LOCAL {l0} {$Command[LEDGER][N]};
+    #VARIABLE {Command[DRAIN][LAST_POP]} {0};
+    #VARIABLE {Command[DRAINING]} {1};
+    _command_engine_drain_run;
+    #VARIABLE {Command[DRAINING]} {0};
+    #IF {$Command[DRAIN][LAST_POP] == 0 && &{Command[HISTORY][QUEUE][]} >= $h0 && $Command[LEDGER][N] >= $l0} {
+        #MATH {Command[DRAIN][IDLE]} {$Command[DRAIN][IDLE] + 1};
+    };
+    _command_drain_arm;
+};
+
+#ALIAS {_command_engine_drain_run} {
+    _evacate_history;
+    #IF {@CommandThrottleAdaptive{} && $Command[THROTTLE][T] > $Config[THROTTLE_T_FAST]} {
+        _command_throttle_relax;
+    };
+    #IF {$Command[LEDGER][N] > 0} {
+        _cmd_ledger_quiet;
+    };
+
+    #NOP {Server throttle: hold the queue until the gate reopens.};
+    #IF {!@CommandGateOpen{}} {
+        #RETURN;
+    };
+
+    #IF {&Command[COMMAND][QUEUE][1] == 0} {
+        #RETURN;
+    };
+
+    #LOCAL popped 0;
+    #WHILE {&Command[COMMAND][QUEUE][1] && $Command[HISTORY][SIZE] + 1 < $Command[THROTTLE][MAX]} {
+        #LOCAL cmd {$Command[COMMAND][QUEUE][1]};
+        #LOCAL own {-};
+        #IF {&Command[COMMAND][OWNER][1]} {
+            #LOCAL own {$Command[COMMAND][OWNER][1]};
+            #LIST Command[COMMAND][OWNER] DELETE 1;
+        };
+        #LIST Command[COMMAND][QUEUE] DELETE 1;
+        #MATH popped {$popped + 1};
+        #NOP {Intent trace: the entry's intent (QI pops with QUEUE); - when none was recorded.};
+        #LOCAL iid {};
+        #IF {"$CmdTrace[ON]" == "1"} {
+            #LOCAL iid {-};
+            #IF {&{CmdTrace[QI][1]}} {
+                #LOCAL iid {$CmdTrace[QI][1]};
+                #LIST {CmdTrace[QI]} {DELETE} {1};
+            };
+        };
+        #REPLACE cmd {^%+1..s} {};
+        #REPLACE cmd {%+1..s$} {};
+        #IF {{$cmd} == {_%*}} {
+            #LOCAL head {$cmd};
+            #REPLACE {head} { %*} {};
+            #IF {@_command_alias_queued{$head} && !@_command_alias_defined{$head}} {
+                Debug {[CE] 队列项的 alias 已不存在（任务已卸载），丢弃: @CmdRedact{{$cmd}}};
+                #LOCAL cmd {};
+            };
+        };
+        #IF {"$cmd" != "" && "$own" == "T%+1..d"} {
+            #LOCAL gen {$own};
+            #REPLACE {gen} {T} {};
+            #IF {&{Task[MODULE]} == 0 || "$Task[GEN]" !== "$gen"} {
+                Debug {[CE] 队列项属于已结束的任务 $gen，丢弃: @CmdRedact{{$cmd}}};
+                #LOCAL cmd {};
+            };
+        };
+        #ELSEIF {"$cmd" != "" && "$own" == "W%+1..d"} {
+            #LOCAL walk {$own};
+            #REPLACE {walk} {W} {};
+            #IF {"$Travel[WALK]" !== "$walk"} {
+                Debug {[CE] 队列项属于已结束的行走 $walk，丢弃: @CmdRedact{{$cmd}}};
+                #LOCAL cmd {};
+            };
+        };
+        #IF {"$cmd" != "" && "$own" == "T%+1..d"} {
+            #MATH {Command[TASK_SENT]} {$Command[TASK_SENT] + 1};
+        };
+        #NOP {Command[SENT_QAT]: when the entry going out now (or the owner's older one before it) went into the queue,};
+        #NOP {read by the owner's COMMAND_SENT hook (pkg/pkg_travel.tin: a walk's bucket wait is no stall). The owner's};
+        #NOP {next entry, if any, waits from now on.};
+        #VARIABLE {Command[SENT_QAT]} {};
+        #IF {"$own" !== "-"} {
+            #IF {&{Command[QAT][$own]}} {
+                #VARIABLE {Command[SENT_QAT]} {$Command[QAT][$own]};
+                #UNVARIABLE {Command[QAT][$own]};
+            };
+            #IF {"$cmd" != "" && @_CommandOwnerQueued{$own}} {
+                #VARIABLE {Command[QAT][$own]} {@MilleEpoch{}};
+            };
+        };
+        #IF {"$cmd" == "" && "$iid" != ""} {
+            _cmd_trace_log {X} {- $iid $own};
+        };
+        #IF {"$cmd" != ""} {
+            #LOCAL ctx_prev {};
+            #IF {&{OwnCtx}} {
+                #LOCAL ctx_prev {$OwnCtx};
+            };
+            #IF {"$own" === "-"} {
+                #VARIABLE {OwnCtx} {};
+            } {
+                #VARIABLE {OwnCtx} {$own};
+            };
+            #IF {"$iid" != ""} {
+                #LOCAL icur {$CmdTrace[CUR]};
+                #VARIABLE {CmdTrace[CUR]} {$iid};
+                Cmd {$cmd};
+                #VARIABLE {CmdTrace[CUR]} {$icur};
+            };
+            #ELSE {
+                Cmd {$cmd};
+            };
+            #VARIABLE {OwnCtx} {$ctx_prev};
+        };
+        #VARIABLE {Command[SENT_QAT]} {};
+    };
+
+    #IF {$popped > 0} {
+        #VARIABLE {Command[DRAIN][LAST_POP]} {$popped};
+        #LIST Command[COMMAND][QUEUE] SIZE Command[COMMAND][SIZE];
+    };
+};
+
+#NOP {Adaptive bucket window (task 12-11-travel-zero-stuck M4, user D2 (c)). The server allows about 51 commands per};
+#NOP {10-11 s; the client counts MAX (50) per Command[THROTTLE][T] (14 s, core/core.tin). Config[THROTTLE_ADAPTIVE] 1:};
+#NOP {T starts at THROTTLE_T_FAST (11), every throttle close steps it up 1 s (cap THROTTLE_T_CAP 14), THROTTLE_RELAX s};
+#NOP {(600) with no close and no step step it down 1 s (floor T_FAST). Every reader of T follows (GetSafeDelay,};
+#NOP {@CommandHistoryBelowIn, the travel quota). Command[THROTTLE][AT]: epoch of the last step or close. Default 1 (on,};
+#NOP {T starts at THROTTLE_T_FAST 11, steps +1 s up to 14 on any throttle close, relaxes -1 s after 600 s clean; task};
+#NOP {12-17-map-completeness-and-travel). Config is read at load (T_FAST then); command_throttle_adaptive {0|1}, the};
+#NOP {operator switch, overrides it for the session (Command[THROTTLE][ON]; 0: back to the cap).};
+#IF {&{Config[THROTTLE_ADAPTIVE]} == 0} {
+    #VARIABLE {Config[THROTTLE_ADAPTIVE]} {1};
+};
+#IF {&{Config[THROTTLE_T_FAST]} == 0} {
+    #VARIABLE {Config[THROTTLE_T_FAST]} {11};
+};
+#IF {&{Config[THROTTLE_T_CAP]} == 0} {
+    #VARIABLE {Config[THROTTLE_T_CAP]} {14};
+};
+#IF {&{Config[THROTTLE_RELAX]} == 0} {
+    #VARIABLE {Config[THROTTLE_RELAX]} {600};
+};
+#IF {$Config[THROTTLE_ADAPTIVE] == 1 && !&{Command[THROTTLE][ON]} && !&{Command[THROTTLE][AT]}} {
+    #VARIABLE {Command[THROTTLE][T]} {$Config[THROTTLE_T_FAST]};
+};
+
+#NOP {@CommandThrottleAdaptive{}: 1 when the window adapts (the operator switch, else Config[THROTTLE_ADAPTIVE]).};
+#FUNCTION {CommandThrottleAdaptive} {
+    #IF {&{Command[THROTTLE][ON]}} {
+        #RETURN {$Command[THROTTLE][ON]};
+    };
+    #RETURN {$Config[THROTTLE_ADAPTIVE]};
+};
+
+#NOP {_command_throttle_step {+1|-1} {why}: move T one second within [T_FAST, T_CAP] when adaptive; one Info per move.};
+#NOP {A close at the cap still restarts the relax wait.};
+#ALIAS {_command_throttle_step} {
+    #IF {@CommandThrottleAdaptive{} != 1} {
+        #RETURN;
+    };
+    #VARIABLE {Command[THROTTLE][AT]} {@Epoch{}};
+    #LOCAL {t} {@Math{$Command[THROTTLE][T] + %1}};
+    #IF {$t > $Config[THROTTLE_T_CAP]} {
+        #LOCAL {t} {$Config[THROTTLE_T_CAP]};
+    };
+    #IF {$t < $Config[THROTTLE_T_FAST]} {
+        #LOCAL {t} {$Config[THROTTLE_T_FAST]};
+    };
+    #IF {$t == $Command[THROTTLE][T]} {
+        #RETURN;
+    };
+    Info {[throttle] bucket window $Command[THROTTLE][T] -> $t s (%2)};
+    #VARIABLE {Command[THROTTLE][T]} {$t};
+};
+
+#NOP {_command_throttle_relax: called by the drain while adaptive and above the floor; one step down per RELAX s.};
+#ALIAS {_command_throttle_relax} {
+    #IF {!&{Command[THROTTLE][AT]}} {
+        #VARIABLE {Command[THROTTLE][AT]} {@Epoch{}};
+        #RETURN;
+    };
+    #IF {@Epoch{} - $Command[THROTTLE][AT] < $Config[THROTTLE_RELAX]} {
+        #RETURN;
+    };
+    _command_throttle_step {-1} {relax};
+};
+
+#ALIAS {command_throttle_adaptive} {
+    #IF {"%1" != "0" && "%1" != "1"} {
+        Info {[throttle] adaptive @CommandThrottleAdaptive{}, bucket window $Command[THROTTLE][T] s (fast $Config[THROTTLE_T_FAST], cap $Config[THROTTLE_T_CAP], relax $Config[THROTTLE_RELAX] s)};
+        #RETURN;
+    };
+    #VARIABLE {Command[THROTTLE][ON]} {%1};
+    #VARIABLE {Command[THROTTLE][AT]} {@Epoch{}};
+    #LOCAL {t} {$Config[THROTTLE_T_CAP]};
+    #IF {%1 == 1} {
+        #LOCAL {t} {$Config[THROTTLE_T_FAST]};
+    };
+    Info {[throttle] adaptive %1: bucket window $Command[THROTTLE][T] -> $t s};
+    #VARIABLE {Command[THROTTLE][T]} {$t};
+};
+
+#NOP {_command_drain_arm (task 12-11-task-zero-idle R3): no 0.1 s drain ticker. The drain runs from #DELAY {ce_drain_wake}};
+#NOP {(class command_engine_rt) at the first of: now, when a queued entry fits the bucket with the gate open (CE: the next};
+#NOP {pulse, as the ticker's next tick did); else when the oldest history entry leaves (its epoch + T + 1: the bucket gains};
+#NOP {room, SIZE is rewritten, and the run that empties it is the keepalive's EMPTY); when the ledger's quiet resync is due};
+#NOP {(LEDGER T + QUIET_MS). Nothing pending: no wake. CommandWake[AT] holds the armed time (micro epoch, 0 = now); the same};
+#NOP {time is not re-armed. Armed by CE, Cmd, a ledger push into an empty ledger, the gate's reopen / reset and every run;};
+#NOP {not inside a run (Command[DRAINING]): the run arms when it returns. CommandWake[OFF] 1 (unit tests) arms nothing.};
+#ALIAS {_command_drain_arm} {
+    #IF {"$Command[DRAINING]" == "1"} {
+        #RETURN;
+    };
+    #LOCAL {at} {};
+    #IF {&Command[COMMAND][QUEUE][1] && @CommandGateOpen{} && $Command[HISTORY][SIZE] + 1 < $Command[THROTTLE][MAX]} {
+        #LOCAL {at} {0};
+    };
+    #ELSEIF {&Command[HISTORY][QUEUE][1]} {
+        #NOP {+0.06 s: the leave compares @Epoch, which lags @MicroEpoch by up to 0.05 s (pkg_task.tin _task_arm).};
+        #LOCAL {at} {@Math{($Command[HISTORY][QUEUE][1][epoch] + $Command[THROTTLE][T] + 1) * 1000000 + 60000}};
+    };
+    #IF {"$at" != "0" && $Command[LEDGER][N] > 0} {
+        #LOCAL {l} {@Math{($Command[LEDGER][T] + $Command[LEDGER][QUIET_MS] + 1) * 1000}};
+        #IF {"$at" == "" || $l < $at} {
+            #LOCAL {at} {$l};
+        };
+    };
+    #IF {"$at" != "" && "$at" != "0"} {
+        #FORMAT {at} {%d} {$at};
+    };
+    #IF {"$at" === "$CommandWake[AT]"} {
+        #RETURN;
+    };
+    #VARIABLE {CommandWake[AT]} {$at};
+    #LINE QUIET {#UNDELAY {ce_drain_wake}};
+    #IF {"$at" == "" || "$CommandWake[OFF]" == "1"} {
+        #RETURN;
+    };
+    #NOP {At least one pulse (0.01 s) by default: a 0 s delay armed while delays run fires again in the same pulse.};
+    #NOP {Low-latency hosts (TTV3_LOW_LATENCY=1) may lower Config[CE_DRAIN_MIN_DELAY] (e.g. 0.001) in config_local.tin.};
+    #LOCAL {min_d} {0.01};
+    #IF {&{Config[CE_DRAIN_MIN_DELAY]} && "$Config[CE_DRAIN_MIN_DELAY]" != ""} {
+        #IF {$Config[CE_DRAIN_MIN_DELAY] > 0 && $Config[CE_DRAIN_MIN_DELAY] < 0.01} {
+            #LOCAL {min_d} {$Config[CE_DRAIN_MIN_DELAY]};
+        };
+    };
+    #LOCAL {d} {$min_d};
+    #IF {"$at" != "0"} {
+        #MATH {d} {($at - @MicroEpoch{}) / 1000000.0};
+        #IF {$d < $min_d} {
+            #LOCAL {d} {$min_d};
+        };
+    };
+    #CLASS {command_engine_rt} {ASSIGN} {#DELAY {ce_drain_wake} {_command_drain_wake} {$d}};
+};
+
+#ALIAS {_command_drain_wake} {
+    #VARIABLE {CommandWake[AT]} {};
+    _command_engine_drain;
+};
+
+#NOP {Close on the first throttle line; later throttle lines (late replies to earlier commands) change nothing.};
+#NOP {Events[SYSTEM][THROTTLE_CLOSED] {CLOSES}{n}{SIZE}{n}{OWNERS}{{1}{T12}{2}{W7}} (task 10-23-fh-fault-tolerance E8): what};
+#NOP {the clear dropped, the distinct owner tags of the queued entries (T<gen> a task, W<walk> a walk; unowned '-' left};
+#NOP {out). Written after the clear; each owner reads only its own tag at THROTTLE_REOPENED and re-drives itself.};
+#ALIAS {_command_gate_close} {
+    #IF {$Command[GATE][CLOSED]} {
+        #RETURN;
+    };
+    #VARIABLE {Command[GATE][CLOSED]} {1};
+    #MATH {Command[GATE][CLOSES]} {$Command[GATE][CLOSES] + 1};
+    #VARIABLE {Command[GATE][SINCE]} {@Epoch{}};
+    #VARIABLE {Command[GATE][WARNED]} {0};
+    _command_throttle_step {1} {close};
+    #LOCAL {size} {$Command[COMMAND][SIZE]};
+    #LOCAL {owners} {};
+    #LOCAL {seen} {|};
+    #LOCAL {n} {0};
+    #FOREACH {$Command[COMMAND][OWNER][%*]} {_ce_own} {
+        #IF {"$_ce_own" != "" && "$_ce_own" !== "-" && "$seen" != "%*|$_ce_own|%*"} {
+            #MATH {n} {$n + 1};
+            #LOCAL {owners} {${owners}{$n}{$_ce_own}};
+            #LOCAL {seen} {$seen$_ce_own|};
+        };
+    };
+    #UNVARIABLE {_ce_own};
+    command_clear_queue;
+    #VARIABLE {Events[SYSTEM][THROTTLE_CLOSED]} {{CLOSES}{$Command[GATE][CLOSES]}{SIZE}{$size}{OWNERS}{$owners}};
+    #DELAY {command_gate_probe} {
+        _command_gate_probe;
+    } {$Command[GATE][PROBE_T]};
+    Warn {[throttle] server throttle: CE queue cleared, sends paused, probing with $GamePort[BUSY_PROBE] every $Command[GATE][PROBE_T] s};
+};
+
+#NOP {Probe while closed: re-arm first, then send the busy probe past the gate. Never gives up while connected};
+#NOP {(a fainted character gets no answer); one Warn once the pause reaches WARN_T. An unset GamePort[BUSY_PROBE] (core/core.tin};
+#NOP {reports it at load) sends nothing: the gate then stays closed until the session ends.};
+#ALIAS {_command_gate_probe} {
+    #IF {!$Command[GATE][CLOSED]} {
+        #RETURN;
+    };
+    #LINE QUIET {#UNDELAY {command_gate_probe}};
+    #DELAY {command_gate_probe} {
+        _command_gate_probe;
+    } {$Command[GATE][PROBE_T]};
+
+    #LOCAL waited {0};
+    #MATH waited {@Epoch{} - $Command[GATE][SINCE]};
+    #IF {$waited >= $Command[GATE][WARN_T] && !$Command[GATE][WARNED]} {
+        #VARIABLE {Command[GATE][WARNED]} {1};
+        Warn {[throttle] server still throttling after $waited s, probing on};
+    };
+
+    #IF {&{GamePort[BUSY_PROBE]} == 0 || "$GamePort[BUSY_PROBE]" == ""} {
+        #RETURN;
+    };
+    #VARIABLE {Command[GATE][PROBING]} {1};
+    Cmd {$GamePort[BUSY_PROBE]};
+    #VARIABLE {Command[GATE][PROBING]} {0};
+};
+
+#NOP {Reopen: the server answered a command, so the throttle is over and its bucket restarts from 0.};
+#ALIAS {_command_gate_open} {
+    #IF {!$Command[GATE][CLOSED]} {
+        #RETURN;
+    };
+    #LOCAL paused {0};
+    #MATH paused {@Epoch{} - $Command[GATE][SINCE]};
+    _command_gate_reset;
+    _cmd_ledger_resync {reopen} {1};
+    #VARIABLE {Command[HISTORY]} {
+        {QUEUE} {}
+        {SIZE} {0}
+    };
+    Info {[throttle] server accepts commands again after $paused s, command bucket restarts from 0};
+    #VARIABLE {Events[SYSTEM][THROTTLE_REOPENED]} {1};
+    _command_drain_arm;
+};
+
+#NOP {Force the gate open without the reopen side effects (connect / disconnect).};
+#ALIAS {_command_gate_reset} {
+    #VARIABLE {Command[GATE][CLOSED]} {0};
+    #VARIABLE {Command[GATE][PROBING]} {0};
+    #LINE QUIET {#UNDELAY {command_gate_probe}};
+    _command_drain_arm;
+};
+
+#NOP {hook-leaf Events[SYSTEM][THROTTLE] Hooks[SYSTEM][THROTTLE][command_engine] 20};
+#EVENT {VARIABLE UPDATED Hooks[SYSTEM][THROTTLE][command_engine]} {
+    _cmd_ledger_note {THROTTLE} {};
+    _command_gate_close;
+};
+
+#NOP {Every probe answer comes here (pkg/event_bus/); while the gate is open this must stay a no-op (time-critical tasks).};
+#NOP {hook-leaf Events[SYSTEM][THROTTLE_PROBE_ANSWER] Hooks[SYSTEM][THROTTLE_PROBE_ANSWER][command_engine] 10};
+#EVENT {VARIABLE UPDATED Hooks[SYSTEM][THROTTLE_PROBE_ANSWER][command_engine]} {
+    _command_gate_open;
+};
+
+#NOP {hook-leaf Events[SESSION][CONNECTED] Hooks[SESSION][CONNECTED][command_engine] 60};
+#EVENT {VARIABLE UPDATED Hooks[SESSION][CONNECTED][command_engine]} {
+    _command_gate_reset;
+    _cmd_ledger_off {connect};
+};
+
+#NOP {hook-leaf Events[SESSION][DISCONNECTED] Hooks[SESSION][DISCONNECTED][command_engine] 50};
+#EVENT {VARIABLE UPDATED Hooks[SESSION][DISCONNECTED][command_engine]} {
+    _command_gate_reset;
+    _cmd_ledger_off {disconnect};
+};
+
+#NOP {hook-leaf Events[SESSION][LOGIN_COMPLETE] Hooks[SESSION][LOGIN_COMPLETE][command_ledger] 5 -- the lowest order: the ledger arms before any LOGIN_COMPLETE leaf sends, so the login prompt closes the login entry and not a sent line (the adapter leaf that sends first declares after:command_ledger)};
+#EVENT {VARIABLE UPDATED Hooks[SESSION][LOGIN_COMPLETE][command_ledger]} {
+    _cmd_ledger_arm;
+};

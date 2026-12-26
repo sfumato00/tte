@@ -1,0 +1,45 @@
+#NOP mortem module
+
+#ALIAS {_mortem_record} {
+    #LOCAL now {@Epoch{}};
+    #LOCAL threat_at {0};
+    #LOCAL threat_from {};
+    #LOCAL threat_raw {};
+    #LOCAL expected_cause {};
+    #LOCAL expected_context {};
+    #LOCAL expected_expires {0};
+
+    #IF {&{Incident[Threat][AT]}} {#LOCAL threat_at {$Incident[Threat][AT]};};
+    #IF {&{Incident[Threat][FROM]}} {#LOCAL threat_from {$Incident[Threat][FROM]};};
+    #IF {&{Incident[Threat][RAW]}} {#LOCAL threat_raw {$Incident[Threat][RAW]};};
+    #IF {&{Incident[ExpectedDeath][CAUSE]}} {#LOCAL expected_cause {$Incident[ExpectedDeath][CAUSE]};};
+    #IF {&{Incident[ExpectedDeath][CONTEXT]}} {#LOCAL expected_context {$Incident[ExpectedDeath][CONTEXT]};};
+    #IF {&{Incident[ExpectedDeath][EXPIRES_AT]}} {#LOCAL expected_expires {$Incident[ExpectedDeath][EXPIRES_AT]};};
+
+    #IF {$threat_at > 0 && $now >= $threat_at && $now - $threat_at <= $Incident[PK_WINDOW]} {
+        IncidentRecord {pk_death} {death after player kill attempt} {attacker=$threat_from raw=$threat_raw};
+        #NOP {The fault package counts pk deaths apart (task 10-29-fault-pk-death-no-repeat-halt); unloaded: nothing to tell.};
+        #IF {&{Fault}} {
+            fault_note_pk_death {$threat_from};
+        };
+    } {
+        #LOCAL expected_ok {0};
+        #IF {"$expected_cause" == "{^planned_[A-Za-z0-9_]+$}" && $expected_expires >= $now} {
+            #IF {&{Incident[Policy][$expected_cause][CAPTURE]} > 0} {
+                #LOCAL expected_ok {1};
+            };
+        };
+        #IF {$expected_ok} {
+            IncidentRecord {$expected_cause} {expected planned death} {$expected_context};
+        } {
+            IncidentRecord {unexpected_death} {unexpected character death} {};
+        };
+    };
+
+    #UNVARIABLE {Incident[Threat]};
+    #UNVARIABLE {Incident[ExpectedDeath]};
+};
+
+#EVENT {VARIABLE UPDATED Hooks[state_updated][dead][mortem]} {
+    _mortem_record;
+} {1};

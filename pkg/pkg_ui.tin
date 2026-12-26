@@ -1,0 +1,664 @@
+#NOP {UI engine (task 12-02-ui-hud-engine, design: .trellis/tasks/12-02-session-ui-redesign/design.md). The display};
+#NOP {channel: status regions reserved with #SPLIT and drawn with a row-addressed #ECHO, never log lines. Opt-in:};
+#NOP {Config[UI] 1 (state.conf TTV3_UI=1, read by core/core.tin) or ui_on. Off, nothing here is defined beyond the};
+#NOP {aliases and the inert hook leaves: no #SPLIT change, no ticker, no screen event.};
+#NOP {};
+#NOP {Hold safety (research/feasibility.md of the parent task). Any scroll-region output flushes a held PACKET PATCH};
+#NOP {tail (tt++ 2.02.61 src/show.c:658, tintin_puts3). A row-addressed #ECHO {{text}{row}} goes through split_show};
+#NOP {(src/split.c:264-365): print_stdout only, no trigger, no #LOG, no buffer, no flush; for a background session it};
+#NOP {returns without output. #SHOWME {text} {row} is not used: it runs the text through the triggers first. #SPLIT};
+#NOP {re-issued draws its default fill with absolute #DRAW (src/screen.c:477-536), also print_stdout.};
+#NOP {};
+#NOP {Layout (task 12-02-ui-hud-panels, its design.md): one HUD row per section from row 1 (hud1 and hud2 from the};
+#NOP {game port UiPort, the task line always), the full tier adds UiConf[ALERT_ROWS] alert rows, then the top divider};
+#NOP {(the bottom edge of tt++'s default box fill of the top region); the status bar on the row above the input.};
+#NOP {Every section is rebuilt from state on the 1 s tick and only a changed row is drawn (Ui[DRAWN]); no hook leaves.};
+#NOP {};
+#NOP {Terminal state (task 12-07-ui-hud-overwrite, its research/findings.md). A row is never wider than the screen};
+#NOP {(UiFit): a wider one wraps onto the next row, which stays wrong while its own text is unchanged. tt++ cannot see};
+#NOP {the terminal: a scroll region or alternate screen reset behind it is found by the pane check (_ui_pane_check, a};
+#NOP {tmux query every UiConf[CHECK_EVERY] ticks) and repaired with a re-split.};
+
+#VARIABLE {UiConf} {
+    {MID_MIN_ROWS}{20}
+    {MID_MIN_COLS}{80}
+    {FULL_MIN_ROWS}{30}
+    {FULL_MIN_COLS}{140}
+    {ALERT_ROWS}{3}
+    {ALERT_CAP}{50}
+    {BOT}{1}
+    {CHECK_EVERY}{10}
+};
+state_init {Ui} {
+    {ON}{0}
+    {TIER}{-1}
+    {ROWS}{0}
+    {COLS}{0}
+    {SPLITS}{0}
+    {RESIZES}{0}
+    {DRAWS}{0}
+    {DRAWS_WHILE_HELD}{0}
+    {SPLITS_WHILE_HELD}{0}
+    {LINK}{up}
+    {DRAWN}{}
+    {SEC}{}
+    {ROW}{}
+    {TOP}{0}
+    {ALERTS}{}
+    {ALERT_N}{0}
+    {TASK_KEY}{}
+    {TASK_SINCE}{0}
+    {TASK_C}{}
+    {ROWS_KEY}{}
+    {CHECK_N}{0}
+    {SUSPECT}{0}
+    {REPAIRS}{0}
+    {PANE}{}
+    {REPAIRED}{}
+    {STUCK}{}
+};
+
+#NOP {UiPort: the game port for the HUD rows above the task line, set by the overlay after this file loads:};
+#NOP {UiPort[HUD1] / UiPort[HUD2] name an alias that sets Ui[SEC][hud1] / Ui[SEC][hud2] to one row of text (tt++ colour};
+#NOP {codes allowed) from state; it must not print, send or write game state. Unset: no such row (the generic HUD).};
+#IF {&{UiPort} == 0} {
+    #VARIABLE {UiPort} {};
+};
+
+#NOP {UiHighlight: the game port for scroll-region colours (task 12-02-ui-scroll-highlight), set by the overlay: rows};
+#NOP {{n}{{kind}{name}{colour}{<aBC>}{re}{regex}}, one per colour, tried in key order on the plain text of a server};
+#NOP {line; the first match colours it (pkg/event_bus/event_bus.tin, CATCH PROCESSED LINE, while Config[UI] is 1).};
+#NOP {Unset: no line is coloured.};
+#IF {&{UiHighlight} == 0} {
+    #VARIABLE {UiHighlight} {};
+};
+
+#NOP {@UiHighlightColour{plain}: the colour of the first UiHighlight row whose regex matches the line, or empty. One};
+#NOP {#REGEXP per row at most. #VARIABLE in the #REGEXP body: a #LOCAL there would stay in that body (runtime.md).};
+#FUNCTION {UiHighlightColour} {
+    #LOCAL line {%1};
+    #LOCAL col {};
+    #LOCAL k {};
+    #FOREACH {*UiHighlight[%*]} {k} {
+        #IF {"$col" === ""} {
+            #REGEXP {$line} {$UiHighlight[$k][re]} {
+                #VARIABLE {col} {$UiHighlight[$k][colour]};
+            };
+        };
+    };
+    #RETURN {$col};
+};
+
+#NOP {@UiTier{rows;cols}: 0 too small (today's screen), 1 middle, 2 full (room for the side bar).};
+#FUNCTION {UiTier} {
+    #IF {%1 >= $UiConf[FULL_MIN_ROWS] && %2 >= $UiConf[FULL_MIN_COLS]} {
+        #RETURN {2};
+    };
+    #IF {%1 >= $UiConf[MID_MIN_ROWS] && %2 >= $UiConf[MID_MIN_COLS]} {
+        #RETURN {1};
+    };
+    #RETURN {0};
+};
+
+#NOP {@UiFit{text;width}: text padded with spaces or cut to exactly width display cells (tt++ counts a CJK character as};
+#NOP {2; colour codes count 0). A wide character that starts at the last cell does not fit: tt++ 2.02.61 #FORMAT};
+#NOP {%-W.Ws keeps it (W+1 cells; src/variable.c string_str_raw_len checks the limit before taking a character), so a};
+#NOP {result wider than W is cut again at W-1, where that character starts, and padded with one space.};
+#FUNCTION {UiFit} {
+    #LOCAL w {%2};
+    #IF {$w < 1} {
+        #RETURN {};
+    };
+    #LOCAL out {};
+    #LOCAL n {0};
+    #FORMAT {out} {%-${w}.${w}s} {%1};
+    #FORMAT {n} {%L} {$out};
+    #IF {$n > $w} {
+        #MATH {w} {$w - 1};
+        #IF {$w < 1} {
+            #VARIABLE {out} {};
+        };
+        #ELSE {
+            #FORMAT {out} {%-${w}.${w}s} {%1};
+        };
+        #VARIABLE {out} {$out };
+    };
+    #RETURN {$out};
+};
+
+#NOP {@_UiActive{}: 1 when the session running this is the one on screen.};
+#FUNCTION {_UiActive} {
+    #LINE QUIET {#INFO {SESSION} {SAVE}};
+    #RETURN {$info[SESSION][ACTIVE]};
+};
+
+#NOP {_ui_put ROW COLOUR TEXT: the one drawing primitive. Draws TEXT, padded to the full width, on screen ROW (negative};
+#NOP {counts from the bottom, -2 = the row above the input) in COLOUR (a tt++ colour code). No-op unless the UI is on,};
+#NOP {the tier is at least 1 and this session is on screen. Ui[DRAWN][ROW] caches what is on screen: an unchanged row};
+#NOP {is not drawn again (Ui[DRAWN][r<ROW>]).};
+#ALIAS {_ui_put} {
+    #IF {"$Ui[ON]" != "1" || $Ui[TIER] < 1} {
+        #RETURN;
+    };
+    #IF {"@_UiActive{}" != "1"} {
+        #RETURN;
+    };
+    #VARIABLE {Ui[SEC][put]} {%3};
+    #LOCAL done {@_UiPutRow{%1;%2;put}};
+};
+
+#NOP {@_UiPutRow{ROW;COLOUR;SECTION}: _ui_put after its checks, for the text Ui[SEC][SECTION]; returns nothing. The one};
+#NOP {row draw of _ui_put and of the tick (_ui_draw, which makes the checks once per tick). A function, not an alias: an};
+#NOP {alias call costs as much as a dozen built-in commands (task 12-10-ui-tick-cost). Ui[DRAWN][k<ROW>] keeps the input};
+#NOP {(COLS|COLOUR|TEXT) of the cached line, so the tick skips an unchanged row without fitting it again; both keys live in};
+#NOP {Ui[DRAWN], so every drop of the cache drops them together. The cache key is r<ROW>: a bare negative key is an index};
+#NOP {from the end of the table (Ui[DRAWN][-2] would be the second-to-last drawn row).};
+#FUNCTION {_UiPutRow} {
+    #LOCAL line {%2@UiFit{{$Ui[SEC][%3]};$Ui[COLS]}};
+    #VARIABLE {Ui[DRAWN][k%1]} {$Ui[COLS]|%2$Ui[SEC][%3]};
+    #IF {&{Ui[DRAWN][r%1]} && "$Ui[DRAWN][r%1]" === "$line"} {
+        #RETURN {};
+    };
+    #VARIABLE {Ui[DRAWN][r%1]} {$line};
+    #MATH {Ui[DRAWS]} {$Ui[DRAWS] + 1};
+    #IF {&{_PrintHold[HELD]} && "$_PrintHold[HELD]" == "1"} {
+        #MATH {Ui[DRAWS_WHILE_HELD]} {$Ui[DRAWS_WHILE_HELD] + 1};
+    };
+    #ECHO {{%s}{%1}} {$line<099>};
+    #RETURN {};
+};
+
+#NOP {@UiStatusText{[saved]}: the status bar (panel e). Generic: session state, command window, queue, clock. saved: the};
+#NOP {caller has just run #INFO {SESSION} {SAVE} in this session (_ui_draw, through @_UiActive), so it is not run again.};
+#FUNCTION {UiStatusText} {
+    #LOCAL who {};
+    #IF {&{Profile[username]} && "$Profile[username]" != ""} {
+        #LOCAL who {$Profile[username] │ };
+    };
+    #IF {"%1" != "saved"} {
+        #LINE QUIET {#INFO {SESSION} {SAVE}};
+    };
+    #LOCAL conn {未连接};
+    #IF {"$info[SESSION][NAME]" != "gts"} {
+        #LOCAL conn {连接中};
+        #IF {"$Ui[LINK]" == "down"} {
+            #LOCAL conn {断线};
+        };
+        #ELSEIF {&{Session[READY]} && "$Session[READY]" == "1"} {
+            #LOCAL conn {在线};
+        };
+    };
+    #LOCAL sent {0};
+    #IF {&{Command[HISTORY][SIZE]}} {
+        #LOCAL sent {$Command[HISTORY][SIZE]};
+    };
+    #LOCAL max {?};
+    #IF {&{Command[THROTTLE][MAX]}} {
+        #LOCAL max {$Command[THROTTLE][MAX]};
+    };
+    #LOCAL queued {0};
+    #IF {&{Command[COMMAND][QUEUE][]}} {
+        #LOCAL queued {&{Command[COMMAND][QUEUE][]}};
+    };
+    #LOCAL clock {};
+    #FORMAT {clock} {%t} {{%H:%M:%S}{@Epoch{}}};
+    #LOCAL alert {};
+    #IF {$Ui[TIER] == 1 && $Ui[ALERT_N] > 0} {
+        #LOCAL alert { │ 告警 $Ui[ALERT_N] @UiAlertText{1}};
+    };
+    #RETURN { $who$conn │ 指令 $sent/$max │ 队列 $queued │ $clock$alert};
+};
+
+#NOP {@UiClockSpan{seconds}: m:ss below an hour, h:mm:ss from one hour.};
+#FUNCTION {UiClockSpan} {
+    #LOCAL t {0};
+    #MATH {t} {%1};
+    #IF {$t < 0} {
+        #LOCAL t {0};
+    };
+    #LOCAL m {0};
+    #LOCAL sec {0};
+    #MATH {sec} {$t % 60};
+    #IF {$t < 3600} {
+        #MATH {m} {$t / 60};
+        #FORMAT {t} {%%02d:%%02d} {$m} {$sec};
+        #RETURN {$t};
+    };
+    #LOCAL h {0};
+    #MATH {h} {$t / 3600};
+    #MATH {m} {($t % 3600) / 60};
+    #FORMAT {t} {%d:%%02d:%%02d} {$h} {$m} {$sec};
+    #RETURN {$t};
+};
+
+#NOP {@UiTaskText{}: panel b, plan › mission › task, the task state and the time since the task started. Reads state};
+#NOP {only; the text before the time is kept in Ui[TASK_C] under a key of everything it reads, so a steady tick only};
+#NOP {formats the time (task 12-10-ui-tick-cost).};
+#FUNCTION {UiTaskText} {
+    #LOCAL key {$Plan[NAME]|$Mission[NAME]|$Task[RUNNING]|$Task[NAME]|$Task[STATE]};
+    #IF {"$key" !== "$Ui[TASK_C][key]"} {
+        #LOCAL base {@_UiTaskBase{}};
+        #VARIABLE {Ui[TASK_C]} {{key}{$key}{base}{$base}{run}{$_ui_task_run}};
+        #UNVARIABLE {_ui_task_run};
+    };
+    #IF {$Ui[TASK_C][run]} {
+        #RETURN {$Ui[TASK_C][base] @UiClockSpan{@Epoch{} - $Ui[TASK_SINCE]}};
+    };
+    #RETURN {$Ui[TASK_C][base]};
+};
+
+#NOP {@_UiTaskBase{}: @UiTaskText without the time; _ui_task_run 1 when a task runs (the time follows).};
+#FUNCTION {_UiTaskBase} {
+    #VARIABLE {_ui_task_run} {0};
+    #LOCAL parts {};
+    #IF {&{Plan[NAME]} && "$Plan[NAME]" !== ""} {
+        #LIST {parts} {ADD} {{plan $Plan[NAME]}};
+    };
+    #IF {&{Mission[NAME]} && "$Mission[NAME]" !== ""} {
+        #LIST {parts} {ADD} {{mission $Mission[NAME]}};
+    };
+    #LOCAL running {0};
+    #IF {&{Task[RUNNING]} && "$Task[RUNNING]" == "1" && &{Task[NAME]} && "$Task[NAME]" !== ""} {
+        #LOCAL running {1};
+        #LIST {parts} {ADD} {{task $Task[NAME]}};
+    };
+    #IF {&{parts[]} == 0} {
+        #RETURN { 任务 空闲};
+    };
+    #LOCAL text {};
+    #NOP {Loop variables declared #LOCAL: #FOREACH writes a local of that name, else a global (every tick).};
+    #LOCAL p {};
+    #FOREACH {$parts[%*]} {p} {
+        #IF {"$text" === ""} {
+            #LOCAL text {$p};
+        };
+        #ELSE {
+            #LOCAL text {$text › $p};
+        };
+    };
+    #IF {$running} {
+        #LOCAL state {$Task[STATE]};
+        #LOCAL k {};
+        #FOREACH {*TASK_STATES[%*]} {k} {
+            #IF {"$TASK_STATES[$k]" === "$Task[STATE]"} {
+                #LOCAL state {$k};
+            };
+        };
+        #LOCAL text {$text $state};
+        #VARIABLE {_ui_task_run} {1};
+    };
+    #RETURN { 任务 $text};
+};
+
+#NOP {_ui_task_stamp: the task line's start time. A new task (NAME or RUNNING changed) restarts it; a state change};
+#NOP {does not: a running task cycles SETUP, TRAVEL and RUN on every room (pkg/pkg_task.tin).};
+#ALIAS {_ui_task_stamp} {
+    #LOCAL key {$Task[NAME]|$Task[RUNNING]};
+    #IF {"$key" !== "$Ui[TASK_KEY]"} {
+        #VARIABLE {Ui[TASK_KEY]} {$key};
+        #VARIABLE {Ui[TASK_SINCE]} {@Epoch{}};
+    };
+};
+
+#NOP {@UiAlertText{n}: the n-th newest alert (pkg/pkg_print.tin Warn / Error store their formatted line in Ui[ALERTS])};
+#NOP {without its date, in the line's own level colour. The characters tt++ substitutes ($ @ % & \) are drawn full width:};
+#NOP {the text is raw message text and passes through further alias and #FORMAT arguments on its way to the screen.};
+#NOP {Ui[ALERT_C][n] keeps the last text of row n under the %H hash of its ring line: a steady tick (status bar, alert};
+#NOP {rows) hashes instead of replacing (task 12-10-ui-tick-cost).};
+#FUNCTION {UiAlertText} {
+    #IF {&{Ui[ALERTS][%1]} == 0} {
+        #RETURN {};
+    };
+    #LOCAL h {};
+    #FORMAT {h} {%H} {$Ui[ALERTS][%1]};
+    #IF {"$h" === "$Ui[ALERT_C][%1][h]"} {
+        #RETURN {$Ui[ALERT_C][%1][t]};
+    };
+    #LOCAL line {$Ui[ALERTS][%1]};
+    #NOP {\A: one replacement (a ^ pattern matches again after each one, runtime.md). The backslash goes first, so the};
+    #NOP {escapes below are not doubled; $ and % are pattern characters and need the backslash.};
+    #REPLACE {line} {\A%d-%d-%d } {};
+    #REPLACE {line} {\\} {＼};
+    #REPLACE {line} {\$} {＄};
+    #REPLACE {line} {\%} {％};
+    #REPLACE {line} {@} {＠};
+    #REPLACE {line} {&} {＆};
+    #VARIABLE {Ui[ALERT_C][%1][h]} {$h};
+    #VARIABLE {Ui[ALERT_C][%1][t]} {$line};
+    #RETURN {$line};
+};
+
+#NOP {_ui_draw_status: build the status bar and draw it on the row above the input (_ui_put). Outside the tick: the};
+#NOP {DISCONNECTED leaf; the tick draws it with the HUD (_ui_draw all).};
+#ALIAS {_ui_draw_status} {
+    #VARIABLE {Ui[SEC][status]} {@UiStatusText{}};
+    _ui_put {-2} {<074>} {$Ui[SEC][status]};
+};
+
+#NOP {_ui_draw hud|all: build every HUD section from state (tier >= 1), with all also the status bar, and draw the rows};
+#NOP {Ui[ROW] gives in row order (the status bar last). The builders only read state, so building all before drawing};
+#NOP {draws the same rows as building each before its draw. One alias for the tick, the checks of _ui_put once (one};
+#NOP {#INFO SESSION, shared with @UiStatusText), and a row still in the drawn cache with the same input (Ui[DRAWN][k<ROW>],};
+#NOP {@_UiPutRow) skipped before it is fitted: an alias call or a fit per row was most of the tick (task 12-10-ui-tick-cost).};
+#ALIAS {_ui_draw} {
+    #LOCAL act {@_UiActive{}};
+    #LOCAL secs {};
+    #IF {$Ui[TIER] >= 1} {
+        #IF {&{Ui[ROW][hud1]} && &{UiPort[HUD1]}} {
+            $UiPort[HUD1];
+            #LIST {secs} {ADD} {hud1};
+        };
+        #IF {&{Ui[ROW][hud2]} && &{UiPort[HUD2]}} {
+            $UiPort[HUD2];
+            #LIST {secs} {ADD} {hud2};
+        };
+        #IF {"$Task[NAME]|$Task[RUNNING]" !== "$Ui[TASK_KEY]"} {
+            _ui_task_stamp;
+        };
+        #VARIABLE {Ui[SEC][task]} {@UiTaskText{}};
+        #LIST {secs} {ADD} {task};
+        #IF {$Ui[TIER] == 2} {
+            #LOOP {1} {$UiConf[ALERT_ROWS]} {_ui_i} {
+                #VARIABLE {Ui[SEC][alert$_ui_i]} {@UiAlertText{$_ui_i}};
+                #LIST {secs} {ADD} {alert$_ui_i};
+            };
+            #UNVARIABLE {_ui_i};
+        };
+    };
+    #IF {"%1" == "all"} {
+        #VARIABLE {Ui[SEC][status]} {@UiStatusText{saved}};
+        #LIST {secs} {ADD} {status};
+    };
+    #IF {"$Ui[ON]" != "1" || $Ui[TIER] < 1 || "$act" != "1"} {
+        #RETURN;
+    };
+    #NOP {Loop variables declared #LOCAL: #FOREACH writes a local of that name, else a global (every tick).};
+    #LOCAL s {};
+    #LOCAL r {};
+    #LOCAL c {};
+    #LOCAL done {};
+    #FOREACH {$secs[%*]} {s} {
+        #IF {"$s" === "status"} {
+            #LOCAL r {-2};
+            #LOCAL c {<074>};
+        };
+        #ELSE {
+            #LOCAL r {$Ui[ROW][$s]};
+            #LOCAL c {<099>};
+        };
+        #IF {&{Ui[DRAWN][r$r]} && "$Ui[DRAWN][k$r]" === "$Ui[COLS]|$c$Ui[SEC][$s]"} {
+            #NOP {unchanged and still on screen};
+        };
+        #ELSE {
+            #LOCAL done {@_UiPutRow{$r;$c;$s}};
+        };
+    };
+};
+
+#NOP {_ui_rows TIER: the HUD rows from row 1 (Ui[ROW][hud1|hud2|task|alert<n>]) and Ui[TOP], the rows above the};
+#NOP {scroll region (the last one is the divider).};
+#ALIAS {_ui_rows} {
+    #VARIABLE {Ui[ROW]} {};
+    #LOCAL n {0};
+    #IF {&{UiPort[HUD1]}} {
+        #MATH {n} {$n + 1};
+        #VARIABLE {Ui[ROW][hud1]} {$n};
+    };
+    #IF {&{UiPort[HUD2]}} {
+        #MATH {n} {$n + 1};
+        #VARIABLE {Ui[ROW][hud2]} {$n};
+    };
+    #MATH {n} {$n + 1};
+    #VARIABLE {Ui[ROW][task]} {$n};
+    #IF {%1 == 2} {
+        #LOOP {1} {$UiConf[ALERT_ROWS]} {_ui_i} {
+            #MATH {Ui[ROW][alert$_ui_i]} {$n + $_ui_i};
+        };
+        #UNVARIABLE {_ui_i};
+        #MATH {n} {$n + $UiConf[ALERT_ROWS]};
+    };
+    #MATH {Ui[TOP]} {$n + 1};
+};
+
+#NOP {_ui_layout ROWS COLS [repaint]: pick the tier for that size and re-split when the tier or the top rows changed (or};
+#NOP {on repaint). Tier 0 is today's #SPLIT. Every re-split drops the drawn-row cache: tt++ redraws the regions with its};
+#NOP {default fill. The rows are rebuilt only when what _ui_rows reads changed (Ui[ROWS_KEY]: tier, ports, alert rows) or on};
+#NOP {repaint: the same Ui[ROW] / Ui[TOP] without rebuilding them every tick (task 12-10-ui-tick-cost).};
+#ALIAS {_ui_layout} {
+    #VARIABLE {Ui[ROWS]} {%1};
+    #VARIABLE {Ui[COLS]} {%2};
+    #LOCAL tier {@UiTier{%1;%2}};
+    #LOCAL top {$Ui[TOP]};
+    #LOCAL key {$tier|&{UiPort[HUD1]}|&{UiPort[HUD2]}|$UiConf[ALERT_ROWS]};
+    #IF {"$key" !== "$Ui[ROWS_KEY]" || "%3" == "repaint"} {
+        _ui_rows {$tier};
+        #VARIABLE {Ui[ROWS_KEY]} {$key};
+    };
+    #IF {$tier == $Ui[TIER] && ($tier == 0 || $top == $Ui[TOP]) && "%3" != "repaint"} {
+        #RETURN;
+    };
+    #VARIABLE {Ui[TIER]} {$tier};
+    #VARIABLE {Ui[DRAWN]} {};
+    #MATH {Ui[SPLITS]} {$Ui[SPLITS] + 1};
+    #IF {&{_PrintHold[HELD]} && "$_PrintHold[HELD]" == "1"} {
+        #MATH {Ui[SPLITS_WHILE_HELD]} {$Ui[SPLITS_WHILE_HELD] + 1};
+    };
+    #IF {$tier == 0} {
+        #SPLIT;
+    };
+    #ELSE {
+        #SPLIT {$Ui[TOP]} {$UiConf[BOT]};
+    };
+};
+
+#NOP {_ui_refresh [repaint]: follow the screen size (Ui[ROWS] / Ui[COLS] from tt++), then rebuild every section and};
+#NOP {draw what changed (everything on repaint). Ticker body. An alias call costs as much as a dozen built-in commands};
+#NOP {(tt++ tries every alias pattern), so the steady tick makes few (task 12-10-ui-tick-cost): the size is read here, and};
+#NOP {_ui_layout runs only when something it reads changed since the last refresh ran it (Ui[LAYOUT_AT]: size, tier,};
+#NOP {ports, alert rows, tier thresholds) or on repaint; otherwise it would change nothing.};
+#ALIAS {_ui_refresh} {
+    #IF {"$Ui[ON]" != "1"} {
+        #RETURN;
+    };
+    #LOCAL r {0};
+    #LOCAL c {0};
+    #LINE QUIET {#SCREEN {GET} {ROWS} {r}};
+    #LINE QUIET {#SCREEN {GET} {COLS} {c}};
+    #VARIABLE {Ui[ROWS]} {$r};
+    #VARIABLE {Ui[COLS]} {$c};
+    #LOCAL at {$r|$c|$Ui[TIER]|&{UiPort[HUD1]}|&{UiPort[HUD2]}|$UiConf[ALERT_ROWS]|$UiConf[MID_MIN_ROWS]|$UiConf[MID_MIN_COLS]|$UiConf[FULL_MIN_ROWS]|$UiConf[FULL_MIN_COLS]};
+    #IF {"%1" == "repaint" || "$at" !== "$Ui[LAYOUT_AT]"} {
+        _ui_layout {$r} {$c} {%1};
+        #VARIABLE {Ui[LAYOUT_AT]} {$r|$c|$Ui[TIER]|&{UiPort[HUD1]}|&{UiPort[HUD2]}|$UiConf[ALERT_ROWS]|$UiConf[MID_MIN_ROWS]|$UiConf[MID_MIN_COLS]|$UiConf[FULL_MIN_ROWS]|$UiConf[FULL_MIN_COLS]};
+    };
+    #IF {"%1" == "repaint"} {
+        #VARIABLE {Ui[DRAWN]} {};
+    };
+    _ui_draw {all};
+};
+
+#NOP {@_UiPaneWant{}: what tmux reports for the current layout (tier >= 1): alternate screen on (tt++ enters it for a};
+#NOP {region not starting at row 1, src/vt102.c scroll_region), the scroll region's top and bottom row (0-based), the};
+#NOP {pane height and width.};
+#FUNCTION {_UiPaneWant} {
+    #LOCAL bot {0};
+    #MATH {bot} {$Ui[ROWS] - $UiConf[BOT] - 2};
+    #RETURN {1 $Ui[TOP] $bot $Ui[ROWS] $Ui[COLS]};
+};
+
+#NOP {_ui_pane_check: the ticker's terminal check, every UiConf[CHECK_EVERY] ticks (each tick while a mismatch is};
+#NOP {suspected), only while the UI is on, tier >= 1 and this session is on screen. Asks tmux about the pane tt++ runs};
+#NOP {in (no -t: tmux takes TMUX_PANE from the environment); outside tmux there is no answer and nothing happens.};
+#ALIAS {_ui_pane_check} {
+    #IF {"$Ui[ON]" != "1" || $Ui[TIER] < 1} {
+        #RETURN;
+    };
+    #IF {"$Ui[SUSPECT]" != "1"} {
+        #MATH {Ui[CHECK_N]} {$Ui[CHECK_N] + 1};
+        #IF {$Ui[CHECK_N] < $UiConf[CHECK_EVERY]} {
+            #RETURN;
+        };
+    };
+    #VARIABLE {Ui[CHECK_N]} {0};
+    #IF {"@_UiActive{}" != "1"} {
+        #VARIABLE {Ui[SUSPECT]} {0};
+        #RETURN;
+    };
+    #SCRIPT {_ui_pane_out} {tmux display -p '#{alternate_on} #{scroll_region_upper} #{scroll_region_lower} #{pane_height} #{pane_width}' 2>/dev/null};
+    #LOCAL got {};
+    #IF {&{_ui_pane_out[1]}} {
+        #VARIABLE {got} {$_ui_pane_out[1]};
+    };
+    #UNVARIABLE {_ui_pane_out};
+    _ui_pane_judge {$got};
+};
+
+#NOP {_ui_pane_judge OBSERVED: compare tmux's answer (alternate_on, region top, region bottom, height, width) with the};
+#NOP {layout. Not five numbers (no tmux): nothing. Another size: a resize in flight, its SCREEN RESIZE re-splits. A};
+#NOP {mismatch is suspected first and repaired only when the next tick still sees it (tmux reads the pty on its own};
+#NOP {time: a draw of this tick may not be parsed yet). The repair re-splits (alternate screen, region, tt++'s default};
+#NOP {fill) and draws every row, the same output as a tier change, and logs what the pane had (console and the event};
+#NOP {journal, kind ui_repair). One repair per state: the same answer again before the pane was ever right (a tmux with};
+#NOP {alternate-screen off, a server that keeps resetting the region) is not repaired again (a re-split sends NAWS to};
+#NOP {the server); one Warn and a ui_repair_stuck line say so. A right answer ends that.};
+#ALIAS {_ui_pane_judge} {
+    #LOCAL pane {%1};
+    #LOCAL size {};
+    #VARIABLE {Ui[PANE]} {$pane};
+    #REGEXP {$pane} {^{0|1} {\d+} {\d+} {\d+ \d+}$} {
+        #VARIABLE {size} {&4};
+    };
+    #IF {"$size" === "" || "$size" !== "$Ui[ROWS] $Ui[COLS]"} {
+        #VARIABLE {Ui[SUSPECT]} {0};
+        #RETURN;
+    };
+    #LOCAL want {@_UiPaneWant{}};
+    #IF {"$pane" === "$want"} {
+        #VARIABLE {Ui[SUSPECT]} {0};
+        #VARIABLE {Ui[REPAIRED]} {};
+        #VARIABLE {Ui[STUCK]} {};
+        #RETURN;
+    };
+    #IF {"$Ui[SUSPECT]" != "1"} {
+        #VARIABLE {Ui[SUSPECT]} {1};
+        #RETURN;
+    };
+    #VARIABLE {Ui[SUSPECT]} {0};
+    #IF {"$pane" === "$Ui[REPAIRED]"} {
+        #IF {"$pane" !== "$Ui[STUCK]"} {
+            #VARIABLE {Ui[STUCK]} {$pane};
+            Warn {界面: 重画后终端状态仍不符, 不再重画 (pane $pane, 应为 $want)};
+            EventLog {ui_repair_stuck} {WARN} {pane;want};
+        };
+        #RETURN;
+    };
+    #VARIABLE {Ui[REPAIRED]} {$pane};
+    #MATH {Ui[REPAIRS]} {$Ui[REPAIRS] + 1};
+    Info {界面: 终端状态与布局不符, 重画 (pane $pane, 应为 $want)};
+    EventLog {ui_repair} {INFO} {pane;want};
+    _ui_refresh {repaint};
+};
+
+#NOP {_ui_enable / _ui_disable: in the session they run in. The screen event and the ticker live in class ui_live_rt, so};
+#NOP {off leaves no trace (no event replaced, no default fill suppressed). A session created later copies gts's lists,};
+#NOP {so enabling in gts covers every later s1.};
+#ALIAS {_ui_enable} {
+    #VARIABLE {Config[UI]} {1};
+    #VARIABLE {Ui[ON]} {1};
+    #VARIABLE {Ui[TIER]} {-1};
+    #VARIABLE {Ui[ROWS_KEY]} {};
+    #VARIABLE {Ui[ALERTS]} {};
+    #VARIABLE {Ui[ALERT_N]} {0};
+    #VARIABLE {Ui[CHECK_N]} {0};
+    #VARIABLE {Ui[SUSPECT]} {0};
+    #VARIABLE {Ui[REPAIRED]} {};
+    #VARIABLE {Ui[STUCK]} {};
+    class_kill {ui_live_rt};
+    #CLASS {ui_live_rt} {OPEN};
+    #NOP {The size is read from tt++ (set before the event fires), not from the event's arguments: in this alias body};
+    #NOP {they would be _ui_enable's own (empty) arguments, and #SCREEN RAISE passes none.};
+    #EVENT {SCREEN RESIZE} {
+        #IF {"$Ui[ON]" == "1"} {
+            #MATH {Ui[RESIZES]} {$Ui[RESIZES] + 1};
+            _ui_refresh;
+        };
+    };
+    #NOP {tt++ refills the reserved rows at every split: #SPLIT, a resize, a session switch, a daemon attach, Ctrl-L};
+    #NOP {(src/split.c init_split, dirty_screen). This event comes after the fill and is not the CATCH form, so the};
+    #NOP {default fill still happens; the dropped cache makes the next tick draw every row again.};
+    #EVENT {SCREEN SPLIT} {
+        #VARIABLE {Ui[DRAWN]} {};
+    };
+    #NOP {_ui_pane_check's own first steps inline: the alias is called on its tick (every UiConf[CHECK_EVERY]) or while a};
+    #NOP {mismatch is suspected, the other ticks only count (task 12-10-ui-tick-cost).};
+    #TICKER {ui} {
+        _ui_refresh;
+        #IF {"$Ui[ON]" == "1" && $Ui[TIER] >= 1} {
+            #IF {"$Ui[SUSPECT]" == "1" || $Ui[CHECK_N] + 1 >= $UiConf[CHECK_EVERY]} {
+                _ui_pane_check;
+            };
+            #ELSE {
+                #MATH {Ui[CHECK_N]} {$Ui[CHECK_N] + 1};
+            };
+        };
+    } {1};
+    #CLASS {ui_live_rt} {CLOSE};
+    _ui_refresh {repaint};
+};
+
+#ALIAS {_ui_disable} {
+    #VARIABLE {Config[UI]} {0};
+    #VARIABLE {Ui[ON]} {0};
+    class_kill {ui_live_rt};
+    #IF {$Ui[TIER] > 0} {
+        #SPLIT;
+    };
+    #VARIABLE {Ui[TIER]} {-1};
+    #VARIABLE {Ui[DRAWN]} {};
+};
+
+#NOP {ui_on / ui_off: operator commands; gts and a live s1 both, so a reconnect keeps the choice.};
+#ALIAS {ui_on} {
+    #gts {_ui_enable};
+    #LINE QUIET {#INFO {SESSIONS} {SAVE}};
+    #IF {&{info[SESSIONS][s1]}} {
+        #s1 {_ui_enable};
+    };
+};
+
+#ALIAS {ui_off} {
+    #LINE QUIET {#INFO {SESSIONS} {SAVE}};
+    #IF {&{info[SESSIONS][s1]}} {
+        #s1 {_ui_disable};
+    };
+    #gts {_ui_disable};
+};
+
+#NOP {ui_toggle: ui_off when the switch Config[UI] is 1, else ui_on (task 12-02-ui-keys, Shift+F1). It reads the switch,};
+#NOP {not Ui[ON]: Ui[ON] is also 0 while the pane is too small for a tier, and a toggle on that would only turn it on.};
+#ALIAS {ui_toggle} {
+    #IF {"$Config[UI]" == "1"} {
+        ui_off;
+    };
+    #ELSE {
+        ui_on;
+    };
+};
+
+#NOP {hook-leaf Events[SESSION][CONNECTED] Hooks[SESSION][CONNECTED][ui] 90 -- the new s1 copied gts's split and ui_live: draw it whole};
+#EVENT {VARIABLE UPDATED Hooks[SESSION][CONNECTED][ui]} {
+    #IF {"$Ui[ON]" != "1"} {
+        #RETURN;
+    };
+    #VARIABLE {Ui[LINK]} {up};
+    _ui_refresh {repaint};
+};
+
+#NOP {hook-leaf Events[SESSION][DISCONNECTED] Hooks[SESSION][DISCONNECTED][ui] 90 -- the dying s1 is still on screen: its bar says 断线 until the next s1 draws};
+#EVENT {VARIABLE UPDATED Hooks[SESSION][DISCONNECTED][ui]} {
+    #IF {"$Ui[ON]" != "1"} {
+        #RETURN;
+    };
+    #VARIABLE {Ui[LINK]} {down};
+    _ui_draw_status;
+};

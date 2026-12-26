@@ -1,0 +1,2219 @@
+#NOP Task workflow engine.;
+#NOP Any workflow change in this file MUST update docs/task-workflow.md.;
+
+#NOP {Hot reload: version of this module's state shape. Raise it when a reload must convert live state, with};
+#NOP {reload_migrate_task {old} {new} (docs/hot-reload.md, State versions).};
+#VARIABLE {StateVersion[task]} {1};
+
+class_read {callback} {./pkg/pkg_callback.tin};
+
+#VARIABLE {TASK_STATES} {
+    {ABORT} {0}
+    {SETUP} {1}
+    {RUN} {2}
+    {COMPLETE} {3}
+    {TRAVEL} {4}
+    {STOPPING} {5}
+};
+
+#VARIABLE {TASK_DRIVERS} {
+    {EVENT} {EVENT}
+    {LOCAL} {LOCAL}
+    {EXTERNAL} {EXTERNAL}
+};
+
+#NOP {Room-ready wait limits in seconds (task 10-23-fh-task-lifecycle E13): Warn, then ABORT ROOM_<kind>.};
+#VARIABLE {TASK_ROOM_WAIT} {
+    {UNKNOWN} {{WARN} {30} {MAX} {120} {LOOK} {5} {LOOK_EVERY} {10}}
+    {BUSY} {{WARN} {60} {MAX} {300}}
+};
+
+#NOP {Walks in a row to Task[ROOM] that fail (the callback's on_fail: LOST, the walk ended elsewhere) before the task};
+#NOP {ends ABORT TRAVEL_FAIL (task 11-23-travel-wrong-room-retry D4). An arrival in the task room resets the count.};
+#VARIABLE {TASK_TRAVEL_FAIL_MAX} {5};
+
+#NOP {A refused walk to Task[ROOM] (task 12-09-noroute-bound, docs/task-workflow.md "Room and travel flow"). BAN_WAITS:};
+#NOP {the edge bans (game port @TravelBanUntil) a task waits out before a further ban-cut refusal halts. REPEAT_T: a};
+#NOP {permanent no-route (no route even without the bans) to the same src -> dest again within it halts.};
+#VARIABLE {TASK_NOROUTE} {
+    {BAN_WAITS} {1}
+    {REPEAT_T} {600}
+};
+
+#NOP {Resident classes (task 10-23-fh-resource-ownership E7): a task that lists one as a dependency, or whose};
+#NOP {dependency READs one, never KILLs it. Two tables (task 10-09-oss-c1-decouple S6): TASK_KEEP_CLASSES, the engine's};
+#NOP {classes (those core/core.tin and main.tin read, and the framework's own); TASK_KEEP_EXTRA, the classes the overlay};
+#NOP {adds, set by the overlay and never here: _task_load KILLs and re-reads class task, so a table of class task (or keys};
+#NOP {written into it from outside) is reset by every load. tests/task_deps.test.tin TD-1 checks that every class core.tin,};
+#NOP {main.tin and the overlay READ is in one of them. preempt: the preempt / resume hold and its delays outlive the task loads};
+#NOP {(task 10-23-fh-preempt-api E1). fault: the death cycle, the 30-minute stamp and the watchdog (task 10-23-fh-fault-tolerance E1).};
+#VARIABLE {TASK_KEEP_CLASSES} {
+    {capture} {1} {command_engine} {1} {core_functions} {1} {datetime} {1} {db} {1} {event_bus} {1}
+    {helper} {1} {hooks} {1} {log} {1} {logging} {1} {math} {1} {mission} {1} {mortem} {1} {plan} {1} {print} {1}
+    {session} {1} {sig} {1} {state_global} {1} {task} {1} {preempt} {1} {death} {1} {fault} {1}
+    {vitals_ledger} {1} {modules} {1} {eventlog} {1} {drain} {1} {resume} {1} {ui} {1} {prompt_early} {1}
+    {config} {1} {config_local} {1} {server} {1} {core} {1} {overlay} {1} {connect} {1} {profile} {1}
+    {callback} {1} {task_gen} {1} {task_module} {1} {reload} {1} {entry} {1}
+};
+
+#FUNCTION {_TaskKeepClass} {
+    #IF {"$TASK_KEEP_CLASSES[%1]" == "1" || "$TASK_KEEP_EXTRA[%1]" == "1"} {
+        #RETURN {1};
+    };
+    #RETURN {0};
+};
+
+#NOP {@_TaskClassSet{}: the classes that exist now, as a {name}{1} table (#INFO CLASSES: 1..N, the name in arg1).};
+#FUNCTION {_TaskClassSet} {
+    #LOCAL {set} {};
+    #INFO {CLASSES} {SAVE};
+    #LOCAL {i} {};
+    #FOREACH {*info[CLASSES][]} {i} {
+        #LOCAL {set[$info[CLASSES][$i][arg1]]} {1};
+    };
+    #RETURN {$set};
+};
+
+#NOP {_task_record_extras {dep} {before} {carried}: after loadm {dep}, the classes its load created (in the class set};
+#NOP {now, not in before, not dep itself, not resident) join carried (a replace: the extras the old task recorded for};
+#NOP {a dependency both list) in Task[DEP_EXTRA][dep], a list. None: no entry. A runtime class X_rt is never an extra:};
+#NOP {class_kill X kills it with X (a dependency or an extra), and a resident X keeps it (task 12-10-hot-reload-runtime-classes).};
+#ALIAS {_task_record_extras} {
+    #LOCAL {pkg} {%1};
+    #LOCAL {before} {%2};
+    #LOCAL {after} {@_TaskClassSet{}};
+    #VARIABLE {Task[DEP_EXTRA][$pkg]} {%3};
+    #LOCAL {cls} {};
+    #FOREACH {*after[]} {cls} {
+        #IF {"$before[$cls]" == "1" || "$cls" === "$pkg" || "$cls" == "%*_rt" || @_TaskKeepClass{$cls}} {
+            #CONTINUE;
+        };
+        #LOCAL {at} {0};
+        #LIST {Task[DEP_EXTRA][$pkg]} {FIND} {$cls} {at};
+        #IF {$at == 0} {
+            #LIST {Task[DEP_EXTRA][$pkg]} {ADD} {$cls};
+        };
+    };
+    #LOCAL {n} {0};
+    #LIST {Task[DEP_EXTRA][$pkg]} {SIZE} {n};
+    #IF {$n == 0} {
+        #UNVARIABLE {Task[DEP_EXTRA][$pkg]};
+    };
+};
+
+#NOP {_task_kill_deps {deps} {extras} {spare}: KILL each dependency of deps (a list) that is not resident and not in};
+#NOP {spare (a {name}{1} table: what the next task keeps, on a replace), then the extras its load created (extras[dep])};
+#NOP {under the same rules; each class once. A resident dependency is left with its extras (Debug).};
+#ALIAS {_task_kill_deps} {
+    #LOCAL {deps} {%1};
+    #LOCAL {extras} {%2};
+    #LOCAL {spare} {%3};
+    #LOCAL {done} {};
+    #LOCAL {pkg} {};
+    #FOREACH {$deps[%*]} {pkg} {
+        #IF {"$spare[$pkg]" == "1"} {
+            #CONTINUE;
+        };
+        #IF {@_TaskKeepClass{$pkg}} {
+            Debug {[Task] 常驻包，不卸载: $pkg};
+            #CONTINUE;
+        };
+        Debug {[Task] 卸载包: $pkg};
+        class_kill {$pkg};
+        #LOCAL {done[$pkg]} {1};
+        #LOCAL {x} {};
+        #FOREACH {$extras[$pkg][%*]} {x} {
+            #IF {"$x" == "" || "$spare[$x]" == "1" || "$done[$x]" == "1" || @_TaskKeepClass{$x}} {
+                #CONTINUE;
+            };
+            Debug {[Task] 卸载 $pkg 带入的包: $x};
+            class_kill {$x};
+            #LOCAL {done[$x]} {1};
+        };
+    };
+};
+
+#NOP Reloading the framework starts every task with a clean scheduler.;
+#VARIABLE {Task} {};
+#VARIABLE {Task[DRIVER]} {$TASK_DRIVERS[EVENT]};
+
+#NOP task off and task end are the same request. A COMPLETE the module wrote before it still counts.;
+#ALIAS {task} {
+    #IF {"%1" == "off" || "%1" == "end"} {
+        #IF {&{Task[MODULE]}} {
+            #IF {"$Task[STATE]" == "$TASK_STATES[COMPLETE]"} {
+                _task_end {COMPLETE} {MODULE};
+            } {
+                _task_end {ABORT} {OFF};
+            };
+            _task_off_arm;
+        };
+        #RETURN;
+    };
+    _task_load {%1} {%2} {%3} {%4};
+} {2};
+
+#NOP {_task_off_arm: task off's own wake, a pass at the next pulse (task 12-13-smart-prompt-adoption). The latch alone};
+#NOP {waited for the next armed pass, and a walk arms none (its callback re-drives the task): with an early prompt the};
+#NOP {walk took one more edge before the teardown stopped it. Not synchronous: a GET SUCCESS read with the stop still};
+#NOP {comes before the first pass (B6). Its own delay name, so an _task_arm meanwhile (#UNDELAY task_pump_wake) keeps it;};
+#NOP {_task_off_wake passes only while the task is ending, so a successor loaded meanwhile gets no extra pass.};
+#ALIAS {_task_off_arm} {
+    #IF {"$TaskWake[OFF]" == "1"} {
+        #RETURN;
+    };
+    #CLASS {task_module_rt} {ASSIGN} {#DELAY {task_off_wake} {_task_off_wake} {0}};
+};
+
+#ALIAS {_task_off_wake} {
+    #IF {"@TaskEnding{}" != "1"} {
+        #RETURN;
+    };
+    _task_pump {OFF};
+};
+
+#NOP {_task_end {result} {reason}: the end latch (task 10-23-fh-task-lifecycle E1). The first request wins: a later};
+#NOP {one, or any once the teardown started, changes nothing. A module write of Task[STATE] cannot undo it either:};
+#NOP {the pump reads Task[ENDING] first. Codes: docs/task-workflow.md "Teardown flow".};
+#ALIAS {_task_end} {
+    #IF {&{Task[MODULE]} == 0} {
+        #RETURN;
+    };
+    #IF {"$Task[ENDING]" != "" || "$Task[TEARDOWN_STARTED]" == "1"} {
+        #NOP {A fault end after another result (task 10-23-fh-fault-tolerance E4): the latch keeps the first, but a ghost};
+        #NOP {or a dropped link cannot finish the module cleanup either, so the teardown skips its waits from now on.};
+        #IF {"%1" === "DEAD" || "%1" === "DISCONNECTED"} {
+            #IF {&{Task[FAULT_END]} == 0 || "$Task[FAULT_END]" == ""} {
+                #VARIABLE {Task[FAULT_END]} {%1};
+            };
+        };
+        #RETURN;
+    };
+    #VARIABLE {Task[ENDING]} {%1};
+    #VARIABLE {Task[END_REASON]} {%2};
+    #VARIABLE {Task[RESULT]} {%1};
+    #IF {"%1" == "COMPLETE"} {
+        #VARIABLE {Task[STATE]} {$TASK_STATES[COMPLETE]};
+    } {
+        #VARIABLE {Task[STATE]} {$TASK_STATES[ABORT]};
+    };
+};
+
+#NOP {@TaskEnding{}: 1 once the live task has started to end (latched, tearing down, or a terminal state not yet};
+#NOP {picked up by the pump). An ending task starts no new work (walks, tickers, room-scan wakes, replaces).};
+#FUNCTION {TaskEnding} {
+    #IF {&{Task[MODULE]} == 0} {
+        #RETURN {0};
+    };
+    #IF {"$Task[ENDING]" != "" || "$Task[TEARDOWN_STARTED]" == "1"} {
+        #RETURN {1};
+    };
+    #IF {"$Task[STATE]" == "$TASK_STATES[ABORT]"
+        || "$Task[STATE]" == "$TASK_STATES[COMPLETE]"
+        || "$Task[STATE]" == "$TASK_STATES[STOPPING]"} {
+        #RETURN {1};
+    };
+    #RETURN {0};
+};
+
+#NOP {@TaskListsDependency{pkg}: 1 when a task is live and its Task[DEPENDENCY] lists pkg (a literal compare), else 0.};
+#NOP {For a package that must not read Task (its own stop, task 10-25-fh-ac-gap-tests G8).};
+#FUNCTION {TaskListsDependency} {
+    #IF {&{Task[MODULE]} == 0 || &{Task[DEPENDENCY]} == 0} {
+        #RETURN {0};
+    };
+    #LOCAL {dep} {};
+    #FOREACH {$Task[DEPENDENCY][%*]} {dep} {
+        #IF {"$dep" === "%1"} {
+            #RETURN {1};
+        };
+    };
+    #RETURN {0};
+};
+
+#ALIAS {task_print_error} {
+    Error {[$Task[MODULE]] %1};
+};
+
+#NOP {@_TaskWakeDue{} (R2): the epoch second of the next pass the live task needs, empty when a hook re-drives it.};
+#NOP {Teardown and a terminal state a module wrote: the next second (the bounded teardown poll). Combat gate wait,};
+#NOP {TRAVEL and an EXTERNAL run: none (gate ready / timeout, the walk callback, the external wake pump it). SETUP: the};
+#NOP {cooldown, for EVENT the later of it and a refresh in flight. RUN: LOCAL the cooldown; EVENT the latest of the};
+#NOP {cooldown, NEXT_REFRESH_AT and a refresh in flight (the pass that would resend it). A due already past is the};
+#NOP {next second (_task_arm), the old tick.};
+#FUNCTION {_TaskWakeDue} {
+    #IF {&{Task[MODULE]} == 0} {
+        #RETURN {};
+    };
+    #LOCAL {now} {@Epoch{}};
+    #IF {"$Task[TEARDOWN_STARTED]" == "1" || "$Task[ENDING]" != ""
+        || "$Task[STATE]" == "$TASK_STATES[STOPPING]" || "$Task[STATE]" == "$TASK_STATES[ABORT]"
+        || "$Task[STATE]" == "$TASK_STATES[COMPLETE]"} {
+        #RETURN {@Math{$now + 1}};
+    };
+    #IF {"$Task[GATE_WAIT]" == "1"} {
+        #RETURN {};
+    };
+    #LOCAL {due} {0};
+    #IF {&{Task[NEXT_RUN_AT]} && "$Task[NEXT_RUN_AT]" != ""} {
+        #LOCAL {due} {$Task[NEXT_RUN_AT]};
+    };
+    #LOCAL {flight} {0};
+    #IF {&{Task[REFRESH_DEADLINE]} && "$Task[REFRESH_DEADLINE]" != "" && $Task[REFRESH_DEADLINE] > $now} {
+        #LOCAL {flight} {$Task[REFRESH_DEADLINE]};
+    };
+    #SWITCH {"$Task[STATE]"} {
+        #CASE {"$TASK_STATES[SETUP]"} {
+            #IF {"$Task[DRIVER]" == "$TASK_DRIVERS[EVENT]" && $flight > $due} {
+                #LOCAL {due} {$flight};
+            };
+        };
+        #CASE {"$TASK_STATES[RUN]"} {
+            #IF {"$Task[DRIVER]" == "$TASK_DRIVERS[EXTERNAL]"} {
+                #RETURN {};
+            };
+            #IF {"$Task[DRIVER]" == "$TASK_DRIVERS[EVENT]"} {
+                #LOCAL {refresh} {0};
+                #IF {&{Task[NEXT_REFRESH_AT]} && "$Task[NEXT_REFRESH_AT]" != ""} {
+                    #LOCAL {refresh} {$Task[NEXT_REFRESH_AT]};
+                };
+                #IF {$flight > $refresh} {
+                    #LOCAL {refresh} {$flight};
+                };
+                #IF {$refresh > $due} {
+                    #LOCAL {due} {$refresh};
+                };
+            };
+        };
+        #CASE {"$TASK_STATES[TRAVEL]"} {
+            #RETURN {};
+        };
+        #DEFAULT {
+            #RETURN {@Math{$now + 1}};
+        };
+    };
+    #RETURN {$due};
+};
+
+#NOP {_task_arm (R2): (re)arms task_pump_wake for @_TaskWakeDue{} (kept in TaskWake[DUE]) and, while the module's external};
+#NOP {wake is on, task_ext_wake. Due epochs are whole seconds: the wake fires 10 ms into the second. A due already past};
+#NOP {re-arms 1 s. Re-arming for the same due moves nothing (an absolute time), so frequent callers cannot starve it.};
+#NOP {TaskWake[OFF] 1 (unit tests, which pump by hand) computes and keeps the due but arms nothing.};
+#NOP {@_TaskDueUs{key}: the micro epoch a cooldown or refresh due (Task[NEXT_RUN_AT] / Task[NEXT_REFRESH_AT]) means: the};
+#NOP {call time + N s recorded with it (Task[<key>_US] = {at}{us}, _task_due_us), when it still belongs to that second;};
+#NOP {else the second + 0.06 s. A wake at the second alone would run a wait set mid-second up to 0.94 s short.};
+#FUNCTION {_TaskDueUs} {
+    #LOCAL {at} {@Math{$Task[%1] * 1000000 + 60000}};
+    #IF {&{Task[%1_US][2]} && "$Task[%1_US][1]" === "$Task[%1]" && $Task[%1_US][2] > $at} {
+        #LOCAL {at} {$Task[%1_US][2]};
+    };
+    #FORMAT {at} {%d} {$at};
+    #RETURN {$at};
+};
+
+#NOP {_task_due_us {key} {seconds}: record the micro target of a due just set to @Epoch + seconds (see _TaskDueUs).};
+#ALIAS {_task_due_us} {
+    #LOCAL {us} {@Math{@MicroEpoch{} + %2 * 1000000}};
+    #FORMAT {us} {%d} {$us};
+    #VARIABLE {Task[%1_US]} {{1}{$Task[%1]}{2}{$us}};
+};
+
+#ALIAS {_task_arm} {
+    #LOCAL {due} {@_TaskWakeDue{}};
+    #VARIABLE {TaskWake[DUE]} {$due};
+    #VARIABLE {TaskWake[AT]} {};
+    #LINE QUIET {#UNDELAY {task_pump_wake}};
+    #IF {"$due" != "" && "$TaskWake[OFF]" != "1"} {
+        #LOCAL {us} {@MicroEpoch{}};
+        #NOP {+0.06 s past the due second: @Epoch (%T) is tt++'s gtd->time, refreshed every 5 pulses (0.05 s), delays};
+        #NOP {every pulse: a wake 0.01 s in still reads the second before. Never before the call time + N of the cooldown};
+        #NOP {or refresh due that sets the due (_TaskDueUs): the wait is at least what the module asked for.};
+        #LOCAL {at} {@Math{$due * 1000000 + 60000}};
+        #IF {"$Task[NEXT_RUN_AT]" === "$due"} {
+            #LOCAL {at} {@_TaskDueUs{NEXT_RUN_AT}};
+        };
+        #IF {"$Task[NEXT_REFRESH_AT]" === "$due" && @_TaskDueUs{NEXT_REFRESH_AT} > $at} {
+            #LOCAL {at} {@_TaskDueUs{NEXT_REFRESH_AT}};
+        };
+        #LOCAL {d} {0};
+        #MATH {d} {($at - $us) / 1000000.0};
+        #VARIABLE {TaskWake[AT]} {$due};
+        #IF {$d < 0.01} {
+            #LOCAL {d} {1};
+            #VARIABLE {TaskWake[AT]} {@Math{@Epoch{} + 1}};
+        };
+        #CLASS {task_module_rt} {ASSIGN} {#DELAY {task_pump_wake} {_task_pump {TICK}} {$d}};
+    };
+    #IF {"$TaskWake[EXT_ON]" == "1"} {
+        _task_ext_arm;
+    };
+};
+
+#NOP {The wake guard: a safety net, never the clock. Every 30 s it checks that the pass the live task needs ran: the};
+#NOP {armed second (TaskWake[AT]), or with none armed the due, passed 3 s ago with no pass since (TaskWake[PASS_AT]) is a};
+#NOP {lost wake: Warn and run that pass. A hook-driven wait (no due) and a pass in progress are left alone.};
+#ALIAS {_task_wake_guard} {
+    #IF {&{Task[MODULE]} == 0 || "$Task[RUNNING]" == "1" || "$TaskWake[OFF]" == "1"} {
+        #RETURN;
+    };
+    #LOCAL {at} {$TaskWake[AT]};
+    #IF {"$at" == ""} {
+        #LOCAL {at} {@_TaskWakeDue{}};
+    };
+    #IF {"$at" == "" || @Epoch{} < $at + 3} {
+        #RETURN;
+    };
+    #IF {"$TaskWake[PASS_AT]" != "" && $TaskWake[PASS_AT] >= $at} {
+        #RETURN;
+    };
+    Warn {[Task] $Task[NAME] 的唤醒丢失（应在 $at 运行），补跑一次。};
+    _task_pump {TICK};
+};
+
+#TICKER {ticker_task_wake_guard} {
+    _task_wake_guard;
+} {30};
+
+#NOP {A state a module writes outside a pass (a terminal request or a travel end from its own hook) re-arms the wake.};
+#NOP {A pass arms once when it returns (_task_pump).};
+#EVENT {VARIABLE UPDATED Task[STATE]} {
+    _task_state_written;
+};
+#ALIAS {_task_state_written} {
+    #IF {&{Task[MODULE]} && "$Task[RUNNING]" != "1"} {
+        _task_arm;
+    };
+};
+
+#NOP {The external wake (R2, R9): task_external_ticker_start turns it on. It fires task_external_tick every};
+#NOP {Task[CONTEXT][FREQUENCY] s after the last one, but not before the cooldown (NEXT_RUN_AT), and only while the task is in};
+#NOP {SETUP or RUN out of a combat gate wait (a travel end, the gate's ready and the teardown re-arm it). TaskWake[EXT_AT]:};
+#NOP {the micro epoch it is armed for.};
+#ALIAS {_task_ext_arm} {
+    #LINE QUIET {#UNDELAY {task_ext_wake}};
+    #VARIABLE {TaskWake[EXT_AT]} {};
+    #IF {&{Task[MODULE]} == 0 || "$TaskWake[EXT_ON]" != "1" || @TaskEnding{} || "$Task[GATE_WAIT]" == "1"} {
+        #RETURN;
+    };
+    #IF {"$Task[STATE]" != "$TASK_STATES[SETUP]" && "$Task[STATE]" != "$TASK_STATES[RUN]"} {
+        #RETURN;
+    };
+    #LOCAL {at} {@Math{$TaskWake[EXT_LAST] + $Task[CONTEXT][FREQUENCY] * 1000000}};
+    #IF {&{Task[NEXT_RUN_AT]} && "$Task[NEXT_RUN_AT]" != "" && @_TaskDueUs{NEXT_RUN_AT} > $at} {
+        #NOP {The cooldown's end: its call time + N, at least 0.06 s past its second (_task_arm, _TaskDueUs).};
+        #LOCAL {at} {@_TaskDueUs{NEXT_RUN_AT}};
+    };
+    #FORMAT {at} {%d} {$at};
+    #VARIABLE {TaskWake[EXT_AT]} {$at};
+    #IF {"$TaskWake[OFF]" == "1"} {
+        #RETURN;
+    };
+    #LOCAL {d} {0};
+    #MATH {d} {($at - @MicroEpoch{}) / 1000000.0};
+    #IF {$d < 0.01} {
+        #LOCAL {d} {0.01};
+    };
+    #CLASS {task_module_rt} {ASSIGN} {#DELAY {task_ext_wake} {_task_ext_fire} {$d}};
+};
+
+#ALIAS {_task_ext_fire} {
+    #VARIABLE {TaskWake[EXT_LAST]} {@MicroEpoch{}};
+    task_external_tick;
+};
+
+#NOP {task_packet_hold {seconds}: the module's PACKET PATCH from now until its teardown (task 12-12-packet-patch-lifecycle,};
+#NOP {docs/task-workflow.md "Task module contract"). Held for this generation (owner T<gen>, pkg/pkg_session.tin); the};
+#NOP {first teardown pass releases it, whatever the end (also REPLACED, DEAD, DISCONNECTED), and the session's own value};
+#NOP {comes back. A hot reload keeps it. Without the session package (a unit test) nothing is held.};
+#ALIAS {task_packet_hold} {
+    #IF {&{Task[GEN]} == 0 || "$Task[GEN]" == "" || "%1" == ""} {
+        Warn {[Task] task_packet_hold 缺少任务代次或时长：%0};
+        #RETURN;
+    };
+    #IF {"@SessionPacketReady{}" == "1"} {
+        session_packet_hold {T$Task[GEN]} {%1};
+    };
+};
+
+#NOP Extend the action cooldown. A zero or negative delay explicitly clears it.;
+#ALIAS {task_one_time_delay} {
+    #IF {&{Task[MODULE]} == 0} {
+        #RETURN;
+    };
+
+    #LOCAL {delay} {%1};
+    #IF {"$delay" == ""} {
+        #LOCAL {delay} {0};
+    };
+
+    #VARIABLE {Task[RUN_DELAY_SET]} {1};
+
+    #LOCAL {now} {@Epoch{}};
+    #IF {$delay <= 0} {
+        #VARIABLE {Task[NEXT_RUN_AT]} {$now};
+        _task_arm;
+        #RETURN;
+    };
+
+    #LOCAL {candidate} {@Math{$now + $delay}};
+    #IF {&{Task[NEXT_RUN_AT]} == 0 || $candidate > $Task[NEXT_RUN_AT]} {
+        #VARIABLE {Task[NEXT_RUN_AT]} {$candidate};
+        _task_due_us {NEXT_RUN_AT} {$delay};
+    };
+    _task_arm;
+};
+
+#NOP {task_delay {name} {command} {seconds} (task 10-23-fh-resource-ownership E6): a module's timer. It lives in class};
+#NOP {task_module, so the teardown and a replace KILL it with its generation. It fires in T<gen> (what it queues and};
+#NOP {arms is the task's) and is skipped while the task ends. A delay that must fire during the teardown (a};
+#NOP {delivery fallback) stays a raw #DELAY in #CLASS {task_module} {ASSIGN}. #UNDELAY {name} cancels it. #CLASS ASSIGN};
+#NOP {expands the variables and functions of its argument when it runs: the command is fixed when armed, so a value};
+#NOP {that must be read when it fires belongs in an alias the command calls. A pending one of the same name is cancelled};
+#NOP {first: tt++ re-arms a pending #DELAY with its seconds truncated (task 10-23-delay-rearm-fraction).};
+#ALIAS {task_delay} {
+    #IF {&{Task[MODULE]} == 0 || "@TaskEnding{}" == "1"} {
+        Debug {[Task] task_delay %1 跳过：没有任务或任务正在结束};
+        #RETURN;
+    };
+    #LINE QUIET {#UNDELAY {%1}};
+    #CLASS {task_module_rt} {ASSIGN} {#DELAY {%1} {_task_delay_fire {%2}} {%3}};
+};
+
+#ALIAS {_task_delay_fire} {
+    #IF {&{Task[MODULE]} == 0 || "@TaskEnding{}" == "1"} {
+        Debug {[Task] task_delay 到期但任务已结束或正在结束，跳过};
+        #RETURN;
+    };
+    #LOCAL {own_prev} {};
+    #IF {&{OwnCtx}} {
+        #LOCAL {own_prev} {$OwnCtx};
+    };
+    #VARIABLE {OwnCtx} {};
+    #IF {"$Task[GEN]" != ""} {
+        #VARIABLE {OwnCtx} {T$Task[GEN]};
+    };
+    %1;
+    #VARIABLE {OwnCtx} {$own_prev};
+};
+
+#NOP Force an EVENT task to request a fresh snapshot before its next cycle.;
+#ALIAS {task_force_refresh} {
+    #IF {&{Task[MODULE]} == 0 || "$Task[DRIVER]" != "$TASK_DRIVERS[EVENT]"} {
+        #RETURN;
+    };
+
+    #IF {"$Task[STATE]" != "$TASK_STATES[SETUP]"
+        && "$Task[STATE]" != "$TASK_STATES[RUN]"} {
+        #RETURN;
+    };
+
+    #LOCAL {now} {@Epoch{}};
+    #VARIABLE {Task[NEXT_RUN_AT]} {$now};
+    #VARIABLE {Task[NEXT_REFRESH_AT]} {$now};
+    #VARIABLE {Task[REFRESH_DEADLINE]} {0};
+    _task_pump {TICK};
+};
+
+#NOP {Server throttle reopened (task 10-23-fh-fault-tolerance E8): the close cleared commands this task queued (its tag};
+#NOP {T<gen> in Events[SYSTEM][THROTTLE_CLOSED][OWNERS], pkg/pkg_command_engine.tin), so a fresh snapshot lets the};
+#NOP {module resend what it still needs (the refresh contract). Not while ending; a module that re-drives itself sets};
+#NOP {Task[GATE_REDRIVE] 0. LOCAL / EXTERNAL drivers: task_force_refresh does nothing.};
+#EVENT {VARIABLE UPDATED Hooks[SYSTEM][THROTTLE_REOPENED][task]} {
+    #IF {&{Task[MODULE]} == 0 || "$Task[GEN]" == "" || "$Task[GATE_REDRIVE]" == "0" || @TaskEnding{}} {
+        #RETURN;
+    };
+    #IF {&{Events[SYSTEM][THROTTLE_CLOSED][OWNERS]} == 0} {
+        #RETURN;
+    };
+    #LOCAL {hit} {0};
+    #FOREACH {$Events[SYSTEM][THROTTLE_CLOSED][OWNERS][%*]} {_task_gate_own} {
+        #IF {"$_task_gate_own" === "T$Task[GEN]"} {
+            #LOCAL {hit} {1};
+        };
+    };
+    #UNVARIABLE {_task_gate_own};
+    #IF {$hit == 0} {
+        #RETURN;
+    };
+    Info {[Task] 节流解除：$Task[NAME] 排队的指令已被清空，重新刷新。};
+    task_force_refresh;
+};
+
+#NOP 1 while a requested snapshot may still arrive. A matching event clears it.;
+#FUNCTION {TaskRefreshInFlight} {
+    #IF {&{Task[REFRESH_DEADLINE]} && @Epoch{} < $Task[REFRESH_DEADLINE]} {
+        #RETURN {1};
+    };
+    #RETURN {0};
+};
+
+#ALIAS {task_delayed} {
+    #LOCAL {delay} {@GetSafeDelay{}};
+    task_one_time_delay {$delay};
+};
+
+#NOP Public entry for a task-owned ticker. It still uses every framework gate.;
+#ALIAS {task_external_tick} {
+    _task_pump {EXTERNAL};
+};
+
+#ALIAS {task_external_ticker_start} {
+    #IF {@TaskEnding{}} {
+        Debug {[Task] 任务正在结束，不启动 ticker_task_external。};
+        #RETURN;
+    };
+    #IF {&{Task[CONTEXT][FREQUENCY]} == 0} {
+        #VARIABLE {Task[CONTEXT][FREQUENCY]} {1};
+    };
+
+    #NOP {The external wake (_task_ext_arm): the first tick FREQUENCY s from now, as the old ticker's.};
+    #IF {"$TaskWake[EXT_ON]" != "1"} {
+        #VARIABLE {TaskWake[EXT_LAST]} {@MicroEpoch{}};
+    };
+    #VARIABLE {TaskWake[EXT_ON]} {1};
+    _task_ext_arm;
+};
+
+#ALIAS {task_external_ticker_stop} {
+    #VARIABLE {TaskWake[EXT_ON]} {0};
+    _task_ext_arm;
+};
+
+#NOP {Cost counters (task 12-11-task-zero-idle M0, docs/task-workflow.md "Cost counters"). TaskCost is global, not in Task:};
+#NOP {the teardown unsets Task before the end row is written. Reset at every load (_task_apply_defaults), after a};
+#NOP {replaced task's end row. Pass classes: pass = every pump call on a live task; idle_* = a pass that ran no setup,};
+#NOP {execute, completion probe, refresh or teardown step; probe = a completion probe only. Refresh: sent / cmds /};
+#NOP {resent (the previous one never answered) / read (its event came) / acted (the pass it fed issued a command or moved};
+#NOP {the task) / polled (it fed a pass that decided to wait) / unread (it fed an idle pass).};
+#VARIABLE {TASK_COST_KEYS} {pass;idle_running;idle_gate;idle_cooldown;idle_not_due;idle_source;idle_travel;idle_in_flight;idle_backoff;idle_teardown;probe;refresh_sent;refresh_cmds;refresh_resent;refresh_keepalive;refresh_read;refresh_acted;refresh_polled;refresh_unread;event_rx};
+#VARIABLE {TASK_COST_IDLE_KEYS} {idle_running;idle_gate;idle_cooldown;idle_not_due;idle_source;idle_travel;idle_in_flight;idle_backoff;idle_teardown};
+#VARIABLE {TASK_COST_FLUSH_T} {1800};
+
+#NOP {@_TaskCostG{name}: a session counter of the command engine (Command[...], pkg_command_engine.tin / pkg_sig.tin), 0};
+#NOP {when that file is not loaded (unit tests).};
+#FUNCTION {_TaskCostG} {
+    #SWITCH {"%1"} {
+        #CASE {"issued"} {
+            #IF {&{Command[ISSUED]}} {
+                #RETURN {$Command[ISSUED]};
+            };
+        };
+        #CASE {"dropped"} {
+            #IF {&{Command[DROPPED]}} {
+                #RETURN {$Command[DROPPED]};
+            };
+        };
+        #CASE {"drain"} {
+            #IF {&{Command[DRAIN][N]}} {
+                #RETURN {$Command[DRAIN][N]};
+            };
+        };
+        #CASE {"drain_idle"} {
+            #IF {&{Command[DRAIN][IDLE]}} {
+                #RETURN {$Command[DRAIN][IDLE]};
+            };
+        };
+        #CASE {"keepalive"} {
+            #IF {&{Command[KEEPALIVE_N]}} {
+                #RETURN {$Command[KEEPALIVE_N]};
+            };
+        };
+    };
+    #RETURN {0};
+};
+
+#ALIAS {_task_cost_reset} {
+    #VARIABLE {TaskCost} {};
+    #LOCAL {k} {};
+    #FOREACH {$TASK_COST_KEYS} {k} {
+        #VARIABLE {TaskCost[$k]} {0};
+    };
+    #FOREACH {issued;dropped;drain;drain_idle;keepalive} {k} {
+        #VARIABLE {TaskCost[G0][$k]} {@_TaskCostG{$k}};
+    };
+    #VARIABLE {TaskCost[T0]} {@Epoch{}};
+};
+
+#NOP {_task_cost {key}: one more. No-op before the first reset (a unit test that sets Task by hand).};
+#ALIAS {_task_cost} {
+    #IF {&{TaskCost[%1]}} {
+        #MATH {TaskCost[%1]} {$TaskCost[%1] + 1};
+    };
+};
+
+#FUNCTION {_TaskCostIdle} {
+    #LOCAL {n} {0};
+    #LOCAL {k} {};
+    #FOREACH {$TASK_COST_IDLE_KEYS} {k} {
+        #IF {&{TaskCost[$k]}} {
+            #MATH {n} {$n + $TaskCost[$k]};
+        };
+    };
+    #RETURN {$n};
+};
+
+#NOP {_task_cost_row {task} {gen} {final} {result}: one task_cost journal row for the window since the last reset.};
+#ALIAS {_task_cost_row} {
+    #IF {&{TaskCost[T0]} == 0 || &{EventLog[DIR]} == 0} {
+        #RETURN;
+    };
+    #LOCAL {task} {%1};
+    #LOCAL {gen} {%2};
+    #LOCAL {final} {%3};
+    #LOCAL {end_result} {%4};
+    #LOCAL {secs} {@Math{@Epoch{} - $TaskCost[T0]}};
+    #LOCAL {idle} {@_TaskCostIdle{}};
+    #LOCAL {k} {};
+    #FOREACH {$TASK_COST_KEYS} {k} {
+        #LOCAL {$k} {$TaskCost[$k]};
+    };
+    #FOREACH {issued;dropped;drain;drain_idle;keepalive} {k} {
+        #LOCAL {d} {@Math{@_TaskCostG{$k} - $TaskCost[G0][$k]}};
+        #IF {$d < 0} {
+            #LOCAL {d} {0};
+        };
+        #LOCAL {$k} {$d};
+    };
+    EventLog {task_cost} {INFO} {task;gen;final;end_result;secs;pass;idle;idle_running;idle_gate;idle_cooldown;idle_not_due;idle_source;idle_travel;idle_in_flight;idle_backoff;idle_teardown;probe;refresh_sent;refresh_cmds;refresh_resent;refresh_keepalive;refresh_read;refresh_acted;refresh_polled;refresh_unread;event_rx;issued;dropped;drain;drain_idle;keepalive};
+};
+
+#NOP {Every TASK_COST_FLUSH_T s of a live task: a row (final 0), then a new window. class task_module_rt: the teardown};
+#NOP {and a replacing load KILL it.};
+#ALIAS {_task_cost_flush} {
+    #IF {&{Task[MODULE]} == 0} {
+        #RETURN;
+    };
+    _task_cost_row {$Task[NAME]} {$Task[GEN]} {0} {};
+    _task_cost_reset;
+    _task_cost_arm;
+};
+
+#NOP {Config[TASK_COST_FLUSH_T] overrides the period (a scenario shortens it).};
+#ALIAS {_task_cost_arm} {
+    #LOCAL {t} {$TASK_COST_FLUSH_T};
+    #IF {&{Config[TASK_COST_FLUSH_T]} && "$Config[TASK_COST_FLUSH_T]" != ""} {
+        #LOCAL {t} {$Config[TASK_COST_FLUSH_T]};
+    };
+    #LINE QUIET {#UNDELAY {task_cost_flush}};
+    #CLASS {task_module_rt} {ASSIGN} {#DELAY {task_cost_flush} {_task_cost_flush} {$t}};
+};
+
+#ALIAS {_task_apply_defaults} {
+    #IF {&{Task[DRIVER]} == 0 || "$Task[DRIVER]" == ""} {
+        #VARIABLE {Task[DRIVER]} {$TASK_DRIVERS[EVENT]};
+    };
+    #IF {&{Task[MIN_RUN_INTERVAL]} == 0} {
+        #VARIABLE {Task[MIN_RUN_INTERVAL]} {1};
+    };
+    #IF {&{Task[POLL_INTERVAL]} == 0} {
+        #VARIABLE {Task[POLL_INTERVAL]} {2};
+    };
+    #IF {&{Task[REFRESH_TIMEOUT]} == 0} {
+        #VARIABLE {Task[REFRESH_TIMEOUT]} {5};
+    };
+    #IF {&{Task[ROOM_SCAN_DEBOUNCE]} == 0} {
+        #VARIABLE {Task[ROOM_SCAN_DEBOUNCE]} {0.1};
+    };
+    #NOP {Teardown deadline (E10): a module may set more in its file.};
+    #IF {&{Task[TEARDOWN_TIMEOUT]} == 0} {
+        #VARIABLE {Task[TEARDOWN_TIMEOUT]} {120};
+    };
+    #NOP {Combat gate (task 10-25-fh-combat-gate R3): 0 = a fight task, no gate (its walks do not pause either).};
+    #IF {&{Task[COMBAT_GATE]} == 0} {
+        #VARIABLE {Task[COMBAT_GATE]} {1};
+    };
+    #IF {&{Task[COMBAT_GATE_CAP]} == 0} {
+        #VARIABLE {Task[COMBAT_GATE_CAP]} {60};
+    };
+    #NOP {Refresh probe (task 12-11-task-zero-idle R6): 1 always, 0 never, AUTO only while busy or fighting is known.};
+    #IF {&{Task[REFRESH_PROBE]} == 0 || "$Task[REFRESH_PROBE]" == ""} {
+        #VARIABLE {Task[REFRESH_PROBE]} {1};
+    };
+    #NOP {Slow refresh items (R5): Task[STATE_UPDATE_SLOW] goes out only when stale or older than SLOW_MAX_AGE.};
+    #IF {&{Task[SLOW_MAX_AGE]} == 0} {
+        #VARIABLE {Task[SLOW_MAX_AGE]} {300};
+    };
+
+    #UNDELAY {delay_task_room_scan};
+    #VARIABLE {Task[NEXT_RUN_AT]} {0};
+    #VARIABLE {Task[NEXT_REFRESH_AT]} {0};
+    #VARIABLE {Task[NEXT_RUN_AT_US]} {};
+    #VARIABLE {Task[NEXT_REFRESH_AT_US]} {};
+    #VARIABLE {Task[REFRESH_DEADLINE]} {0};
+    #VARIABLE {Task[REFRESH_SPENT]} {0};
+    #VARIABLE {Task[ROOM_SCAN_PENDING]} {0};
+    #VARIABLE {Task[RUNNING]} {0};
+    #VARIABLE {Task[RUN_DELAY_SET]} {0};
+    #VARIABLE {Task[TEARDOWN_STARTED]} {0};
+    #VARIABLE {Task[ENDING]} {};
+    #VARIABLE {Task[END_REASON]} {};
+    #VARIABLE {Task[STATE_WRITE_WARNED]} {0};
+    #VARIABLE {Task[TEARDOWN_AT]} {0};
+    #VARIABLE {Task[WALK_STOP]} {0};
+    #VARIABLE {Task[GATE_WAIT]} {0};
+    #VARIABLE {Task[GATE_SINCE]} {};
+    #VARIABLE {Task[SLOW_FRESH_GEN]} {-1};
+    #VARIABLE {Task[SLOW_SENT_GEN]} {-1};
+    #VARIABLE {Task[SLOW_PENDING]} {0};
+    #VARIABLE {Task[SLOW_AT]} {0};
+    _task_cost_reset;
+    _task_cost_arm;
+};
+
+#NOP 1 when the driver configuration is usable. Every problem is reported.;
+#FUNCTION {_task_config_valid} {
+    #LOCAL {valid} {1};
+
+    #SWITCH {"$Task[DRIVER]"} {
+        #CASE {"$TASK_DRIVERS[EVENT]"} {
+            #IF {&{Task[EVENT_HANDLER]} == 0 || "$Task[EVENT_HANDLER]" == ""} {
+                task_print_error {EVENT driver 缺少 Task[EVENT_HANDLER]。};
+                #LOCAL {valid} {0};
+            };
+            #IF {&{Task[STATE_UPDATE_FUNCTION]} == 0 || "$Task[STATE_UPDATE_FUNCTION]" == ""} {
+                task_print_error {EVENT driver 缺少 Task[STATE_UPDATE_FUNCTION]。};
+                #LOCAL {valid} {0};
+            };
+        };
+
+        #CASE {"$TASK_DRIVERS[LOCAL]"} {
+            #NOP LOCAL driver needs neither an event handler nor refresh commands.;
+        };
+
+        #CASE {"$TASK_DRIVERS[EXTERNAL]"} {
+            #NOP EXTERNAL driver is advanced through task_external_tick.;
+        };
+
+        #DEFAULT {
+            task_print_error {未知的 Task[DRIVER]: $Task[DRIVER]};
+            #LOCAL {valid} {0};
+        };
+    };
+    #RETURN {$valid};
+};
+
+#NOP {GamePort[TASK_PARAM] (a game port, task 12-11-activate-plan-fight): keys <p1>_<p2> of two-word modules that take the};
+#NOP {third word as an argument (Task[ARG], written after the module READ). No port: every three-word load reads the};
+#NOP {three-word path as before.};
+#NOP {_task_load {p1} {p2} {p3}: load task_<p1>[_<p2>[_<p3>]]. Over a live task this is a replace (E4, docs/};
+#NOP {task-workflow.md "Teardown flow"): its first teardown pass runs now (task_teardown, its walk stopped, not};
+#NOP {waited for), its old-only dependencies go after the new module is read, and one REPLACED end is published.};
+#ALIAS {_task_load} {
+    #NOP {A name first: a bad call leaves a live task alone.};
+    #IF {"%1" == ""} {
+        Error {[Task] 无法加载任务，缺少任务名称。};
+        #RETURN;
+    };
+    #NOP {A REPLACED subscriber must not load a task: the replace is half done (Task is the new one, no handler yet).};
+    #IF {&{TaskReplacing}} {
+        Error {[Task] 替换发布途中不能加载任务: %0};
+        #RETURN;
+    };
+    #NOP {Halt gate (task 10-24-fault-halt-across-reconnect E3): every task load (typed, mission, planner, preempt, resume)};
+    #NOP {is refused while halted and a live task is left alone. Literal compare: open without pkg_fault.};
+    #IF {"@FaultHalted{}" == "1"} {
+        #LOCAL {what} {task %1};
+        #IF {"%2" != ""} {
+            #LOCAL {what} {$what %2};
+        };
+        #IF {"%3" != ""} {
+            #LOCAL {what} {$what %3};
+        };
+        fault_start_refused {$what};
+        #RETURN;
+    };
+    #NOP {Drain gate (task 11-19-graceful-restart-drain): while a pre-restart drain holds the work, every load is refused;};
+    #NOP {the drain's own resume runs after the latch is cleared. Literal compare: open without pkg_drain.};
+    #IF {"@DrainLatched{}" == "1"} {
+        Info {[drain] 重启前排空中：不加载 task %1（drain off 解除）。};
+        #RETURN;
+    };
+    #NOP {Resume takeover gate: during INITIATION COMPLETE between resume_claim (7) and resume_run (45),};
+    #NOP {suppress default boot starters cleanly so the saved checkpoint runs without racing them.};
+    #IF {"@ResumeClaimed{}" == "1"} {
+        Info {[resume] 恢复接管中：忽略默认启动 task %1。};
+        #RETURN;
+    };
+    #NOP {Owner context (task 10-23-fh-resource-ownership E1): the old task's first pass, the new dependencies and the};
+    #NOP {first pump run with none; the caller's is restored at every exit, so the rest of a body that replaced itself};
+    #NOP {queues under its own, now dead, gen (the drain drops it).};
+    #LOCAL {own_prev} {};
+    #IF {&{OwnCtx}} {
+        #LOCAL {own_prev} {$OwnCtx};
+    };
+    #VARIABLE {OwnCtx} {};
+
+    #NOP {TaskGen (E12): one more per load. Read before the KILL below; written after the module READ through class};
+    #NOP {task_gen, which nothing KILLs (a variable of class task would be reset by every load).};
+    #LOCAL {gen} {1};
+    #IF {&{TaskGen}} {
+        #MATH {gen} {$TaskGen + 1};
+    };
+
+    #NOP {The old task, kept in locals: the re-read of this file below wipes Task.};
+    #LOCAL {replacing} {0};
+    #LOCAL {old_name} {};
+    #LOCAL {old_gen} {};
+    #LOCAL {old_prev} {};
+    #LOCAL {old_has_deps} {0};
+    #LOCAL {old_deps} {};
+    #LOCAL {old_extras} {};
+    #IF {&{Task[MODULE]}} {
+        #LOCAL {replacing} {1};
+        #LOCAL {old_name} {$Task[NAME]};
+        #LOCAL {old_gen} {$Task[GEN]};
+        #LOCAL {old_prev} {$Task[ENDING]};
+        #IF {&{Task[DEPENDENCY]}} {
+            #LOCAL {old_has_deps} {1};
+            #LOCAL {old_deps} {$Task[DEPENDENCY]};
+        };
+        #IF {&{Task[DEP_EXTRA]}} {
+            #LOCAL {old_extras} {$Task[DEP_EXTRA]};
+        };
+        #NOP {Always REPLACED, also over an ABORT / COMPLETE already requested (REASON keeps it) or a started teardown.};
+        #VARIABLE {Task[ENDING]} {REPLACED};
+        #VARIABLE {Task[END_REASON]} {$old_prev};
+        #VARIABLE {Task[RESULT]} {REPLACED};
+        #IF {"$Task[TEARDOWN_STARTED]" != "1"} {
+            #VARIABLE {Task[STATE]} {$TASK_STATES[STOPPING]};
+            _task_teardown_begin;
+        };
+    };
+
+    #NOP {A fresh load drops a stray task callback. A replace drops a walk armed after the first pass (B6 b).};
+    _task_cancel_travel;
+    class_kill {task};
+    class_read {task} {./pkg/pkg_task.tin};
+
+    #LOCAL {name} {};
+    #LOCAL {module} {};
+    #LOCAL {path} {};
+    #LOCAL {spec} {};
+    #LOCAL {arg} {};
+    #LOCAL {has_arg} {0};
+
+    #NOP {A parameterised module (GamePort[TASK_PARAM]): task a b <arg> reads ./tasks/a/task_a_b.tin and passes the third};
+    #NOP {word as Task[ARG]. An unregistered three-word call keeps the three-word path.};
+    #IF {"%3" != "" && &{GamePort[TASK_PARAM][%1_%2]}} {
+        #LOCAL {name} {%1_%2};
+        #LOCAL {module} {task_$name};
+        #LOCAL {path} {./tasks/%1/$module.tin};
+        #LOCAL {spec} {%1 %2 %3};
+        #LOCAL {arg} {%3};
+        #LOCAL {has_arg} {1};
+    };
+    #ELSEIF {"%3" != ""} {
+        #LOCAL {name} {%1_%2_%3};
+        #LOCAL {module} {task_$name};
+        #LOCAL {path} {./tasks/%1/%2/$module.tin};
+        #LOCAL {spec} {%1 %2 %3};
+    };
+    #ELSEIF {"%2" != ""} {
+        #LOCAL {name} {%1_%2};
+        #LOCAL {module} {task_$name};
+        #LOCAL {path} {./tasks/%1/$module.tin};
+        #LOCAL {spec} {%1 %2};
+    };
+    #ELSE {
+        #LOCAL {name} {%1};
+        #LOCAL {module} {task_$name};
+        #LOCAL {path} {./tasks/$module.tin};
+        #LOCAL {spec} {%1};
+    };
+
+    Info {读取任务 [$name] 模块 ...};
+    class_kill {task_module};
+    #NOP {The killed class held the wakes (R2); the new module starts with its external wake off.};
+    #VARIABLE {TaskWake[EXT_ON]} {0};
+    #VARIABLE {TaskWake[EXT_AT]} {};
+    class_read {task_module} {./tasks/abstract/task_base.tin};
+    class_read {task_module} {$path};
+    #VARIABLE {Task[NAME]} {$name};
+    #VARIABLE {Task[MODULE]} {$module};
+    #NOP {SPEC (E11): task $Task[SPEC] reloads this module. Both after the READ: task_base.tin wipes Task.};
+    #VARIABLE {Task[SPEC]} {$spec};
+    #IF {$has_arg} {
+        #VARIABLE {Task[ARG]} {$arg};
+    };
+    #VARIABLE {Task[GEN]} {$gen};
+    #CLASS {task_gen} {ASSIGN} {#VARIABLE {TaskGen} {$Task[GEN]}};
+
+    #IF {$replacing} {
+        #NOP {E7: a dependency only the old task listed goes with its extras; one both list stays (loadm below re-reads};
+        #NOP {it) with its extras, which the new task inherits; resident classes stay.};
+        #IF {$old_has_deps} {
+            #LOCAL {spare} {};
+            #IF {&{Task[DEPENDENCY]}} {
+                #LOCAL {new_pkg} {};
+                #FOREACH {$Task[DEPENDENCY][%*]} {new_pkg} {
+                    #LOCAL {spare[$new_pkg]} {1};
+                    #LOCAL {x} {};
+                    #FOREACH {$old_extras[$new_pkg][%*]} {x} {
+                        #IF {"$x" != ""} {
+                            #LOCAL {spare[$x]} {1};
+                        };
+                    };
+                };
+            };
+            _task_kill_deps {$old_deps} {$old_extras} {$spare};
+        };
+        Info {[Task] 替换任务 $old_name → $name};
+        #NOP {Before the new task's dependencies, handler and first pump: it has not acted yet.};
+        #VARIABLE {TaskReplacing} {1};
+        _task_publish_end {REPLACED} {$old_name} {$old_gen} {$old_prev};
+        #UNVARIABLE {TaskReplacing};
+    };
+
+    #NOP {E7: each load is bracketed by a class snapshot, so the classes it READs (extras) are KILLed with it.};
+    #IF {&{Task[DEPENDENCY]}} {
+        #LOCAL {pkg} {};
+        #FOREACH {$Task[DEPENDENCY][%*]} {pkg} {
+            #LOCAL {before} {@_TaskClassSet{}};
+            loadm {$pkg};
+            _task_record_extras {$pkg} {$before} {$old_extras[$pkg]};
+        };
+    };
+
+    _task_apply_defaults;
+    #IF {!@_task_config_valid{}} {
+        _task_end {ABORT} {CONFIG};
+        #VARIABLE {OwnCtx} {$own_prev};
+        #RETURN;
+    };
+
+    _task_register_event_handler;
+    #VARIABLE {Task[STATE]} {$TASK_STATES[SETUP]};
+    _task_pump {LOAD};
+    #VARIABLE {OwnCtx} {$own_prev};
+    #IF {&{Mission[STEP_STARTING]} == 0 && "@ResumeReady{}" == "1"} {
+        resume_checkpoint_save {transition};
+    };
+};
+
+#NOP The handler lives in class task_module_rt, so class_kill {task_module} at teardown removes it.;
+#NOP Re-registering the same handler replaces it.;
+#ALIAS {_task_register_event_handler} {
+    #IF {"$Task[DRIVER]" != "$TASK_DRIVERS[EVENT]"} {
+        #RETURN;
+    };
+
+    #CLASS {task_module_rt} {OPEN};
+    #EVENT {VARIABLE UPDATED $Task[EVENT_HANDLER]} {
+        _task_receive_event;
+    };
+    #CLASS {task_module_rt} {CLOSE};
+};
+
+#NOP One policy cycle per requested snapshot: when a room-scan cycle already ran while this;
+#NOP refresh was in flight, its matching event only probes completion (SPENT).;
+#ALIAS {_task_receive_event} {
+    #IF {&{Task[MODULE]} == 0} {
+        #RETURN;
+    };
+    #IF {"$Task[EVENT_HANDLER]" === "Hooks[ROOM_SCAN][COMPLETE][task]" && "@TravelTransit{}" == "1"} {
+        #RETURN;
+    };
+    #IF {"$Task[EVENT_HANDLER]" === "Hooks[ROOM_UPDATE][COMPLETE][task]" && "@TravelTransit{1}" == "1"} {
+        #RETURN;
+    };
+
+    #LOCAL {source} {EVENT};
+    #IF {$Task[REFRESH_SPENT] && @TaskRefreshInFlight{}} {
+        #LOCAL {source} {SPENT};
+    };
+    #NOP {Cost (M0): an answer to a sent refresh (deadline set) is classified by the pass it feeds.};
+    _task_cost {event_rx};
+    #LOCAL {is_refresh} {0};
+    #IF {"$Task[REFRESH_DEADLINE]" != "" && "$Task[REFRESH_DEADLINE]" != "0"} {
+        #LOCAL {is_refresh} {1};
+        _task_cost {refresh_read};
+    };
+    #VARIABLE {Task[REFRESH_SPENT]} {0};
+    #VARIABLE {Task[REFRESH_DEADLINE]} {0};
+    #NOP {R5: the slow items sent with this refresh are answered: fresh as of the state generation they were sent at.};
+    #IF {"$Task[SLOW_PENDING]" == "1"} {
+        #VARIABLE {Task[SLOW_PENDING]} {0};
+        #VARIABLE {Task[SLOW_FRESH_GEN]} {$Task[SLOW_SENT_GEN]};
+        #VARIABLE {Task[SLOW_AT]} {@Epoch{}};
+    };
+
+    #IF {"$Task[STATE]" == "$TASK_STATES[STOPPING]" || "$Task[TEARDOWN_STARTED]" == "1"} {
+        _task_pump {EVENT};
+        #RETURN;
+    };
+
+    #IF {"$Task[STATE]" != "$TASK_STATES[SETUP]"
+        && "$Task[STATE]" != "$TASK_STATES[RUN]"} {
+        #IF {$is_refresh} {
+            _task_cost {refresh_unread};
+        };
+        #RETURN;
+    };
+
+    #IF {$is_refresh == 0} {
+        _task_pump {$source};
+        #RETURN;
+    };
+    #LOCAL {gen} {$Task[GEN]};
+    #LOCAL {state0} {$Task[STATE]};
+    #LOCAL {issued0} {@_TaskCostG{issued}};
+    #LOCAL {idle0} {@_TaskCostIdle{}};
+    _task_pump {$source};
+    #IF {&{Task[MODULE]} == 0 || "$Task[GEN]" !== "$gen" || "$Task[STATE]" != "$state0"
+        || "$Task[ENDING]" != "" || @_TaskCostG{issued} != $issued0} {
+        _task_cost {refresh_acted};
+    };
+    #ELSEIF {@_TaskCostIdle{} != $idle0} {
+        _task_cost {refresh_unread};
+    };
+    #ELSE {
+        _task_cost {refresh_polled};
+    };
+};
+
+#ALIAS {_task_schedule_room_scan} {
+    #UNDELAY {delay_task_room_scan};
+    #DELAY {delay_task_room_scan} {
+        _task_flush_room_scan;
+    } {$Task[ROOM_SCAN_DEBOUNCE]};
+};
+
+#NOP Room scans are complete published snapshots, regardless of their source.;
+#NOP Coalesce a burst and let an ordinary task cycle consume the pending scan first.;
+#ALIAS {_task_receive_room_scan} {
+    #IF {&{Task[MODULE]} == 0 || "$Task[DRIVER]" != "$TASK_DRIVERS[EVENT]"} {
+        #RETURN;
+    };
+    #IF {@TaskEnding{}} {
+        #RETURN;
+    };
+    #IF {"@TravelTransit{}" == "1"} {
+        #RETURN;
+    };
+
+    #IF {"$Task[STATE]" != "$TASK_STATES[SETUP]"
+        && "$Task[STATE]" != "$TASK_STATES[RUN]"} {
+        #RETURN;
+    };
+
+    #VARIABLE {Task[ROOM_SCAN_PENDING]} {1};
+    _task_schedule_room_scan;
+};
+
+#ALIAS {_task_consume_room_scan} {
+    #VARIABLE {Task[ROOM_SCAN_PENDING]} {0};
+};
+
+#ALIAS {_task_flush_room_scan} {
+    #IF {&{Task[MODULE]} == 0 || "$Task[DRIVER]" != "$TASK_DRIVERS[EVENT]"} {
+        #RETURN;
+    };
+    #IF {@TaskEnding{}} {
+        #RETURN;
+    };
+
+    #IF {"$Task[STATE]" != "$TASK_STATES[SETUP]"
+        && "$Task[STATE]" != "$TASK_STATES[RUN]"} {
+        #RETURN;
+    };
+
+    #IF {!$Task[ROOM_SCAN_PENDING]} {
+        #RETURN;
+    };
+
+    #IF {$Task[RUNNING]} {
+        _task_schedule_room_scan;
+        #RETURN;
+    };
+
+    #VARIABLE {Task[NEXT_RUN_AT]} {@Epoch{}};
+    _task_pump {ROOM_SCAN};
+};
+
+#NOP {The pump (task 12-11-task-zero-idle R2): one pass, then the next wake (_task_arm). There is no 1 Hz ticker: a};
+#NOP {wait with a known end (cooldown, refresh due, refresh in flight, teardown poll) arms task_pump_wake for it; a wait};
+#NOP {a hook ends (travel, combat gate, an EXTERNAL run) arms none.};
+#ALIAS {_task_pump} {
+    _task_pump_pass {%1};
+    _task_arm;
+};
+
+#ALIAS {_task_pump_pass} {
+    #IF {&{Task[MODULE]} == 0} {
+        #RETURN;
+    };
+
+    _task_cost {pass};
+    #VARIABLE {TaskWake[PASS_AT]} {@Epoch{}};
+    #IF {&{Task[RUNNING]} && $Task[RUNNING]} {
+        _task_cost {idle_running};
+        #RETURN;
+    };
+
+    #LOCAL {source} {%1};
+    #IF {"$source" == ""} {
+        #LOCAL {source} {TICK};
+    };
+
+    #NOP {A started teardown only advances. A state a module wrote meanwhile is reverted (one Warn per task).};
+    #IF {"$Task[TEARDOWN_STARTED]" == "1"} {
+        #IF {"$Task[STATE]" != "$TASK_STATES[STOPPING]"} {
+            #IF {"$Task[STATE_WRITE_WARNED]" != "1"} {
+                #VARIABLE {Task[STATE_WRITE_WARNED]} {1};
+                Warn {[Task] 停止中忽略状态写入: $Task[STATE]};
+            };
+            #VARIABLE {Task[STATE]} {$TASK_STATES[STOPPING]};
+        };
+        _task_teardown;
+        #RETURN;
+    };
+
+    #NOP {A terminal state the module wrote is a request too; the latch keeps an earlier one.};
+    #IF {"$Task[STATE]" == "$TASK_STATES[ABORT]"} {
+        _task_end {ABORT} {MODULE};
+    };
+    #ELSEIF {"$Task[STATE]" == "$TASK_STATES[COMPLETE]"} {
+        _task_end {COMPLETE} {MODULE};
+    };
+
+    #NOP {The latch wins over whatever state a module wrote after it (TRAVEL, SETUP).};
+    #IF {"$Task[ENDING]" != "" || "$Task[STATE]" == "$TASK_STATES[STOPPING]"} {
+        #IF {"$Task[ENDING]" != ""} {
+            #VARIABLE {Task[RESULT]} {$Task[ENDING]};
+        };
+        #VARIABLE {Task[STATE]} {$TASK_STATES[STOPPING]};
+        _task_teardown;
+        #RETURN;
+    };
+
+    #NOP {Combat gate wait (D10): no refresh (yunqi 1 answers in a fight too) and no pass until the gate's ready; a};
+    #NOP {state event may still finish the task.};
+    #IF {"$Task[GATE_WAIT]" == "1"} {
+        #IF {("$source" == "EVENT" || "$source" == "SPENT") && "$Task[STATE]" == "$TASK_STATES[RUN]"} {
+            _task_cost {probe};
+            _task_guarded {_task_probe_completion};
+        } {
+            _task_cost {idle_gate};
+        };
+        #RETURN;
+    };
+
+    #LOCAL {now} {@Epoch{}};
+    #IF {"$source" == "SPENT"
+        || (&{Task[NEXT_RUN_AT]} && $now < $Task[NEXT_RUN_AT])} {
+        #IF {("$source" == "EVENT" || "$source" == "SPENT")
+            && "$Task[STATE]" == "$TASK_STATES[RUN]"} {
+            _task_cost {probe};
+            _task_guarded {_task_probe_completion};
+        } {
+            _task_cost {idle_cooldown};
+        };
+        #RETURN;
+    };
+
+    #NOP The in-flight refresh was requested before this cycle, so its answer must not run policy again.;
+    #IF {"$source" == "ROOM_SCAN" && @TaskRefreshInFlight{}} {
+        #VARIABLE {Task[REFRESH_SPENT]} {1};
+    };
+
+    #SWITCH {$Task[STATE]} {
+        #CASE {$TASK_STATES[SETUP]} {
+            #IF {"$Task[DRIVER]" == "$TASK_DRIVERS[EVENT]"
+                && "$source" != "EVENT"
+                && "$source" != "ROOM_SCAN"} {
+                _task_request_refresh;
+            } {
+                _task_guarded {_task_setup};
+            };
+            #RETURN;
+        };
+
+        #CASE {$TASK_STATES[RUN]} {
+            #SWITCH {"$Task[DRIVER]"} {
+                #CASE {"$TASK_DRIVERS[LOCAL]"} {
+                    #IF {"$source" == "TICK"} {
+                        _task_guarded {_task_execute};
+                    } {
+                        _task_cost {idle_source};
+                    };
+                };
+
+                #CASE {"$TASK_DRIVERS[EXTERNAL]"} {
+                    #IF {"$source" == "EXTERNAL"} {
+                        _task_guarded {_task_execute};
+                    } {
+                        _task_cost {idle_source};
+                    };
+                };
+
+                #CASE {"$TASK_DRIVERS[EVENT]"} {
+                    #IF {"$source" == "EVENT" || "$source" == "ROOM_SCAN"} {
+                        _task_guarded {_task_execute};
+                        #RETURN;
+                    };
+
+                    #IF {&{Task[NEXT_REFRESH_AT]} == 0 || $now >= $Task[NEXT_REFRESH_AT]} {
+                        _task_request_refresh;
+                    } {
+                        _task_cost {idle_not_due};
+                    };
+                };
+            };
+            #RETURN;
+        };
+
+        #CASE {$TASK_STATES[TRAVEL]} {
+            _task_cost {idle_travel};
+            #RETURN;
+        };
+
+        #DEFAULT {
+            task_print_error {未知的任务状态: $Task[STATE]};
+            _task_end {ABORT} {STATE};
+            #RETURN;
+        };
+    };
+};
+
+#NOP The only owner of Task[RUNNING]: set around one cycle, cleared when it returns.;
+#NOP A cycle that unloaded or replaced the task leaves the new Task alone.;
+#NOP {The cycle runs in the owner context T<gen> (E1): what it queues in CE, the bare callbacks it arms and the walks};
+#NOP {it starts are this generation's. The caller's context is restored after it.};
+#ALIAS {_task_guarded} {
+    #VARIABLE {Task[RUNNING]} {1};
+    #LOCAL {active_module} {$Task[MODULE]};
+    #LOCAL {own_prev} {};
+    #IF {&{OwnCtx}} {
+        #LOCAL {own_prev} {$OwnCtx};
+    };
+    #IF {"$Task[GEN]" != ""} {
+        #VARIABLE {OwnCtx} {T$Task[GEN]};
+    } {
+        #VARIABLE {OwnCtx} {};
+    };
+    %1;
+    #VARIABLE {OwnCtx} {$own_prev};
+    #IF {&{Task[MODULE]} && "$Task[MODULE]" == "$active_module"} {
+        #VARIABLE {Task[RUNNING]} {0};
+    };
+};
+
+#NOP 1 when a KO holds a non-LOCAL task. It extends the cooldown.;
+#FUNCTION {_task_ko_gated} {
+    #IF {"$Task[DRIVER]" != "$TASK_DRIVERS[LOCAL]" && "$Char[State][ko]" == "1"} {
+        task_one_time_delay {30};
+        #RETURN {1};
+    };
+    #RETURN {0};
+};
+
+#NOP {@_task_combat_gated{SETUP|RUN} (task 10-25-fh-combat-gate R3): 1 when the pass must return because of a fight or};
+#NOP {busy. LOCAL tasks are never gated. Task[COMBAT_GATE] 0 (a fight task) keeps the old branches verbatim (D11), but};
+#NOP {its @TaskCombatGateSkip{} 1 skips the setup surrender (task 12-09-kill-mode-live-fixes).};
+#NOP {Gated: a ghost never waits (Q4); @TaskCombatGateSkip{} 1 (a module function, prepare_fight) skips the gate; else};
+#NOP {a suspected fight or busy starts the R1 wait (CombatAndBusyCheck, owner T<gen>) and the passes stop until its};
+#NOP {ready. GATE_SINCE spans re-gates without a clean pass between, so COMBAT_GATE_CAP bounds one fight (Q1 (b)).};
+#FUNCTION {_task_combat_gated} {
+    #IF {"$Task[DRIVER]" == "$TASK_DRIVERS[LOCAL]"} {
+        #RETURN {0};
+    };
+    #IF {"$Task[COMBAT_GATE]" == "0"} {
+        #NOP {@TaskCombatGateSkip{} 1: the fight task leaves the fight itself (kill training: surrender ends no kill fight);};
+        #NOP {setup runs in combat, still waits out busy.};
+        #IF {"%1" == "SETUP" && $Char[State][combat] && "@TaskCombatGateSkip{}" != "1"} {
+            #IF {&{GamePort[SURRENDER]} && "$GamePort[SURRENDER]" != ""} {
+                CE {$GamePort[SURRENDER]};
+            };
+            task_delayed;
+            #RETURN {1};
+        };
+        #IF {"%1" == "SETUP" && $Char[State][busy]} {
+            task_one_time_delay {1};
+            #RETURN {1};
+        };
+        #NOP {RUN: the old busy branch runs after the room check, in _task_execute (review #2: the old order).};
+        #RETURN {0};
+    };
+    #IF {"@TaskCombatGateSkip{}" == "1"} {
+        #RETURN {0};
+    };
+    #IF {"$Task[GATE_WAIT]" == "1"} {
+        #RETURN {1};
+    };
+    #IF {"@CombatSuspected{}" != "1"} {
+        #VARIABLE {Task[GATE_SINCE]} {};
+        #RETURN {0};
+    };
+    _task_gate_arm;
+    #RETURN {1};
+};
+
+#ALIAS {_task_gate_arm} {
+    #LOCAL {now} {@Epoch{}};
+    #IF {"$Task[GATE_SINCE]" == ""} {
+        #VARIABLE {Task[GATE_SINCE]} {$now};
+    };
+    #LOCAL {secs} {@Math{$Task[COMBAT_GATE_CAP] - ($now - $Task[GATE_SINCE])}};
+    #IF {$secs < 1} {
+        #LOCAL {secs} {1};
+    };
+    #VARIABLE {Task[GATE_WAIT]} {1};
+    #IF {"$Char[State][combat]" == "1" || "$CombatBusyCheck[KILL_AT]" != ""} {
+        Info {[Task] $Task[NAME] 战斗中，暂停并尝试脱离战斗（最多 $secs 秒）。};
+    } {
+        Debug {[Task] $Task[NAME] 忙，等待空闲。};
+    };
+    CombatAndBusyCheck {T$Task[GEN]} {_task_gate_ready $Task[GEN]} {_task_gate_timeout $Task[GEN]} {$secs};
+};
+
+#NOP {The R1 free round: the next pass runs on a fresh snapshot (D10).};
+#ALIAS {_task_gate_ready} {
+    #IF {&{Task[MODULE]} == 0 || "$Task[GEN]" !== "%1" || @TaskEnding{}} {
+        #RETURN;
+    };
+    #VARIABLE {Task[GATE_WAIT]} {0};
+    Debug {[Task] $Task[NAME] 已空闲，继续。};
+    task_one_time_delay {0};
+    task_force_refresh;
+};
+
+#NOP {The cap: a KO cannot leave the fight and a busy-only wait has no cap (D18, D19), both wait again; a fight ends};
+#NOP {the task ABORT COMBAT (Q1 (b)). Only Char[State][combat] tells a fight here: the surrender probes answered for};
+#NOP {60 s (the combat lines of the overlay's event bus set it, the no-fight answer clears it); a kill attempt (KILL_AT) never cleared by};
+#NOP {a free round is no fight on its own.};
+#ALIAS {_task_gate_timeout} {
+    #IF {&{Task[MODULE]} == 0 || "$Task[GEN]" !== "%1" || @TaskEnding{}} {
+        #RETURN;
+    };
+    #VARIABLE {Task[GATE_WAIT]} {0};
+    #IF {"$Char[State][ko]" == "1" || "$Char[State][combat]" != "1"} {
+        #VARIABLE {Task[GATE_SINCE]} {};
+        _task_gate_arm;
+        #RETURN;
+    };
+    Warn {[Task] $Task[NAME] 无法脱离战斗（$Task[COMBAT_GATE_CAP] 秒），任务中止。};
+    _task_end {ABORT} {COMBAT};
+};
+
+#NOP A fresh state event may finish a task without authorizing another action.;
+#ALIAS {_task_probe_completion} {
+    #LOCAL {active_module} {$Task[MODULE]};
+    #LOCAL {complete} {@IsTaskComplete{}};
+
+    #IF {&{Task[MODULE]} == 0 || "$Task[MODULE]" != "$active_module"} {
+        #RETURN;
+    };
+
+    #IF {"$complete" == "1"} {
+        _task_end {COMPLETE} {};
+    };
+};
+
+#ALIAS {_task_setup} {
+    #VARIABLE {Task[RUN_DELAY_SET]} {0};
+    #LOCAL {active_module} {$Task[MODULE]};
+
+    #IF {@_task_ko_gated{}} {
+        #RETURN;
+    };
+    #IF {@_task_combat_gated{SETUP}} {
+        #RETURN;
+    };
+
+    #LOCAL {condition_valid} {@IsTaskConditionValid{}};
+    #IF {"$condition_valid" != "1"} {
+        task_print_error {($condition_valid) 任务前置条件不满足。};
+        _task_end {ABORT} {CONDITION:$condition_valid};
+        #RETURN;
+    };
+
+    #IF {!@_task_room_ready{}} {
+        #RETURN;
+    };
+
+    _task_consume_room_scan;
+    #LOCAL {issued0} {@_TaskCostG{issued}};
+    task_setup;
+
+    #IF {&{Task[MODULE]} == 0 || "$Task[MODULE]" != "$active_module"} {
+        #RETURN;
+    };
+
+    #IF {"$Task[STATE]" == "$TASK_STATES[SETUP]"} {
+        #VARIABLE {Task[STATE]} {$TASK_STATES[RUN]};
+        #NOP {F4 (task 12-11-task-zero-idle): a setup that issued nothing and asked for no delay changed nothing the snapshot};
+        #NOP {shows, so the first RUN cycle runs on it now instead of waiting for a second refresh.};
+        #IF {"$Task[DRIVER]" == "$TASK_DRIVERS[EVENT]" && "$Task[ENDING]" == "" && !$Task[RUN_DELAY_SET]
+            && @_TaskCostG{issued} == $issued0} {
+            _task_execute;
+            #RETURN;
+        };
+    };
+    _task_finish_cycle;
+};
+
+#ALIAS {_task_execute} {
+    #VARIABLE {Task[RUN_DELAY_SET]} {0};
+    #LOCAL {active_module} {$Task[MODULE]};
+
+    #IF {@_task_ko_gated{}} {
+        #RETURN;
+    };
+
+    #LOCAL {condition_valid} {@IsTaskConditionValid{}};
+    #IF {"$condition_valid" != "1"} {
+        task_print_error {($condition_valid) 任务运行条件不再满足。};
+        _task_end {ABORT} {CONDITION:$condition_valid};
+        #RETURN;
+    };
+
+    #LOCAL {complete} {@IsTaskComplete{}};
+    #IF {"$complete" == "1"} {
+        _task_end {COMPLETE} {};
+        #RETURN;
+    };
+
+    #NOP {D9: before the room check, so task_travel never starts a walk in a fight.};
+    #IF {@_task_combat_gated{RUN}} {
+        #RETURN;
+    };
+
+    #IF {!@_task_room_ready{}} {
+        #RETURN;
+    };
+
+    #NOP {A fight task (Task[COMBAT_GATE] 0) keeps the old run busy branch verbatim, after the room check: it walks to};
+    #NOP {its room while busy (task 10-25-fh-combat-gate D11).};
+    #IF {"$Task[COMBAT_GATE]" == "0" && "$Task[DRIVER]" != "$TASK_DRIVERS[LOCAL]" && "$Char[State][busy]" == "1"} {
+        #IF {&{GamePort[BUSY_NUDGE]} && "$GamePort[BUSY_NUDGE]" != ""} {
+            cmd_transient {$GamePort[BUSY_NUDGE]};
+        };
+        task_one_time_delay {1};
+        #RETURN;
+    };
+
+    _task_consume_room_scan;
+    task_run;
+
+    #IF {&{Task[MODULE]} == 0 || "$Task[MODULE]" != "$active_module"} {
+        #RETURN;
+    };
+
+    _task_finish_cycle;
+};
+
+#ALIAS {_task_finish_cycle} {
+    #LOCAL {now} {@Epoch{}};
+
+    #IF {!$Task[RUN_DELAY_SET]} {
+        task_one_time_delay {$Task[MIN_RUN_INTERVAL]};
+    };
+
+    #VARIABLE {Task[NEXT_REFRESH_AT]} {@Math{$now + $Task[POLL_INTERVAL]}};
+
+    _task_due_us {NEXT_REFRESH_AT} {$Task[POLL_INTERVAL]};
+    #VARIABLE {Task[RUN_DELAY_SET]} {0};
+};
+
+#NOP 1 when the task may act in the current room. Otherwise it travels, waits, or aborts.;
+#FUNCTION {_task_room_ready} {
+    #IF {&{Task[ROOM]} == 0 || "$Task[ROOM]" == ""} {
+        #RETURN {1};
+    };
+    #NOP {The current room is unknown (before the first room after login, or while a room scan rebuilds Env:};
+    #NOP {pkg/map/map_events.tin clears it). Wait instead of walking from an empty src; the 1 s delay retries};
+    #NOP {SETUP (an EVENT task also resumes on the room update). Checked before @IsRoomEqualToCurrentRoom: an};
+    #NOP {unknown room never equals Task[ROOM], and @ResolveRoomId would warn on every retry. Bounded (E13): Warn, then};
+    #NOP {ABORT ROOM_UNKNOWN. From LOOK s on, with no walk live (a walk empties Env at every arrival), the room is asked for};
+    #NOP {again (GamePort[ROOM_LOOK]) at most every LOOK_EVERY s (task 12-11-travel-zero-stuck R4; before: no look, task};
+    #NOP {10-23-travel-empty-src-segfault Q2, which kept login quiet: the server shows the first room by itself).};
+    #LOCAL {now} {@Epoch{}};
+    #IF {&{Env[room_key]} == 0 || "$Env[room_key]" == ""} {
+        #IF {"$Task[ROOM_WAIT][UNKNOWN_SINCE]" == ""} {
+            #VARIABLE {Task[ROOM_WAIT][UNKNOWN_SINCE]} {$now};
+            #VARIABLE {Task[ROOM_WAIT][UNKNOWN_WARNED]} {0};
+            #VARIABLE {Task[ROOM_WAIT][UNKNOWN_LOOK]} {0};
+        };
+        #LOCAL {waited} {@Math{$now - $Task[ROOM_WAIT][UNKNOWN_SINCE]}};
+        #IF {$waited >= $TASK_ROOM_WAIT[UNKNOWN][MAX]} {
+            task_print_error {当前房间未知已 $waited 秒，放弃任务。};
+            _task_end {ABORT} {ROOM_UNKNOWN};
+            #RETURN {0};
+        };
+        #IF {$waited >= $TASK_ROOM_WAIT[UNKNOWN][WARN] && "$Task[ROOM_WAIT][UNKNOWN_WARNED]" != "1"} {
+            #VARIABLE {Task[ROOM_WAIT][UNKNOWN_WARNED]} {1};
+            Warn {[Task] 当前房间未知，已等 $waited 秒};
+        };
+        #IF {$waited >= $TASK_ROOM_WAIT[UNKNOWN][LOOK] && "$Travel[started]" != "1" && &{GamePort[ROOM_LOOK]} && "$GamePort[ROOM_LOOK]" != ""} {
+            #IF {$now - $Task[ROOM_WAIT][UNKNOWN_LOOK] >= $TASK_ROOM_WAIT[UNKNOWN][LOOK_EVERY]} {
+                #VARIABLE {Task[ROOM_WAIT][UNKNOWN_LOOK]} {$now};
+                Info {[Task] 当前房间未知已 $waited 秒，重新查看房间};
+                cmd_transient {$GamePort[ROOM_LOOK]};
+            };
+        };
+        task_one_time_delay {1};
+        #RETURN {0};
+    };
+    #NOP {A known room ends the unknown wait. The busy clock goes on: behind a moving walk every arrival empties Env.};
+    #IF {&{Task[ROOM_WAIT][UNKNOWN_SINCE]}} {
+        #UNVARIABLE {Task[ROOM_WAIT][UNKNOWN_SINCE]};
+        #UNVARIABLE {Task[ROOM_WAIT][UNKNOWN_WARNED]};
+        #UNVARIABLE {Task[ROOM_WAIT][UNKNOWN_LOOK]};
+    };
+    #NOP A room Loc cannot tell from its twins is not the task room yet: the walk probes first.;
+    #IF {@IsRoomEqualToCurrentRoom{$Task[ROOM]} && !@LocNeedsProbe{}} {
+        #IF {&{Task[ROOM_WAIT]}} {
+            #UNVARIABLE {Task[ROOM_WAIT]};
+        };
+        #IF {&{Task[TRAVEL_FAILS]}} {
+            #UNVARIABLE {Task[TRAVEL_FAILS]};
+        };
+        #IF {&{Task[NOROUTE]}} {
+            #UNVARIABLE {Task[NOROUTE]};
+        };
+        #RETURN {1};
+    };
+
+    #NOP {Another walk or scan wait owns the slot. Retry, bounded (E13): Warn naming the holder, then ABORT ROOM_BUSY.};
+    #IF {"$Travel[started]" == "1" || @CallbackArmed{}} {
+        #IF {"$Task[ROOM_WAIT][BUSY_SINCE]" == ""} {
+            #VARIABLE {Task[ROOM_WAIT][BUSY_SINCE]} {$now};
+            #VARIABLE {Task[ROOM_WAIT][BUSY_WARNED]} {0};
+        };
+        #LOCAL {waited} {@Math{$now - $Task[ROOM_WAIT][BUSY_SINCE]}};
+        #IF {$waited >= $TASK_ROOM_WAIT[BUSY][MAX]} {
+            task_print_error {等待行走结束已 $waited 秒，放弃任务（目的地 $Travel[DEST]，callback $Callback[OWNER]）。};
+            _task_end {ABORT} {ROOM_BUSY};
+            #RETURN {0};
+        };
+        #IF {$waited >= $TASK_ROOM_WAIT[BUSY][WARN] && "$Task[ROOM_WAIT][BUSY_WARNED]" != "1"} {
+            #VARIABLE {Task[ROOM_WAIT][BUSY_WARNED]} {1};
+            Warn {[Task] 等待行走结束 $waited 秒：目的地 $Travel[DEST]，callback $Callback[OWNER]/$Callback[ON_ARRIVE]，停止中 @TravelStopping{}};
+        };
+        task_one_time_delay {1};
+        #RETURN {0};
+    };
+
+    #NOP {A ban wait in force (task 12-09-noroute-bound): no walk until the ban expires, so the re-checks call no};
+    #NOP {pathfinding and log nothing. Task[NOROUTE] lives outside Task[ROOM_WAIT], which every walk start drops; the};
+    #NOP {arrival above drops it. Another src (the character was moved) ends the wait: the walk is tried from there.};
+    #IF {&{Task[NOROUTE][UNTIL]} && "$Task[NOROUTE][SRC]" === "$Env[room_id]" && $now < $Task[NOROUTE][UNTIL]} {
+        task_progress;
+        _task_noroute_delay {$Task[NOROUTE][UNTIL]};
+        #RETURN {0};
+    };
+
+    #NOP {Arrival and failure both resume SETUP, which re-checks the room and retries; a failure is counted first};
+    #NOP {(_task_travel_failed, TASK_TRAVEL_FAIL_MAX).};
+    task_travel {$Task[ROOM]} {_task_resume_from_travel} {_task_travel_failed};
+    #IF {"$Task[STATE]" == "$TASK_STATES[TRAVEL]"} {
+        #RETURN {0};
+    };
+
+    _task_noroute;
+    #RETURN {0};
+};
+
+#NOP {_task_noroute: the walk to Task[ROOM] was refused (task 12-09-noroute-bound, docs/task-workflow.md "Room and travel};
+#NOP {flow"). Game port @TravelBanUntil > 0: only edge bans cut the route; the task stays live and waits for the earliest};
+#NOP {to expire (R1), a further distinct ban after TASK_NOROUTE[BAN_WAITS] halts. 0: a permanent no-route ends ABORT};
+#NOP {NO_ROUTE; the same src -> dest again within TASK_NOROUTE[REPEAT_T] halts (R2; TaskNoRoute outlives the task).};
+#NOP {A value that is no number (a stub overlay without the port) reads as 0.};
+#ALIAS {_task_noroute} {
+    #LOCAL {retry_n} {0};
+    #WHILE {$retry_n < 8} {
+        #IF {"@TaskTravelRetry{NO_ROUTE;$Task[ROOM]}" !== "1"} {
+            #BREAK;
+        };
+        #MATH {retry_n} {$retry_n + 1};
+        #IF {&{Task[NOROUTE]}} {
+            #UNVARIABLE {Task[NOROUTE]};
+        };
+        #LOCAL {cond} {@IsTaskConditionValid{}};
+        #IF {"$cond" != "1"} {
+            task_print_error {($cond) 任务条件不再满足。};
+            _task_end {ABORT} {CONDITION:$cond};
+            #RETURN;
+        };
+        #IF {@TaskEnding{} || &{Task[ROOM]} == 0 || "$Task[ROOM]" == ""} {
+            #RETURN;
+        };
+        task_travel {$Task[ROOM]} {_task_resume_from_travel} {_task_travel_failed};
+        #IF {"$Task[STATE]" == "$TASK_STATES[TRAVEL]"} {
+            #RETURN;
+        };
+    };
+    #LOCAL {now} {@Epoch{}};
+    #LOCAL {src} {$Env[room_id]};
+    #LOCAL {until} {@TravelBanUntil{$src;$Task[ROOM]}};
+    #IF {"$until" != "%+1..d"} {
+        #LOCAL {until} {0};
+    };
+    #IF {$until > $now} {
+        #IF {"$Task[NOROUTE][UNTIL]" !== "$until"} {
+            #LOCAL {waits} {1};
+            #IF {&{Task[NOROUTE][WAITS]}} {
+                #MATH {waits} {$Task[NOROUTE][WAITS] + 1};
+            };
+            #IF {$waits > $TASK_NOROUTE[BAN_WAITS]} {
+                task_print_error {前往任务房间 $Task[ROOM] 的路线又被停用的边截断（已等过 $TASK_NOROUTE[BAN_WAITS] 次），停机。};
+                fault_halt {NO_ROUTE};
+                #RETURN;
+            };
+            #VARIABLE {Task[NOROUTE]} {{SRC} {$src} {UNTIL} {$until} {WAITS} {$waits}};
+            #LOCAL {left} {0};
+            #MATH {left} {$until - $now};
+            Warn {[Task] 前往任务房间 $Task[ROOM] 的路线被停用的边截断，$left 秒后再走（第 $waits 次等待）};
+        };
+        task_progress;
+        _task_noroute_delay {$until};
+        #RETURN;
+    };
+    #IF {"$TaskNoRoute[SRC]" === "$src" && "$TaskNoRoute[DEST]" === "$Task[ROOM]" && $now - $TaskNoRoute[AT] < $TASK_NOROUTE[REPEAT_T]} {
+        task_print_error {$TASK_NOROUTE[REPEAT_T] 秒内第二次无法前往任务房间: $Task[ROOM]（从 $src），停机。};
+        fault_halt {NO_ROUTE};
+        #RETURN;
+    };
+    #VARIABLE {TaskNoRoute} {{SRC} {$src} {DEST} {$Task[ROOM]} {AT} {$now}};
+    task_print_error {无法前往任务房间: $Task[ROOM]};
+    _task_end {ABORT} {NO_ROUTE};
+};
+
+#NOP {_task_noroute_delay {until}: re-check SETUP at the ban's expiry, at most 60 s ahead (the watchdog sees the progress).};
+#ALIAS {_task_noroute_delay} {
+    #LOCAL {d} {0};
+    #MATH {d} {%1 - @Epoch{} + 1};
+    #IF {$d > 60} {
+        #LOCAL {d} {60};
+    };
+    #IF {$d < 1} {
+        #LOCAL {d} {1};
+    };
+    task_one_time_delay {$d};
+};
+
+#NOP Task-owned travel: task_travel {room} {on_arrive} [{on_fail}] [{TEARDOWN}] [{pipe}], alias names only.;
+#NOP {pipe: the walk's pipe reserve (bucket slots kept free for what the task sends on arrival; task};
+#NOP {12-05-travel-pipelined-walker E1 / E9): kept by the callback across a deferred start, handed to @Travel.};
+#NOP Enters TRAVEL only when this call left its own callback armed. Teardown and a;
+#NOP replacing load cancel it, so a task alias never fires after its task is gone.;
+#NOP {An ending task walks no more, except a teardown walk (4th argument TEARDOWN, B6 b: a catch is delivered};
+#NOP {first; never after a DEAD / DISCONNECTED end, task 10-23-fh-fault-tolerance E4). It arms the callback without changing STATE and is recorded in Task[TEARDOWN_WALK]; the first teardown};
+#NOP {pass spares it, a replace and the teardown deadline end it. The same argument on a task that is not ending marks};
+#NOP {the walk as one that finishes the job (Task[FINISH_WALK]): if the task ends while it is under way, the first};
+#NOP {pass makes it the teardown walk instead of stopping it (B6 in flight b).};
+#ALIAS {task_travel} {
+    #IF {&{Task[MODULE]} == 0} {
+        #RETURN;
+    };
+    #LOCAL {teardown_walk} {0};
+    #IF {@TaskEnding{}} {
+        #IF {"%4" !== "TEARDOWN" || "$Task[ENDING]" === "DEAD" || "$Task[ENDING]" === "DISCONNECTED" || &{Task[FAULT_END]}} {
+            Debug {[Task] 任务正在结束（$Task[ENDING]），不再行走: %1};
+            #RETURN;
+        };
+        #LOCAL {teardown_walk} {1};
+    };
+    _callback_arm {%1} {%2} {%3} {TASK} {%5};
+    #LOCAL {token} {@CallbackLastArm{}};
+    #IF {"$token" == "0" || "@CallbackToken{}" != "$token"} {
+        #RETURN;
+    };
+    #IF {$teardown_walk} {
+        #VARIABLE {Task[TEARDOWN_WALK]} {$token};
+        Info {[Task] 任务正在结束，先走完这一趟: %1};
+        #RETURN;
+    };
+    #IF {"%4" === "TEARDOWN"} {
+        #VARIABLE {Task[FINISH_WALK]} {$token};
+    };
+    #VARIABLE {Task[REFRESH_DEADLINE]} {0};
+    #VARIABLE {Task[STATE]} {$TASK_STATES[TRAVEL]};
+    #IF {&{Task[ROOM_WAIT]}} {
+        #UNVARIABLE {Task[ROOM_WAIT]};
+    };
+};
+
+#NOP {Drop the task's callback. While the live task walks behind it, also stop that walk (travel_stop {task}, B1: at};
+#NOP {an edge end it can identify); WALK_STOP marks the request until the STOPPED subscriber below clears it.};
+#NOP {_task_cancel_travel [begin]: begin (the first teardown pass) spares a teardown walk (B6 b, task_travel ...};
+#NOP {{TEARDOWN}) that may have been armed after the end request, and turns a job-finishing walk already under way};
+#NOP {(Task[FINISH_WALK]) into one; a replace and the deadline end both.};
+#NOP {Only the live task's own generation (Callback[GEN], E4); with no live task any TASK callback is stray and goes.};
+#NOP {_task_cancel_travel {dead|disconnected} (a fault end, task 10-23-fh-fault-tolerance E4): nothing is spared and the};
+#NOP {walk is hard-stopped (travel_abort: STOPPED UNLOADED), no WALK_STOP wait: a ghost / a dropped link reaches no edge end.};
+#ALIAS {_task_cancel_travel} {
+    #IF {"$Callback[OWNER]" != "TASK"} {
+        #RETURN;
+    };
+    #IF {&{Task[MODULE]} && &{Callback[GEN]} && "$Callback[GEN]" !== "$Task[GEN]"} {
+        #RETURN;
+    };
+    #IF {"%1" == "begin" && "$Task[TEARDOWN_WALK]" != "" && "@CallbackToken{}" == "$Task[TEARDOWN_WALK]"} {
+        #RETURN;
+    };
+    #IF {"%1" == "begin" && "$Task[FINISH_WALK]" != "" && "@CallbackToken{}" == "$Task[FINISH_WALK]"} {
+        #VARIABLE {Task[TEARDOWN_WALK]} {$Task[FINISH_WALK]};
+        Info {[Task] 任务正在结束，先走完这一趟: $Callback[ROOM]};
+        #RETURN;
+    };
+    #IF {&{Task[MODULE]} && "$Callback[PHASE]" == "TRAVEL" && "$Travel[started]" == "1"} {
+        #IF {"%1" == "dead" || "%1" == "disconnected"} {
+            travel_abort {%1};
+        } {
+            #NOP {Set first: a walk at rest stops (and publishes STOPPED) inside travel_stop.};
+            #VARIABLE {Task[WALK_STOP]} {1};
+            travel_stop {task};
+        };
+    };
+    callback_cancel;
+};
+
+#ALIAS {_task_resume_from_travel} {
+    #IF {&{Task[MODULE]} == 0 || "$Task[STATE]" != "$TASK_STATES[TRAVEL]"} {
+        #RETURN;
+    };
+    #IF {@TaskEnding{}} {
+        Debug {[Task] 任务正在结束，不回到 SETUP。};
+        #RETURN;
+    };
+
+    #LOCAL {now} {@Epoch{}};
+    #VARIABLE {Task[NEXT_RUN_AT]} {$now};
+    #VARIABLE {Task[NEXT_REFRESH_AT]} {$now};
+    #VARIABLE {Task[REFRESH_DEADLINE]} {0};
+    #VARIABLE {Task[STATE]} {$TASK_STATES[SETUP]};
+    _task_pump {TRAVEL};
+};
+
+#NOP {on_fail of the walk to Task[ROOM] (D4): the TASK_TRAVEL_FAIL_MAX-th failure in a row ends the task ABORT};
+#NOP {TRAVEL_FAIL (the pump picks the end up at once); any earlier one resumes SETUP, as an arrival does. A stopped};
+#NOP {walk (STOPPED, below) is no failure: it resumes without counting.};
+#ALIAS {_task_travel_failed} {
+    #IF {&{Task[MODULE]} == 0 || "$Task[STATE]" != "$TASK_STATES[TRAVEL]"} {
+        #RETURN;
+    };
+    #IF {@TaskEnding{}} {
+        _task_resume_from_travel;
+        #RETURN;
+    };
+    #IF {"@TaskTravelRetry{FAIL;$Task[ROOM]}" === "1"} {
+        #IF {&{Task[NOROUTE]}} {
+            #UNVARIABLE {Task[NOROUTE]};
+        };
+        _task_resume_from_travel;
+        #RETURN;
+    };
+    #LOCAL {n} {1};
+    #IF {&{Task[TRAVEL_FAILS]}} {
+        #MATH {n} {$Task[TRAVEL_FAILS] + 1};
+    };
+    #VARIABLE {Task[TRAVEL_FAILS]} {$n};
+    #IF {$n >= $TASK_TRAVEL_FAIL_MAX} {
+        task_print_error {连续 $n 次未到达任务房间 $Task[ROOM]，放弃任务。};
+        _task_end {ABORT} {TRAVEL_FAIL};
+        _task_pump {TRAVEL};
+        #RETURN;
+    };
+    Warn {[Task] 未到达任务房间 $Task[ROOM]（第 $n 次），重新出发};
+    _task_resume_from_travel;
+};
+
+#NOP {A requested stop ended the walk (Events[TRAVEL][STOPPED]): its callback was dropped without on_arrive /};
+#NOP {on_fail, so a task in TRAVEL goes back to SETUP here, as for LOST (it re-checks the room and walks again).};
+#NOP {Any other state (a terminal one, STOPPING) is left alone. Every STOPPED ends the stop the first teardown pass};
+#NOP {asked for, whoever asked first (one walk at a time; C1 joins stop requests, BY keeps the first).};
+#EVENT {VARIABLE UPDATED Hooks[TRAVEL][STOPPED][task]} {
+    #IF {&{Task[MODULE]} == 0} {
+        #RETURN;
+    };
+    #VARIABLE {Task[WALK_STOP]} {0};
+    #IF {"$Task[STATE]" != "$TASK_STATES[TRAVEL]"} {
+        #RETURN;
+    };
+    _task_resume_from_travel;
+};
+
+#NOP {@_TaskRefreshProbeNeeded{}: 1 when the refresh probe port goes out before this refresh (R6). AUTO: the module's};
+#NOP {refresh already holds the busy probe, which reports busy outside a fight; only a known busy or fight needs the probe};
+#NOP {(it answers busy in a fight too and clears a stale busy where the busy probe cannot).};
+#FUNCTION {_TaskRefreshProbeNeeded} {
+    #IF {"$Task[REFRESH_PROBE]" == "0"} {
+        #RETURN {0};
+    };
+    #IF {"$Task[REFRESH_PROBE]" == "AUTO"} {
+        #IF {"$Char[State][busy]" == "1" || "$Char[State][combat]" == "1"} {
+            #RETURN {1};
+        };
+        #IF {&{Env[room_key]} && "$Env[room_key]" != "" && &{TaskProbeRoom[=$Env[room_key]]}} {
+            #RETURN {1};
+        };
+        #RETURN {0};
+    };
+    #RETURN {1};
+};
+
+#NOP {@_TaskSlowDue{}: 1 when the slow items go with this refresh: never answered, a state change since their answer};
+#NOP {(Command[STATE_GEN]), or older than Task[SLOW_MAX_AGE].};
+#FUNCTION {_TaskSlowDue} {
+    #IF {&{Task[STATE_UPDATE_SLOW]} == 0 || "$Task[STATE_UPDATE_SLOW]" == ""} {
+        #RETURN {0};
+    };
+    #LOCAL {gen} {0};
+    #IF {&{Command[STATE_GEN]}} {
+        #LOCAL {gen} {$Command[STATE_GEN]};
+    };
+    #IF {"$Task[SLOW_FRESH_GEN]" != "$gen"} {
+        #RETURN {1};
+    };
+    #IF {@Epoch{} - $Task[SLOW_AT] >= $Task[SLOW_MAX_AGE]} {
+        #RETURN {1};
+    };
+    #RETURN {0};
+};
+
+#NOP {The room where the busy probe answered with the no-combat line (WORLD NO_COMBAT): there it neither reports nor};
+#NOP {clears busy, so an AUTO refresh probe goes out in that room (R6). Keyed by Env[room_key]; a few rooms per run.};
+#NOP {Its leaf is set by the WORLD NO_COMBAT fan-out in the event bus (pkg/event_bus/), after combat_busy_check.};
+#EVENT {VARIABLE UPDATED Hooks[WORLD][NO_COMBAT][task_probe]} {
+    #IF {&{Env[room_key]} && "$Env[room_key]" != ""} {
+        #VARIABLE {TaskProbeRoom[=$Env[room_key]]} {1};
+    };
+};
+
+#NOP {@TaskRefreshHas{cmd}: 1 while a live EVENT task in SETUP / RUN / STOPPING has a refresh in flight whose};
+#NOP {STATE_UPDATE_FUNCTION holds cmd: that answer is already on its way, so the keepalive (pkg/pkg_sig.tin) would only};
+#NOP {duplicate it (R8). A refresh that is only due keeps the keepalive: its answer is a cheaper snapshot (one hp) that};
+#NOP {the task's event handler takes instead of sending its whole refresh.};
+#FUNCTION {TaskRefreshHas} {
+    #IF {&{Task[MODULE]} == 0 || "$Task[DRIVER]" != "$TASK_DRIVERS[EVENT]" || "%1" == ""} {
+        #RETURN {0};
+    };
+    #IF {"$Task[STATE]" != "$TASK_STATES[SETUP]" && "$Task[STATE]" != "$TASK_STATES[RUN]"
+        && "$Task[STATE]" != "$TASK_STATES[STOPPING]"} {
+        #RETURN {0};
+    };
+    #IF {!@TaskRefreshInFlight{}} {
+        #RETURN {0};
+    };
+    #RETURN {@_TaskRefreshSends{%1}};
+};
+
+#NOP {@_TaskRefreshSends{cmd}: 1 when the module's STATE_UPDATE_FUNCTION holds cmd.};
+#FUNCTION {_TaskRefreshSends} {
+    #LOCAL {cmds} {$Task[STATE_UPDATE_FUNCTION]};
+    #LIST {cmds} {EXPLODE} {;};
+    #LOCAL {c} {};
+    #FOREACH {$cmds[%*]} {c} {
+        #IF {"$c" === "%1"} {
+            #RETURN {1};
+        };
+    };
+    #RETURN {0};
+};
+
+#NOP {@_TaskKeepaliveOut{}: the keepalive (GamePort[KEEPALIVE]) the refresh would also send is on its way: the ledger};
+#NOP {has not closed its place yet (Command[KEEPALIVE_SEQ], set by pkg/pkg_sig.tin when queued) and had no resync since;};
+#NOP {returns that place. 0: none, the ledger off, or the refresh does not send it (R8b, task 12-11-task-zero-idle).};
+#FUNCTION {_TaskKeepaliveOut} {
+    #IF {&{GamePort[KEEPALIVE]} == 0 || "$GamePort[KEEPALIVE]" == "" || @_TaskRefreshSends{$GamePort[KEEPALIVE]} == 0} {
+        #RETURN {0};
+    };
+    #IF {"$Command[LEDGER][ON]" != "1" || &{Command[KEEPALIVE_SEQ]} == 0
+        || "$Command[KEEPALIVE_RESYNCS]" !== "$Command[LEDGER][RESYNCS]"} {
+        #RETURN {0};
+    };
+    #IF {$Command[KEEPALIVE_SEQ] <= $Command[LEDGER][CLOSED]} {
+        #RETURN {0};
+    };
+    #RETURN {$Command[KEEPALIVE_SEQ]};
+};
+
+#ALIAS {_task_request_refresh} {
+    #IF {"$Task[DRIVER]" != "$TASK_DRIVERS[EVENT]"} {
+        #RETURN;
+    };
+
+    #LOCAL {now} {@Epoch{}};
+    #IF {$now < $Task[REFRESH_DEADLINE]} {
+        _task_cost {idle_in_flight};
+        #RETURN;
+    };
+    #NOP {R4 (task 12-11-task-zero-idle): the deadline passed, but the server has not answered the refresh's own lines yet};
+    #NOP {(the response ledger closed fewer than REFRESH_UPTO entries, no resync since the send): it is still answering what};
+    #NOP {went out before, so wait for the ledger's quiet point instead of resending. A resync (the answers are lost), the};
+    #NOP {refresh's lines all answered (the event never matched), nothing outstanding (a line dropped or withdrawn before};
+    #NOP {it went out) or the ledger off (GamePort[PROMPT] unset): resend.};
+    #IF {"$Task[REFRESH_DEADLINE]" != "0" && "$Command[LEDGER][ON]" == "1" && &{Task[REFRESH_UPTO]}
+        && $Command[LEDGER][N] > 0 && $Command[LEDGER][CLOSED] < $Task[REFRESH_UPTO]
+        && "$Command[LEDGER][RESYNCS]" === "$Task[REFRESH_RESYNCS]"} {
+        #LOCAL {quiet} {@Math{($Command[LEDGER][T] + $Command[LEDGER][QUIET_MS]) / 1000 + 1}};
+        #FORMAT {quiet} {%d} {$quiet};
+        #IF {$quiet <= $now} {
+            #LOCAL {quiet} {@Math{$now + 1}};
+        };
+        #VARIABLE {Task[REFRESH_DEADLINE]} {$quiet};
+        _task_cost {idle_in_flight};
+        #RETURN;
+    };
+
+    #NOP {R8b: the keepalive (pkg/pkg_sig.tin) is queued or unanswered and the refresh would send it too. Its answer is the};
+    #NOP {cheaper snapshot the event handler takes (one line, not the whole refresh), so it stands in for the refresh: in};
+    #NOP {flight for 1 s, held by R4 while the ledger has not answered it. No matching event by then: the whole refresh.};
+    #IF {"$Task[REFRESH_DEADLINE]" == "0" || "$Task[REFRESH_DEADLINE]" == ""} {
+        #LOCAL {ka} {@_TaskKeepaliveOut{}};
+        #IF {$ka > 0} {
+            _task_cost {refresh_keepalive};
+            #VARIABLE {Task[REFRESH_DEADLINE]} {@Math{$now + 1}};
+            #VARIABLE {Task[REFRESH_RESYNCS]} {$Command[LEDGER][RESYNCS]};
+            #VARIABLE {Task[REFRESH_SPENT]} {0};
+            #VARIABLE {Task[REFRESH_UPTO]} {$ka};
+            #VARIABLE {Task[NEXT_REFRESH_AT]} {@Math{$now + $Task[POLL_INTERVAL]}};
+            _task_due_us {NEXT_REFRESH_AT} {$Task[POLL_INTERVAL]};
+            #RETURN;
+        };
+    };
+
+    #LOCAL {refresh_cmds} {$Task[STATE_UPDATE_FUNCTION]};
+    #LOCAL {slow} {@_TaskSlowDue{}};
+    #IF {$slow} {
+        #LOCAL {refresh_cmds} {$Task[STATE_UPDATE_SLOW];$refresh_cmds};
+    };
+    #LOCAL {state_commands} {$refresh_cmds};
+    #LIST {state_commands} {EXPLODE} {;};
+    #LOCAL {refresh_size} {0};
+    #LIST {state_commands} {SIZE} {refresh_size};
+    #NOP {The refresh probe (GamePort[REFRESH_PROBE], docs/task-workflow.md "Busy probe port") goes out first when set};
+    #NOP {and needed (Task[REFRESH_PROBE], R6).};
+    #LOCAL {probe} {0};
+    #IF {&{GamePort[REFRESH_PROBE]} && "$GamePort[REFRESH_PROBE]" != "" && "@_TaskRefreshProbeNeeded{}" == "1"} {
+        #LOCAL {probe} {1};
+    };
+    #MATH {refresh_size} {$refresh_size + $probe};
+
+    #LOCAL {history_size} {@CommandHistoryCount{}};
+    #LOCAL {projected_pressure} {0};
+    #MATH {projected_pressure} {$history_size + $Command[COMMAND][SIZE] + $refresh_size};
+    #IF {$projected_pressure >= $Command[THROTTLE][MAX] * 0.8} {
+        _task_cost {idle_backoff};
+        task_delayed;
+        #RETURN;
+    };
+
+    _task_cost {refresh_sent};
+    #IF {&{TaskCost[refresh_cmds]}} {
+        #MATH {TaskCost[refresh_cmds]} {$TaskCost[refresh_cmds] + $refresh_size};
+    };
+    #IF {"$Task[REFRESH_DEADLINE]" != "" && "$Task[REFRESH_DEADLINE]" != "0"} {
+        _task_cost {refresh_resent};
+    };
+    #VARIABLE {Task[REFRESH_DEADLINE]} {@Math{$now + $Task[REFRESH_TIMEOUT]}};
+    #VARIABLE {Task[REFRESH_RESYNCS]} {$Command[LEDGER][RESYNCS]};
+    #VARIABLE {Task[REFRESH_SPENT]} {0};
+    #VARIABLE {Task[NEXT_REFRESH_AT]} {@Math{$now + $Task[POLL_INTERVAL]}};
+    _task_due_us {NEXT_REFRESH_AT} {$Task[POLL_INTERVAL]};
+    #IF {$slow} {
+        #VARIABLE {Task[SLOW_SENT_GEN]} {0};
+        #IF {&{Command[STATE_GEN]}} {
+            #VARIABLE {Task[SLOW_SENT_GEN]} {$Command[STATE_GEN]};
+        };
+        #VARIABLE {Task[SLOW_PENDING]} {1};
+    };
+    #IF {$probe} {
+        cmd_transient {$GamePort[REFRESH_PROBE]};
+    };
+    cmd_transient {$refresh_cmds};
+    #NOP {R4: the refresh is answered once the ledger has closed every entry outstanding now (its lines are the newest).};
+    #VARIABLE {Task[REFRESH_UPTO]} {@Math{$Command[LEDGER][CLOSED] + $Command[LEDGER][N]}};
+};
+
+#NOP {_task_teardown_begin: the first teardown pass, shared by the pump's teardown and a replacing load (E5). Stops};
+#NOP {the task's own walk (no wait for STOPPED) and runs the module's task_teardown while its classes are loaded.};
+#NOP {It runs with no owner context (E1), whoever called the pump: cleanup task_teardown queues (surrender, a probe)};
+#NOP {must reach the MUD after the end, so it must not be this generation's.};
+#ALIAS {_task_teardown_begin} {
+    #LOCAL {own_prev} {};
+    #IF {&{OwnCtx}} {
+        #LOCAL {own_prev} {$OwnCtx};
+    };
+    #VARIABLE {OwnCtx} {};
+    #VARIABLE {Task[TEARDOWN_STARTED]} {1};
+    #VARIABLE {Task[TEARDOWN_AT]} {@Epoch{}};
+    #NOP {A fault end (DEAD / DISCONNECTED, task 10-23-fh-fault-tolerance E4) hard-stops the walk instead.};
+    #LOCAL {stop_by} {begin};
+    #IF {"$Task[ENDING]" === "DEAD" || "$Task[ENDING]" === "DISCONNECTED"} {
+        #FORMAT {stop_by} {%l} {$Task[ENDING]};
+    };
+    #ELSEIF {&{Task[FAULT_END]} && "$Task[FAULT_END]" != ""} {
+        #FORMAT {stop_by} {%l} {$Task[FAULT_END]};
+    };
+    #NOP {E3: what this generation queued in CE must not run while it tears down (queued movement out of a room).};
+    #IF {"$Task[GEN]" != ""} {
+        _command_withdraw {T$Task[GEN]};
+        #NOP {D17: the combat gate's wait ends with the generation.};
+        CombatAndBusyCheckCancel {T$Task[GEN]};
+        #VARIABLE {Task[GATE_WAIT]} {0};
+    };
+    _task_cancel_travel {$stop_by};
+    #LOCAL {hold_gen} {};
+    #IF {&{Task[GEN]}} {
+        #LOCAL {hold_gen} {$Task[GEN]};
+    };
+    task_teardown;
+    #NOP {The generation's packet hold (task_packet_hold) ends with the module's cleanup, before any early return.};
+    #IF {"$hold_gen" != "" && "@SessionPacketHeld{T$hold_gen}" == "1"} {
+        session_packet_release {T$hold_gen};
+    };
+    #IF {&{Task[MODULE]} == 0} {
+        #VARIABLE {OwnCtx} {$own_prev};
+        #RETURN;
+    };
+    #NOP {E5: a walk this generation started without a TASK callback (a bare go, a package engine) stops too, after};
+    #NOP {task_teardown, so a module that stops its own walk keeps its requester (traverse). A B6 teardown walk is};
+    #NOP {spared; a walk already stopping is not asked again. WALK_STOP holds the teardown until its STOPPED.};
+    #IF {"$Travel[started]" == "1" && "$Travel[GEN]" != "" && "$Travel[GEN]" === "$Task[GEN]"} {
+        #IF {"$stop_by" != "begin"} {
+            travel_abort {$stop_by};
+        };
+        #ELSEIF {"$Task[TEARDOWN_WALK]" == "" || "@CallbackToken{}" != "$Task[TEARDOWN_WALK]"} {
+            #VARIABLE {Task[WALK_STOP]} {1};
+            #IF {&{Travel[STOP]} == 0} {
+                travel_stop {task};
+            };
+        };
+    };
+
+    #NOP Runtime snapshots taken before task_teardown are stale. An EVENT;
+    #NOP task may need a fresh combat/busy update before cleanup can finish.;
+    #VARIABLE {Task[REFRESH_DEADLINE]} {0};
+    #VARIABLE {Task[NEXT_REFRESH_AT]} {@Math{@Epoch{} + $Task[POLL_INTERVAL]}};
+    _task_due_us {NEXT_REFRESH_AT} {$Task[POLL_INTERVAL]};
+    #VARIABLE {OwnCtx} {$own_prev};
+};
+
+#NOP {Every pass, the unload and the end publish run with no owner context (E1); the caller's is restored.};
+#ALIAS {_task_teardown} {
+    #LOCAL {own_prev} {};
+    #IF {&{OwnCtx}} {
+        #LOCAL {own_prev} {$OwnCtx};
+    };
+    #VARIABLE {OwnCtx} {};
+    #UNDELAY {delay_task_room_scan};
+
+    #IF {"$Task[TEARDOWN_STARTED]" != "1"} {
+        _task_teardown_begin;
+    };
+
+    #NOP {A fault end (DEAD / DISCONNECTED, task 10-23-fh-fault-tolerance E4) does not wait for the module or a walk: a};
+    #NOP {ghost cannot give back, pay or walk home, a dropped link sends nothing. task_teardown still ran (first pass).};
+    #NOP {Also a fault noted on a task that was already ending with another result (Task[FAULT_END], _task_end).};
+    #LOCAL {fault_end} {0};
+    #IF {"$Task[ENDING]" === "DEAD" || "$Task[ENDING]" === "DISCONNECTED" || &{Task[FAULT_END]}} {
+        #LOCAL {fault_end} {1};
+    };
+    #LOCAL {teardown_complete} {1};
+    #IF {$fault_end == 0} {
+        #LOCAL {teardown_complete} {@IsTaskTearDownComplete{}};
+    };
+    #NOP {E5: the task's own walk is stopping gracefully (WALK_STOP): not complete until its STOPPED (deadline bounds it).};
+    #IF {"$Task[WALK_STOP]" == "1" && $fault_end == 0} {
+        #IF {"$Travel[started]" == "1"} {
+            #LOCAL {teardown_complete} {WALK_STOP};
+        } {
+            #VARIABLE {Task[WALK_STOP]} {0};
+        };
+    };
+    #IF {"$teardown_complete" != "1"} {
+        #NOP {Deadline (E10): measured from the first pass, checked at every pass (1 Hz pump), no timer of its own.};
+        #IF {"$Task[TEARDOWN_AT]" == "" || "$Task[TEARDOWN_AT]" == "0"} {
+            #VARIABLE {Task[TEARDOWN_AT]} {@Epoch{}};
+        };
+        #LOCAL {limit} {$Task[TEARDOWN_TIMEOUT]};
+        #IF {"$limit" == ""} {
+            #LOCAL {limit} {120};
+        };
+        #LOCAL {now} {@Epoch{}};
+        #LOCAL {waited} {@Math{$now - $Task[TEARDOWN_AT]}};
+        #IF {$waited < $limit} {
+            #NOP {No refresh while the teardown walk is under way (docs/task-workflow.md "Teardown flow"): the walk keeps};
+            #NOP {the teardown incomplete anyway (Travel[started]), and the batches filled the command history so the};
+            #NOP {walk's function edges waited until its 60 s timeout. A TRAVEL task sends none either.};
+            #LOCAL {walking} {0};
+            #IF {("$Task[WALK_STOP]" == "1" || ("$Task[TEARDOWN_WALK]" != "" && "@CallbackToken{}" == "$Task[TEARDOWN_WALK]")) && "$Travel[started]" == "1"} {
+                #LOCAL {walking} {1};
+            };
+            #LOCAL {refreshed} {0};
+            #IF {"$Task[DRIVER]" == "$TASK_DRIVERS[EVENT]" && $walking == 0} {
+                #IF {&{Task[NEXT_REFRESH_AT]} == 0 || $now >= $Task[NEXT_REFRESH_AT]} {
+                    #LOCAL {refreshed} {1};
+                    _task_request_refresh;
+                };
+            };
+            #IF {$refreshed == 0} {
+                _task_cost {idle_teardown};
+            };
+            #VARIABLE {OwnCtx} {$own_prev};
+            #RETURN;
+        };
+        Error {[Task] 停止超时 $waited 秒，强制结束 $Task[NAME]（IsTaskTearDownComplete=$teardown_complete）};
+        #NOP {Hard-stop only a walk this task owns: its own pending stop, or a walk behind its callback (B6 b).};
+        #IF {"$Travel[started]" == "1" && ("$Task[WALK_STOP]" == "1" || "$Callback[OWNER]" == "TASK")} {
+            travel_abort {task_timeout};
+            loc_probe;
+        };
+        #IF {"$Callback[OWNER]" == "TASK"} {
+            callback_cancel;
+        };
+        #VARIABLE {Task[END_REASON]} {$Task[RESULT]};
+        #VARIABLE {Task[RESULT]} {TIMEOUT};
+    };
+
+    #LOCAL {teardown_result} {$Task[RESULT]};
+    #LOCAL {name} {$Task[NAME]};
+    #LOCAL {gen} {$Task[GEN]};
+    #LOCAL {reason} {$Task[END_REASON]};
+
+    #NOP The event handler is a task_module member and goes with the KILL below.;
+    #IF {&{Task[DEPENDENCY]}} {
+        _task_kill_deps {$Task[DEPENDENCY]} {$Task[DEP_EXTRA]} {};
+    };
+
+    #LINE QUIET {#UNDELAY {task_pump_wake}};
+    #VARIABLE {TaskWake[EXT_ON]} {0};
+    _task_ext_arm;
+    class_kill {task_module};
+    #UNVARIABLE {Task};
+    class_read {task_module} {./tasks/abstract/task_base.tin};
+    _task_publish_end {$teardown_result} {$name} {$gen} {$reason};
+    #VARIABLE {OwnCtx} {$own_prev};
+};
+
+#NOP {_task_publish_end {result} {name} {gen} {reason}: the one end event of a task (teardown or replace). Every field};
+#NOP {first, COMPLETED last: it is the only fan-out trigger (pkg/hooks/hooks.tin), so subscribers read this end.};
+#NOP {Contract at the publish (task 10-23-fh-resource-ownership E11): gen has no TASK callback, no CE entry (withdrawn};
+#NOP {here again: a continuation may have queued during the teardown), no task_delay (class task_module KILLed) and no};
+#NOP {walk, except after REPLACED, where its walk may still be stopping gracefully (the successor's room gate waits).};
+#ALIAS {_task_publish_end} {
+    #IF {"%3" != ""} {
+        _command_withdraw {T%3};
+    };
+    _task_cost_row {%2} {%3} {1} {%1};
+    #VARIABLE {Events[TASK][TEARDOWN][RESULT]} {%1};
+    #VARIABLE {Events[TASK][TEARDOWN][NAME]} {%2};
+    #VARIABLE {Events[TASK][TEARDOWN][GEN]} {%3};
+    #VARIABLE {Events[TASK][TEARDOWN][REASON]} {%4};
+    #VARIABLE {Events[TASK][TEARDOWN][COMPLETED]} {1};
+};
+
+#EVENT {VARIABLE UPDATED Hooks[state_updated][busy][task]} {
+    #IF {&{Task[MODULE]}
+        && "$Task[DRIVER]" != "$TASK_DRIVERS[LOCAL]"
+        && "$Char[State][busy]" == "1"} {
+        task_one_time_delay {1};
+    };
+};
+
+#EVENT {VARIABLE UPDATED Hooks[ROOM_SCAN][COMPLETE]} {
+    _task_receive_room_scan;
+};
+

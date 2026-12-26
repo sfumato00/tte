@@ -1,0 +1,6 @@
+#NOP {Fixture for tests/class_ownership.test.tin (v): plain #READ nesting two levels deep, then new names.};
+#FUNCTION {CoPlainBefore} {#RETURN 1};
+#READ {./tests/fixtures/class_ownership/mid_plain.tin};
+#FUNCTION {CoPlainAfter} {#RETURN 1};
+#VARIABLE {CoPlainVar} {1};
+#TICKER {co_p_ticker} {#NOP} {60};

@@ -1,0 +1,17 @@
+#NOP Generic Debounce Utility;
+
+#ALIAS {Debounce} {
+    #LOCAL key {%1};
+    #LOCAL delay {%2};
+    #LOCAL command {%3};
+
+    #IF {"$key" == ""} {
+        #RETURN;
+    };
+
+    #NOP Kill existing timer to reset the delay;
+    #UNDELAY {debounce_$key};
+
+    #NOP Start new timer;
+    #DELAY {debounce_$key} {$command} {$delay};
+};

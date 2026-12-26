@@ -1,0 +1,446 @@
+#NOP connect module;
+state_keep {Profile};
+
+state_init {Conn} {
+    {LAST_CONNECTION} {-1}
+    {RECONNECTION_DELAY_DEFAULT} {0.1}
+    {RECONNECTION_DELAY_MAX} {30}
+    {RECONNECTION_DELAY} {0.1}
+    {BACKOFF} {0}
+    {BANNER_SEEN} {0}
+    {SERVER} {
+        {HOST} {}
+        {PORT} {}
+    }
+    {PROFILE} {};
+};
+
+state_init {Broker} {
+    {ACTIVE} {0}
+    {HANDSHAKE} {0}
+    {FATAL} {0}
+    {FATAL_CODE} {}
+    {BACKOFF_DELAY} {0}
+    {BACKOFF_CODE} {}
+    {LAST_ERR_LOG_AT} {0}
+    {LAST_ERR_CODE} {}
+    {ID} {}
+    {HOST} {}
+    {PORT} {}
+    {PROXY} {}
+};
+
+#NOP {@BrokerSessionId{}: broker session id delegating to @SessionId{} when loaded (Config[SESSION_ID] ->};
+#NOP {SessionEnd[TMUX] -> Profile[username]), else falling back to Config[SESSION_ID] / Profile[username] /};
+#NOP {SessionEnd[TMUX] validated against ^[A-Za-z0-9_.-]+$; empty when none is valid (broker is skipped).};
+#FUNCTION {BrokerSessionId} {
+    #LOCAL {_sid} {@SessionId{}};
+    #IF {"$_sid" == "{^[A-Za-z0-9_]+$}"} {
+        #RETURN {$_sid};
+    };
+    #IF {&{Config[SESSION_ID]} && "$Config[SESSION_ID]" == "{^[A-Za-z0-9_.-]+$}"} {
+        #RETURN {$Config[SESSION_ID]};
+    };
+    #IF {&{Profile[username]} && "$Profile[username]" == "{^[A-Za-z0-9_.-]+$}"} {
+        #RETURN {$Profile[username]};
+    };
+    #IF {&{SessionEnd[TMUX]} && "$SessionEnd[TMUX]" == "{^[A-Za-z0-9_.-]+$}"} {
+        #RETURN {$SessionEnd[TMUX]};
+    };
+    #RETURN {};
+};
+
+#NOP {@BrokerEnabled{}: 1 iff Config[BROKER_PORT] is a numeric port (1..65535) and Config[BROKER_ENABLED] is 1};
+#NOP {or matches @BrokerSessionId{} in a ;-delimited allowlist. Default off; safe when Config[BROKER_*] are unset.};
+#FUNCTION {BrokerEnabled} {
+    #IF {&{Config[BROKER_PORT]} == 0 || "$Config[BROKER_PORT]" != "{^[1-9][0-9]*$}"} {
+        #RETURN {0};
+    };
+    #IF {$Config[BROKER_PORT] < 1 || $Config[BROKER_PORT] > 65535} {
+        #RETURN {0};
+    };
+    #IF {&{Config[BROKER_ENABLED]} == 0 || "$Config[BROKER_ENABLED]" === "0" || "$Config[BROKER_ENABLED]" === ""} {
+        #RETURN {0};
+    };
+    #IF {"$Config[BROKER_ENABLED]" === "1"} {
+        #RETURN {1};
+    };
+    #LOCAL {_bid} {@BrokerSessionId{}};
+    #IF {"$_bid" !== "" && ";$Config[BROKER_ENABLED];" == "%*;$_bid;%*"} {
+        #RETURN {1};
+    };
+    #RETURN {0};
+};
+
+#ALIAS connect {
+    #IF {!@ReconnectAllowed{}} {
+        Info {Connection attempt suppressed by terminal shutdown};
+        #RETURN;
+    };
+    #LOCAL delay @GetDelay{};
+    Info {Connecting to $Conn[SERVER][HOST]:$Conn[SERVER][PORT]... in $delay seconds};
+    #LINE QUIET {#UNDELAY {delay_conn}};
+    #DELAY delay_conn {
+        _connect;
+    } {$delay};
+};
+
+#NOP {_connect_run_line_mode: the proxy s1 (#RUN socat) starts in tt++ char mode (SGA set, ECHO off: src/session.c:509-512,};
+#NOP {src/input.c:110): every typed key goes to socat at once, so a typed line fires no RECEIVED INPUT (the [fault] typed-start};
+#NOP {clear), runs no alias and skips the GBK charset. #CURSOR {ECHO} {ON} puts s1 in line mode, as a #SESSION s1; a #RUN};
+#NOP {session parses no IAC, so the server cannot turn it back. Each #RUN is a new s1: _connect calls this after every one.};
+#NOP {Task 10-25-fh-proxy-typed-input (research/probe.md); tests/connect_run_line_mode.test.tin.};
+#ALIAS {_connect_run_line_mode} {
+    #INFO {SESSIONS} {SAVE};
+    #IF {&{info[SESSIONS][s1]} == 0} {
+        #RETURN;
+    };
+    #{s1} {#CURSOR {ECHO} {ON}};
+};
+
+#ALIAS _connect {
+
+    #IF {!@ReconnectAllowed{}} {
+        Info {Delayed connection attempt suppressed by terminal shutdown};
+        #RETURN;
+    };
+
+    #NOP {Did the connection before this attempt reach the banner? Read before the reset below.};
+    #LOCAL {seen} {@gts{$Conn[BANNER_SEEN]}};
+    #NOP A new attempt has not reached the server banner yet (GetDelay).;
+    #gts #VARIABLE {Conn[BANNER_SEEN]} {0};
+
+    #IF {"$Conn[SERVER][HOST]" == "" || "$Conn[SERVER][PORT]" == ""} {
+        Error {Cannot connect: SERVER[HOST] or SERVER[PORT] not configured.};
+        #RETURN;
+    } ;
+
+    #IF {&{Proxy}} {
+        Info {Using proxy $Proxy[HOST]:$Proxy[PORT]};
+    } {
+        Info {Connecting to $Conn[SERVER][HOST]:$Conn[SERVER][PORT]};
+    };
+    #gts #VARIABLE Conn[LAST_CONNECTION] @Epoch{};
+    #LINE QUIET {#UNDELAY {delay_connect}};
+    #NOP {The server answered the last connection (banner seen: full, kicked, dropped): open the next one in this};
+    #NOP {tick. On a full server each cycle is a race for a freed slot, and the server has no rate limit (task};
+    #NOP {11-10-reconnect-min-gap D2, user Q4). The delay_conn {0} hop of connect already left the dying s1. No banner};
+    #NOP {(refused, timed out, a proxy that keeps dying): wait 0.1 s in delay_connect, so a dead server or proxy is};
+    #NOP {retried at most once per tick (task 10-25-fh-proxy-disconnect, Q1 b).};
+    #IF {"$seen" == "1"} {
+        _connect_open;
+    } {
+        #DELAY delay_connect {
+            _connect_open;
+        } {0.1};
+    };
+};
+
+#NOP {_connect_open: open s1, direct (#SESSION) or through the proxy (#RUN socat). Runs in gts (connect's delays) and};
+#NOP {reads Proxy then.};
+#NOP {Proxy: -,echo=0 is STDIO (alias -) with the TERMIOS option echo off on socat's own pty (tt++ forkpty, cooked): the};
+#NOP {pty no longer echoes every sent line, the login password included, back as session text (user Q1 b). An s1 that};
+#NOP {already exists (a typed conn on a live bot) makes the #RUN fail: no publish into that s1.};
+#NOP {tt++ fires SESSION CONNECTED (and SESSION DISCONNECTED) only for a #SESSION, never for a #RUN session};
+#NOP {(src/session.c:545, :709): publish Events[SESSION][CONNECTED] after the #RUN, once, in s1 as tt++ does for a};
+#NOP {#SESSION (the subscribers write session state: Session[READY], the command gate, the heartbeat ticker). Its};
+#NOP {[session] leaf arms the 10 s no-banner guard in gts. Task 10-25-fh-proxy-followups (user Q2 b).};
+#NOP {Session[RUN_CONNECTED] 1 (s1 only, never gts) marks this s1: when it ends (socat exit, #ZAP) its SESSION};
+#NOP {DESTROYED publishes Events[SESSION][DISCONNECTED] (pkg/event_bus/event_bus.tin), one per CONNECTED published here.};
+#NOP {Task 10-25-fh-proxy-disconnect; tests/connect_proxy_session.test.tin, tests/connect_proxy_disconnect.test.tin.};
+#NOP {_broker_open {id} {host} {port} {proxy} {bhost} {bport}: stage pending attach metadata in gts, disable MCCP};
+#NOP {so brokered sessions stay uncompressed across re-attach, open s1 against the local mud-broker TCP port,};
+#NOP {and clear gts's Broker[PROXY] once s1 has cloned it.};
+#ALIAS {_broker_open} {
+    #{gts} {
+        #VARIABLE {Broker[ACTIVE]} {1};
+        #VARIABLE {Broker[HANDSHAKE]} {1};
+        #VARIABLE {Broker[ID]} {%1};
+        #VARIABLE {Broker[HOST]} {%2};
+        #VARIABLE {Broker[PORT]} {%3};
+        #VARIABLE {Broker[PROXY]} {%4};
+        #LINE QUIET {#CONFIG {MCCP} {OFF}};
+        #SESSION {s1} {%5} {%6};
+    };
+    #{gts} {#VARIABLE {Broker[PROXY]} {}};
+};
+
+#ALIAS {_connect_open} {
+    #LOCAL {_broker_id} {@BrokerSessionId{}};
+    #IF {@BrokerEnabled{} == 1 && "$_broker_id" !== ""} {
+        #LOCAL {_bhost} {127.0.0.1};
+        #IF {&{Config[BROKER_HOST]} && "$Config[BROKER_HOST]" !== ""} {
+            #LOCAL {_bhost} {$Config[BROKER_HOST]};
+        };
+        #LOCAL {_bproxy} {};
+        #IF {&{Proxy}} {
+            #IF {&{Proxy[BROKER_PROFILE]} && "$Proxy[BROKER_PROFILE]" !== ""} {
+                #LOCAL {_bproxy} {profile:$Proxy[BROKER_PROFILE]};
+            } {
+                #LOCAL {_bscheme} {http};
+                #IF {&{Proxy[SCHEME]} && "$Proxy[SCHEME]" !== ""} {
+                    #LOCAL {_bscheme} {$Proxy[SCHEME]};
+                };
+                #LOCAL {_bauth} {};
+                #IF {&{Proxy[USERNAME]} && "$Proxy[USERNAME]" !== ""} {
+                    #LOCAL {_bpass} {};
+                    #IF {&{Proxy[PASSWORD]}} {
+                        #LOCAL {_bpass} {$Proxy[PASSWORD]};
+                    };
+                    #LOCAL {_bauth} {$Proxy[USERNAME]:${_bpass}@};
+                };
+                #LOCAL {_bproxy} {${_bscheme}://${_bauth}$Proxy[HOST]:$Proxy[PORT]};
+            };
+        };
+        _broker_open {$_broker_id} {$Conn[SERVER][HOST]} {$Conn[SERVER][PORT]} {$_bproxy} {$_bhost} {$Config[BROKER_PORT]};
+        #RETURN;
+    };
+    #{gts} {
+        #VARIABLE {Broker[ACTIVE]} {0};
+        #VARIABLE {Broker[HANDSHAKE]} {0};
+        #VARIABLE {Broker[FATAL]} {0};
+        #VARIABLE {Broker[FATAL_CODE]} {};
+        #VARIABLE {Broker[BACKOFF_DELAY]} {0};
+        #VARIABLE {Broker[BACKOFF_CODE]} {};
+        #VARIABLE {Broker[PROXY]} {};
+    };
+    #IF {&{Proxy}} {
+        #LOCAL {_has_pauth} {0};
+        #IF {&{Proxy[USERNAME]}} {
+            #LOCAL {_pu_len} {0};
+            #FORMAT {_pu_len} {%L} {$Proxy[USERNAME]};
+            #IF {$_pu_len > 0} {
+                #LOCAL {_has_pauth} {1};
+            };
+        };
+        #IF {!$_has_pauth && &{Proxy[PASSWORD]}} {
+            #LOCAL {_pp_len} {0};
+            #FORMAT {_pp_len} {%L} {$Proxy[PASSWORD]};
+            #IF {$_pp_len > 0} {
+                #LOCAL {_has_pauth} {1};
+            };
+        };
+        #IF {$_has_pauth} {
+            #LOCAL {_allow_socat} {0};
+            #IF {&{Config[ALLOW_LEGACY_SOCAT_PROXYAUTH]}} {
+                #REGEXP {$Config[ALLOW_LEGACY_SOCAT_PROXYAUTH]} {{^1$}} {
+                    #VARIABLE {_allow_socat} {1};
+                };
+            };
+            #IF {!$_allow_socat} {
+                Error {[connect] refused legacy socat proxyauth in argv (use mud-broker or set Config[ALLOW_LEGACY_SOCAT_PROXYAUTH]=1 for legacy fallback)};
+                #RETURN;
+            };
+            Warn {[connect] legacy socat proxyauth exposes credentials in process argv; migrate to mud-broker};
+        };
+        #INFO {SESSIONS} {SAVE};
+        #LOCAL had_s1 {&{info[SESSIONS][s1]}};
+        #IF {$_has_pauth} {
+            #gts #RUN {s1} {socat -,echo=0 PROXY:$Proxy[HOST]:$Conn[SERVER][HOST]:$Conn[SERVER][PORT],proxyport=$Proxy[PORT],proxyauth=$Proxy[USERNAME]:$Proxy[PASSWORD],keepalive,keepidle=30,keepintvl=10,keepcnt=3};
+        } {
+            #gts #RUN {s1} {socat -,echo=0 PROXY:$Proxy[HOST]:$Conn[SERVER][HOST]:$Conn[SERVER][PORT],proxyport=$Proxy[PORT],keepalive,keepidle=30,keepintvl=10,keepcnt=3};
+        };
+        _connect_run_line_mode;
+        #INFO {SESSIONS} {SAVE};
+        #IF {$had_s1 == 0 && &{info[SESSIONS][s1]}} {
+            #{s1} {#VARIABLE {Session[RUN_CONNECTED]} {1}; #VARIABLE {Events[SESSION][CONNECTED]} {@Epoch{}}};
+        };
+        #RETURN;
+    };
+    #gts #SESSION s1 $Conn[SERVER][HOST] $Conn[SERVER][PORT];
+};
+
+#NOP {Broker attach handshake (broker/): sent bare on s1 immediately on SESSION CONNECTED, before the session};
+#NOP {login watchdog. SEND OUTPUT (pkg/event_bus/event_bus.tin) suppresses lines starting with "BROKER ATTACH ".};
+#ALIAS {_broker_send_attach} {
+    #IF {"$Broker[ACTIVE]" != "1" || "$Broker[ID]" === "" || "$Broker[HOST]" === "" || "$Broker[PORT]" === ""} {
+        #RETURN;
+    };
+    #LOCAL {_ttl} {60};
+    #IF {&{Config[BROKER_TTL]} && "$Config[BROKER_TTL]" == "{^[0-9]+$}"} {
+        #LOCAL {_ttl} {$Config[BROKER_TTL]};
+    };
+    #LOCAL {_replay} {0};
+    #IF {&{Config[BROKER_REPLAY]} && "$Config[BROKER_REPLAY]" == "{^[0-9]+$}"} {
+        #LOCAL {_replay} {$Config[BROKER_REPLAY]};
+    };
+    #LOCAL {_line} {BROKER ATTACH v1 id=$Broker[ID] host=$Broker[HOST] port=$Broker[PORT] ttl=$_ttl replay=$_replay};
+    #IF {&{Broker[PROXY]} && "$Broker[PROXY]" !== ""} {
+        #LOCAL {_line} {$_line proxy=$Broker[PROXY]};
+    };
+    #VARIABLE {Broker[HANDSHAKE]} {1};
+    #VARIABLE {Broker[PROXY]} {};
+    #SEND {$_line};
+};
+
+#NOP {hook-leaf Events[SESSION][CONNECTED] Hooks[SESSION][CONNECTED][connect] 15 before:session -- send broker attach handshake before session login watchdog};
+#EVENT {VARIABLE UPDATED Hooks[SESSION][CONNECTED][connect]} {
+    #IF {"$Broker[ACTIVE]" == "1"} {
+        _broker_send_attach;
+    };
+};
+
+#ALIAS {_broker_on_fresh} {
+    #VARIABLE {Broker[HANDSHAKE]} {0};
+    #VARIABLE {Broker[FATAL]} {0};
+    #VARIABLE {Broker[FATAL_CODE]} {};
+    #VARIABLE {Broker[BACKOFF_DELAY]} {0};
+    #VARIABLE {Broker[BACKOFF_CODE]} {};
+    #{gts} {
+        #VARIABLE {Broker[FATAL]} {0};
+        #VARIABLE {Broker[FATAL_CODE]} {};
+        #VARIABLE {Broker[BACKOFF_DELAY]} {0};
+        #VARIABLE {Broker[BACKOFF_CODE]} {};
+    };
+    Info {[broker] 新建上游连接 (%1)};
+};
+
+#ALIAS {_broker_on_attached} {
+    #VARIABLE {Broker[HANDSHAKE]} {0};
+    #VARIABLE {Broker[FATAL]} {0};
+    #VARIABLE {Broker[FATAL_CODE]} {};
+    #VARIABLE {Broker[BACKOFF_DELAY]} {0};
+    #VARIABLE {Broker[BACKOFF_CODE]} {};
+    Info {[broker] 附着已有上游会话 (%1)，跳过登录并重同步状态};
+    #{gts} {
+        #VARIABLE {Broker[FATAL]} {0};
+        #VARIABLE {Broker[FATAL_CODE]} {};
+        #VARIABLE {Broker[BACKOFF_DELAY]} {0};
+        #VARIABLE {Broker[BACKOFF_CODE]} {};
+        #LINE QUIET {#UNDELAY {delay_connection_timeout}};
+        #VARIABLE {Conn[BANNER_SEEN]} {1};
+    };
+    #VARIABLE {Events[SESSION][LOGIN_COMPLETE]} {@Epoch{}};
+    #VARIABLE {Events[SESSION][RECONNECTED]} {1};
+};
+
+#ALIAS {_broker_on_err} {
+    #VARIABLE {Broker[HANDSHAKE]} {0};
+    #LOCAL {code} {%1};
+    #LOCAL {reason} {%2};
+    #LOCAL {delay} {0};
+    #LOCAL {fatal} {0};
+    #LOCAL {_sev} {WARN};
+    #LOCAL {_now} {@Epoch{}};
+    #LOCAL {_last_log} {0};
+    #LOCAL {_raw_last} {@gts{$Broker[LAST_ERR_LOG_AT]}};
+    #IF {"$_raw_last" == "{^[0-9]+$}"} {
+        #LOCAL {_last_log} {$_raw_last};
+    };
+    #LOCAL {_last_code} {@gts{$Broker[LAST_ERR_CODE]}};
+    #LOCAL {_max} {30};
+    #LOCAL {_raw_max} {@gts{$Conn[RECONNECTION_DELAY_MAX]}};
+    #IF {"$_raw_max" == "{^[0-9]+$}"} {
+        #LOCAL {_max} {$_raw_max};
+    };
+    #IF {"$code" === "TARGET_MISMATCH" || "$code" === "BAD_REQUEST" || "$code" === "UNKNOWN_POOL" || "$code" === "UNKNOWN_PROXY_PROFILE"} {
+        #LOCAL {delay} {$_max};
+        #LOCAL {fatal} {1};
+        #LOCAL {_sev} {ERROR};
+        #VARIABLE {Broker[FATAL]} {1};
+        #VARIABLE {Broker[FATAL_CODE]} {$code};
+        #{gts} {
+            #VARIABLE {Broker[FATAL]} {1};
+            #VARIABLE {Broker[FATAL_CODE]} {$code};
+            #VARIABLE {Conn[RECONNECTION_DELAY]} {$_max};
+        };
+        Error {[broker] 致命错误 (%1): %2 — 停止快速重连，退避至 ${_max}s};
+    };
+    #ELSEIF {"$code" === "POOL_EXHAUSTED" || "$code" === "SESSION_LIMIT"} {
+        #LOCAL {_cur} {0};
+        #LOCAL {_raw_cur} {@gts{$Broker[BACKOFF_DELAY]}};
+        #IF {"$_raw_cur" == "{^[0-9]+$}"} {
+            #LOCAL {_cur} {$_raw_cur};
+        };
+        #LOCAL {delay} {2};
+        #IF {$_cur >= 2} {
+            #MATH {delay} {$_cur * 2};
+        };
+        #IF {$delay > $_max} {
+            #LOCAL {delay} {$_max};
+        };
+        #VARIABLE {Broker[BACKOFF_DELAY]} {$delay};
+        #VARIABLE {Broker[BACKOFF_CODE]} {$code};
+        #{gts} {
+            #VARIABLE {Broker[BACKOFF_DELAY]} {$delay};
+            #VARIABLE {Broker[BACKOFF_CODE]} {$code};
+        };
+        Warn {[broker] 容量已满 (%1): %2 — 退避 ${delay}s 后重试};
+    };
+    #ELSE {
+        #VARIABLE {Broker[BACKOFF_DELAY]} {0};
+        #VARIABLE {Broker[BACKOFF_CODE]} {};
+        #{gts} {
+            #VARIABLE {Broker[BACKOFF_DELAY]} {0};
+            #VARIABLE {Broker[BACKOFF_CODE]} {};
+        };
+        Warn {[broker] 连接失败 (%1): %2};
+    };
+    #IF {&{EventLog[DIR]} && ("$code" !== "$_last_code" || $_now - $_last_log >= 60 || $_now < $_last_log || $_last_log == 0)} {
+        #{gts} {
+            #VARIABLE {Broker[LAST_ERR_LOG_AT]} {$_now};
+            #VARIABLE {Broker[LAST_ERR_CODE]} {$code};
+        };
+        EventLog {broker_err} {$_sev} {code;reason;delay;fatal};
+    };
+};
+
+#ACTION {^@BROKER OK FRESH %*$} {
+    #IF {"$Broker[ACTIVE]" == "1" && "$Broker[HANDSHAKE]" == "1"} {
+        _broker_on_fresh {%1};
+        #LINE GAG;
+    };
+} {1};
+
+#ACTION {^@BROKER OK ATTACHED %*$} {
+    #IF {"$Broker[ACTIVE]" == "1" && "$Broker[HANDSHAKE]" == "1"} {
+        _broker_on_attached {%1};
+        #LINE GAG;
+    };
+} {1};
+
+#ACTION {^@BROKER ERR %1 %*$} {
+    #IF {"$Broker[ACTIVE]" == "1" && "$Broker[HANDSHAKE]" == "1"} {
+        _broker_on_err {%1} {%2};
+        #LINE GAG;
+    };
+} {1};
+
+#NOP Reconnect delay by disconnect cause, read in gts (connect runs there).;
+#NOP Banner seen on the last connection: the server is up (full, kicked, dropped), so;
+#NOP back off x2 up to RECONNECTION_DELAY_MAX. No banner (refused, timed out, closed or;
+#NOP silent): the server is down or restarting, so reconnect at once and keep the backoff.;
+#NOP BACKOFF 0 (default): every disconnect reconnects at once, 1 restores the backoff above.;
+#FUNCTION GetDelay {
+    #IF {"$Broker[FATAL]" == "1"} {
+        #RETURN {$Conn[RECONNECTION_DELAY_MAX]};
+    };
+    #LOCAL {_bdelay} {0};
+    #IF {&{Broker[BACKOFF_DELAY]} && "$Broker[BACKOFF_DELAY]" == "{^[0-9]+$}"} {
+        #LOCAL {_bdelay} {$Broker[BACKOFF_DELAY]};
+    };
+    #IF {$_bdelay > 0} {
+        #RETURN {$_bdelay};
+    };
+    #IF {"$Conn[BACKOFF]" != "1" || "$Conn[BANNER_SEEN]" != "1"} {
+        #RETURN {0};
+    };
+    #LOCAL ret {$Conn[RECONNECTION_DELAY]};
+    #MATH Conn[RECONNECTION_DELAY] {$Conn[RECONNECTION_DELAY] * 2};
+    #IF {$Conn[RECONNECTION_DELAY] > $Conn[RECONNECTION_DELAY_MAX]} {
+        #VARIABLE {Conn[RECONNECTION_DELAY]} {$Conn[RECONNECTION_DELAY_MAX]};
+    };
+    #RETURN {$ret};
+};
+
+#NOP A completed login resets the backoff. Hooks run in s1, GetDelay reads gts.;
+#NOP {hook-leaf Events[SESSION][LOGIN_COMPLETE] Hooks[SESSION][LOGIN_COMPLETE][connect] 50};
+#EVENT {VARIABLE UPDATED Hooks[SESSION][LOGIN_COMPLETE][connect]} {
+    #gts {
+        #VARIABLE {Conn[RECONNECTION_DELAY]} {$Conn[RECONNECTION_DELAY_DEFAULT]};
+        #VARIABLE {Broker[FATAL]} {0};
+        #VARIABLE {Broker[FATAL_CODE]} {};
+        #VARIABLE {Broker[BACKOFF_DELAY]} {0};
+        #VARIABLE {Broker[BACKOFF_CODE]} {};
+    };
+};

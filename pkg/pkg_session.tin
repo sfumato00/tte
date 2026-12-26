@@ -1,0 +1,629 @@
+#NOP Session Connection Module.;
+
+#IF {&{Session[PROMPT_TIMEOUT]} == 0} {
+    #VARIABLE {Session[PROMPT_TIMEOUT]} {180};
+};
+#IF {&{Session[LOGIN_STALL_TIMEOUT]} == 0} {
+    #VARIABLE {Session[LOGIN_STALL_TIMEOUT]} {10};
+};
+#IF {&{Session[LOGIN_STALL_COOLDOWN]} == 0} {
+    #VARIABLE {Session[LOGIN_STALL_COOLDOWN]} {60};
+};
+#IF {&{Session[LOGIN_STALL_MAX_ZAPS]} == 0} {
+    #VARIABLE {Session[LOGIN_STALL_MAX_ZAPS]} {3};
+};
+#IF {&{Session[AUTO_LOGIN]} == 0} {
+    #VARIABLE {Session[AUTO_LOGIN]} {1};
+};
+state_keep {Session[NO_WATCHDOG]};
+state_keep {Session[RUN_CONNECTED]};
+#NOP {Immutable per-process session boot epoch: set once at boot and preserved across reconnects and hot reloads.};
+#NOP {Uses tmux session_created when TTV3_SESSION is set and queryable, else falls back to current epoch.};
+state_keep {Session[BOOT_EPOCH]};
+#ALIAS {_session_sync_boot_epoch} {
+    #SCRIPT {_SessionBootTmux} {printf '%s\n' "$TTV3_SESSION"};
+    #IF {&{_SessionBootTmux[1]} && "$_SessionBootTmux[1]" == "{^[A-Za-z0-9_.-]+$}"} {
+        #SCRIPT {_SessionBootEpoch} {tmux display-message -t "=$TTV3_SESSION:" -p '#{session_created}' 2>/dev/null || true};
+        #IF {&{_SessionBootEpoch[1]} && "$_SessionBootEpoch[1]" == "{^[1-9][0-9]*$}"} {
+            #VARIABLE {Session[BOOT_EPOCH]} {$_SessionBootEpoch[1]};
+        };
+        #UNVARIABLE {_SessionBootEpoch};
+    };
+    #UNVARIABLE {_SessionBootTmux};
+    #IF {&{Session[BOOT_EPOCH]} == 0 || "$Session[BOOT_EPOCH]" == "" || "$Session[BOOT_EPOCH]" === "0"} {
+        #FORMAT {Session[BOOT_EPOCH]} {%T};
+    };
+    #LINE SUBSTITUTE {VARIABLES} {#{gts} {#VARIABLE {Session[BOOT_EPOCH]} {$Session[BOOT_EPOCH]}}};
+};
+#IF {&{Session[BOOT_EPOCH]} == 0 || "$Session[BOOT_EPOCH]" == "" || "$Session[BOOT_EPOCH]" === "0"} {
+    _session_sync_boot_epoch;
+};
+state_init {Session[READY]} {0};
+state_init {Session[AWAITING_PROMPT]} {0};
+state_init {Session[FORCE_TAKEOVER]} {0};
+state_init {Session[LOGIN_STALL_ARMED]} {0};
+state_init {Session[LOGIN_STALL_TRIG]} {};
+state_init {Session[LOGIN_STALL_CONN_AT]} {0};
+state_init {Session[LOGIN_STALL_SEEN_LOGIN]} {0};
+state_init {Session[LOGIN_STALL_BUF_WM]} {0};
+state_init {Session[LOGIN_STALL_LAST_ZAP]} {0};
+state_init {Session[LOGIN_STALL_ZAPS]} {0};
+#IF {&{Session[NO_RECONNECT]} == 0} {
+    state_init {Session[NO_RECONNECT]} {0};
+};
+#NOP {PACKET PATCH while logging in (task 11-10-reconnect-min-gap D1). The login prompts end without a newline or IAC};
+#NOP {GA (e2e/captures/login_kick.jsonl), so the session-wide Config[PACKET_PATCH] (config.tin, 0.75 s) held each one};
+#NOP {before its action fired: a full server's reconnect cycle and the take-over waited 0.75 s more each. From};
+#NOP {CONNECTED to LOGIN_COMPLETE s1 holds a tail this long instead; tt++ checks held tails every 0.1 s (packet_update,};
+#NOP {PULSE_UPDATE_PACKETS 10), so a prompt waits at most about one such check, and a prompt split across packets};
+#NOP {still joins. #PROMPT is no way out on stock tt++ 2.02.61: detect_prompt converts a GBK tail to UTF-8 in place and};
+#NOP {it is converted again later (src/net.c:418-423), every held login line came out garbled. The vendored build fixes};
+#NOP {that (patches 0004 / 0005), and pkg/pkg_prompt_early.tin may define a #PROMPT there; its pattern matches the game};
+#NOP {prompt line only, never a login prompt, so this login hold is unchanged.};
+#VARIABLE {Session[LOGIN_PACKET_PATCH]} {0.05};
+state_init {Session[LOGIN_PATCHED]} {0};
+
+#NOP {_session_login_packet_patch: lower the hold for this login. Only when the session-wide value is known (an entry};
+#NOP {point without config.tin keeps its own) and higher (a 0 stays 0). Quiet: #CONFIG's message is screen output,};
+#NOP {which ends a held tail (pkg/pkg_print.tin) and would add a line to every login.};
+#ALIAS {_session_login_packet_patch} {
+    #VARIABLE {Session[LOGIN_PATCHED]} {0};
+    #IF {&{Config[PACKET_PATCH]} == 0} {
+        #RETURN;
+    };
+    #IF {$Config[PACKET_PATCH] <= $Session[LOGIN_PACKET_PATCH]} {
+        #RETURN;
+    };
+    #VARIABLE {Session[LOGIN_PATCHED]} {1};
+    _session_packet_apply;
+};
+
+#NOP {_session_restore_packet_patch: the login is complete: back to the session's value (_session_packet_apply).};
+#ALIAS {_session_restore_packet_patch} {
+    #IF {"$Session[LOGIN_PATCHED]" != "1"} {
+        #RETURN;
+    };
+    #VARIABLE {Session[LOGIN_PATCHED]} {0};
+    _session_packet_apply;
+};
+
+#NOP {Packet hold (task 12-12-packet-patch-lifecycle). One owner may hold PACKET PATCH at a value of its own until it};
+#NOP {releases it: session_packet_hold {owner} {seconds}, session_packet_release {owner}. The task framework is the};
+#NOP {owner today (task_packet_hold, pkg/pkg_task.tin: owner T<gen>, released at the teardown's first pass). The live};
+#NOP {value is, in this order: the hold; else Config[PACKET_PATCH]; else (an entry without a session-wide value) the live};
+#NOP {value the first hold found. A lowered login (Session[LOGIN_PATCHED]) caps it at LOGIN_PACKET_PATCH. A hold kept};
+#NOP {only in this session (never #{gts}): a reconnect's s1 starts from gts without it. Kept across a hot reload: the};
+#NOP {replay leaves the live value alone (config.tin), the restore puts the hold back. Nothing here reads or writes the};
+#NOP {other Config keys: a host's local settings stay. Quiet: #CONFIG's message is screen output (see above).};
+state_keep {Session[PACKET_HOLD]};
+
+#NOP {@SessionPacketLive{}: the live PACKET PATCH as #CONFIG shows it (a number, or AUTO OFF / AUTO PROMPT / AUTO TELNET).};
+#FUNCTION {SessionPacketLive} {
+    #LINE QUIET {#INFO {CONFIGS} {SAVE}};
+    #LOCAL {k} {};
+    #FOREACH {*info[CONFIGS][%*]} {k} {
+        #IF {"$info[CONFIGS][$k][arg1]" == "PACKET PATCH"} {
+            #RETURN {$info[CONFIGS][$k][arg2]};
+        };
+    };
+    #RETURN {};
+};
+
+#NOP {@SessionPacketReady{}: 1. A caller outside this package tests it ("@SessionPacketReady{}" == "1"): without this};
+#NOP {package the call stays literal text and the caller skips the hold instead of sending its name to the server.};
+#FUNCTION {SessionPacketReady} {
+    #RETURN {1};
+};
+
+#NOP {@SessionPacketHeld{owner}: 1 while owner holds the packet hold.};
+#FUNCTION {SessionPacketHeld} {
+    #IF {&{Session[PACKET_HOLD][OWNER]} && "$Session[PACKET_HOLD][OWNER]" === "%1"} {
+        #RETURN {1};
+    };
+    #RETURN {0};
+};
+
+#ALIAS {session_packet_hold} {
+    #IF {"%1" == "" || "%2" == ""} {
+        Warn {[session] packet hold 缺少 owner 或时长：%0};
+        #RETURN;
+    };
+    #NOP {The first hold of a session without a session-wide value keeps the live value for its release. A hold over};
+    #NOP {another owner's replaces it and keeps that value.};
+    #IF {&{Session[PACKET_HOLD][OWNER]} == 0} {
+        #IF {&{Session[PACKET_HOLD]}} {
+            #UNVARIABLE {Session[PACKET_HOLD]};
+        };
+        #IF {&{Config[PACKET_PATCH]} == 0} {
+            #VARIABLE {Session[PACKET_HOLD][PRIOR]} {@SessionPacketLive{}};
+        };
+    };
+    #VARIABLE {Session[PACKET_HOLD][OWNER]} {%1};
+    #VARIABLE {Session[PACKET_HOLD][VALUE]} {%2};
+    _session_packet_apply;
+};
+
+#NOP {session_packet_release {owner}: only the holder's release counts; a second one, or another owner's, changes nothing.};
+#ALIAS {session_packet_release} {
+    #IF {"@SessionPacketHeld{%1}" != "1"} {
+        #RETURN;
+    };
+    #LOCAL {prior} {};
+    #IF {&{Session[PACKET_HOLD][PRIOR]}} {
+        #LOCAL {prior} {$Session[PACKET_HOLD][PRIOR]};
+    };
+    #UNVARIABLE {Session[PACKET_HOLD]};
+    _session_packet_apply {$prior};
+};
+
+#NOP {_session_packet_apply [{prior}]: set the live PACKET PATCH from the order above. Nothing to set (no hold, no};
+#NOP {session-wide value, no prior): the live value stays.};
+#ALIAS {_session_packet_apply} {
+    #LOCAL {v} {};
+    #IF {&{Session[PACKET_HOLD][VALUE]}} {
+        #LOCAL {v} {$Session[PACKET_HOLD][VALUE]};
+    };
+    #ELSEIF {&{Config[PACKET_PATCH]}} {
+        #LOCAL {v} {$Config[PACKET_PATCH]};
+    };
+    #ELSEIF {"%1" != ""} {
+        #LOCAL {v} {%1};
+    };
+    #ELSE {
+        #RETURN;
+    };
+    #IF {"$Session[LOGIN_PATCHED]" == "1"} {
+        #IF {$v > $Session[LOGIN_PACKET_PATCH]} {
+            #LOCAL {v} {$Session[LOGIN_PACKET_PATCH]};
+        };
+    };
+    #LINE QUIET {#CONFIG {PACKET PATCH} {$v}};
+};
+
+#FUNCTION {ReconnectAllowed} {
+    #LOCAL local_disabled {0};
+    #IF {&{Session[NO_RECONNECT]}} {
+        #LOCAL local_disabled {$Session[NO_RECONNECT]};
+    };
+    #IF {$local_disabled} {
+        #RETURN {0};
+    };
+
+    #LOCAL global_disabled {@gts{$Session[NO_RECONNECT]}};
+    #IF {"$global_disabled" == "1"} {
+        #RETURN {0};
+    };
+    #RETURN {1};
+};
+
+#NOP {hook-leaf Events[SESSION][CONNECTED] Hooks[SESSION][CONNECTED][session] 20};
+#EVENT {VARIABLE UPDATED Hooks[SESSION][CONNECTED][session]} {
+    Info {SESSION CONNECTED};
+    #VARIABLE {Session[READY]} {0};
+    _session_login_packet_patch;
+    _session_disarm_prompt_watchdog;
+    _session_disarm_login_stall;
+    #VARIABLE {Session[LOGIN_STALL_CONN_AT]} {@Epoch{}};
+    #VARIABLE {Session[LOGIN_STALL_SEEN_LOGIN]} {0};
+    #UNVARIABLE {_SessStallInfo};
+    #LINE QUIET {#BUFFER INFO SAVE {_SessStallInfo}};
+    #IF {&{_SessStallInfo[USED]}} {
+        #VARIABLE {Session[LOGIN_STALL_BUF_WM]} {$_SessStallInfo[USED]};
+    } {
+        #VARIABLE {Session[LOGIN_STALL_BUF_WM]} {0};
+    };
+    #UNVARIABLE {_SessStallInfo};
+    #{gts} {
+        #DELAY {delay_connection_timeout} {
+            _session_connect_timeout;
+        } {10};
+    };
+};
+
+#NOP No banner within 10 s of CONNECTED (server restarting, dead proxy upstream): end s1 so;
+#NOP the DISCONNECTED hook reconnects at once (GetDelay: no banner). Only gts holds the live;
+#NOP delay, a copy in a later s1 must not zap that healthy session.;
+#NOP {A proxy #RUN s1 arms it too (pkg_connect.tin _connect, after #RUN); tt++ fires no SESSION DISCONNECTED for it,};
+#NOP {its SESSION DESTROYED publishes the DISCONNECTED (pkg/event_bus/event_bus.tin, task 10-25-fh-proxy-disconnect).};
+#ALIAS {_session_connect_timeout} {
+    #INFO {SESSION} {SAVE};
+    #IF {"$info[SESSION][NAME]" != "gts"} {
+        #RETURN;
+    };
+    #INFO {SESSIONS} {SAVE};
+    #IF {&{info[SESSIONS][s1]} == 0} {
+        #RETURN;
+    };
+    System {Cannot establish connection. Abort connecting attempt.};
+    #{s1} {#ZAP};
+};
+
+#NOP {hook-leaf Events[SESSION][LOGIN] Hooks[SESSION][LOGIN][session] 20};
+#EVENT {VARIABLE UPDATED Hooks[SESSION][LOGIN][session]} {
+    Info {SESSION CONNECTED - LOGIN};
+    #VARIABLE {Session[LOGIN_STALL_SEEN_LOGIN]} {1};
+    #{gts} {#UNDELAY {delay_connection_timeout}};
+    #NOP The server is up: a disconnect from here on backs off (GetDelay).;
+    #{gts} {#VARIABLE {Conn[BANNER_SEEN]} {1}};
+    #IF {"$Session[AUTO_LOGIN]" == "0" || &{Profile[username]} == 0 || "$Profile[username]" === ""} {
+        #RETURN;
+    };
+    #NOP {Login answers, sent bare on purpose (not CE): at once on the first prompt, in order. CE would hold them for};
+    #NOP {the next drain and treat them as queue text (trim, ; split, # refusal or #N repeat, history count). The gate is};
+    #NOP {open here (reset on SESSION CONNECTED). Contract: architecture-contracts.md "Sending commands" (task};
+    #NOP {10-25-fh-contract-leaks R12).};
+    #NOP {GamePort[LOGIN_PREFIX] (the game's encoding answer, docs/task-workflow.md "Busy probe port") goes first when set.};
+    #IF {&{GamePort[LOGIN_PREFIX]} && "$GamePort[LOGIN_PREFIX]" != ""} {
+        $GamePort[LOGIN_PREFIX];
+    };
+    #NOP {pkg_new_account (LoginPasswordOnPrompt): the password goes out when the server asks for it.};
+    #IF {&{LoginPasswordOnPrompt} && "$LoginPasswordOnPrompt" == "1"} {
+        $Profile[username];
+        #RETURN;
+    };
+    $Profile[username];$Profile[password];
+};
+
+#NOP The no-banner guard belongs to one connection: disarm it before the next s1 is created.;
+#NOP {hook-leaf Events[SESSION][DISCONNECTED] Hooks[SESSION][DISCONNECTED][session] 40};
+#EVENT {VARIABLE UPDATED Hooks[SESSION][DISCONNECTED][session]} {
+    _session_disarm_login_stall;
+    #{gts} {#UNDELAY {delay_connection_timeout}};
+};
+
+#EVENT {VARIABLE UPDATED Hooks[SESSION][LOGIN_COMPLETE]} {
+    #NOP {Materialize the game's transient login module (GamePort[LOGIN_MODULE]) for every};
+    #NOP {successful login, including reconnect paths that may not replay the encoding prompt. Unset: none.};
+    #IF {&{GamePort[LOGIN_MODULE]} && "$GamePort[LOGIN_MODULE]" != ""} {
+        loadm {$GamePort[LOGIN_MODULE]};
+    };
+    #NOP {This login has no room yet: initiation is incomplete until its first room (pkg/pkg_initiation.tin).};
+    #NOP {Here, not in the DB_READY-driven [initiation] hook: a DB retry delivers that one late and would clear};
+    #NOP {a 1 already set. Without it a reconnect in the same process keeps the old 1 (pkg/pkg_surveil.tin).};
+    #VARIABLE {Events[INITIATION][COMPLETE]} {0};
+    #VARIABLE {Session[READY]} {1};
+    _session_restore_packet_patch;
+    _session_disarm_prompt_watchdog;
+    _session_disarm_login_stall;
+    #VARIABLE {Session[LOGIN_STALL_ZAPS]} {0};
+    #{gts} {#VARIABLE {Session[LOGIN_STALL_ZAPS]} {0}};
+    #VARIABLE {Session[FORCE_TAKEOVER]} {0};
+    #{gts} {#VARIABLE {Session[FORCE_TAKEOVER]} {0}};
+};
+
+#NOP {hook-leaf Events[SESSION][COMMAND_SENT] Hooks[SESSION][COMMAND_SENT][session] 10};
+#EVENT {VARIABLE UPDATED Hooks[SESSION][COMMAND_SENT][session]} {
+    #IF {!$Session[READY] || $Session[AWAITING_PROMPT]} {
+        #RETURN;
+    };
+    #IF {&{Session[PROMPT_TIMEOUT]} == 0 || "$Session[PROMPT_TIMEOUT]" === "0" || $Session[PROMPT_TIMEOUT] <= 0} {
+        #RETURN;
+    };
+
+    #VARIABLE {Session[AWAITING_PROMPT]} {1};
+    #LINE QUIET {#UNDELAY {delay_session_prompt_timeout}};
+    #DELAY {delay_session_prompt_timeout} {
+        _session_recover_stalled;
+    } {$Session[PROMPT_TIMEOUT]};
+};
+
+#NOP {hook-leaf Events[SYSTEM][PROMPT] Hooks[SYSTEM][PROMPT][session] 10};
+#EVENT {VARIABLE UPDATED Hooks[SYSTEM][PROMPT][session]} {
+    #IF {!$Session[READY]} {
+        _session_login_stall_signal {prompt};
+    };
+    #IF {!$Session[AWAITING_PROMPT]} {
+        #RETURN;
+    };
+
+    _session_disarm_prompt_watchdog;
+};
+
+#NOP {hook-leaf Events[ROOM_SCAN][COMPLETE] Hooks[ROOM_SCAN][COMPLETE][session] 145 -- detect in-game room scan while Session[READY] is 0};
+#EVENT {VARIABLE UPDATED Hooks[ROOM_SCAN][COMPLETE][session]} {
+    #IF {!$Session[READY]} {
+        _session_login_stall_signal {room_scan};
+    };
+};
+
+#NOP {Login-complete stall diagnostic & rate-limited self-heal (task 12-23-relog-login-complete-stall).};
+#NOP {When an in-game prompt or room scan arrives while Session[READY] is still 0, arm a short bounded timer.};
+#NOP {If LOGIN_COMPLETE still has not fired when it expires: record redacted scrollback + best-effort broker};
+#NOP {ring snapshot + structured EventLog kind=login_stall, then run a rate-limited _session_zap.};
+#ALIAS {_session_login_stall_signal} {
+    #IF {$Session[READY] || $Session[LOGIN_STALL_ARMED]} {
+        #RETURN;
+    };
+    #IF {&{Config[INTERACTIVE_MODE]} && "$Config[INTERACTIVE_MODE]" == "1"} {
+        #RETURN;
+    };
+    #IF {&{Session[LOGIN_STALL_TIMEOUT]} == 0 || "$Session[LOGIN_STALL_TIMEOUT]" === "0" || $Session[LOGIN_STALL_TIMEOUT] <= 0} {
+        #RETURN;
+    };
+    #VARIABLE {Session[LOGIN_STALL_ARMED]} {1};
+    #VARIABLE {Session[LOGIN_STALL_TRIG]} {%1};
+    #LINE QUIET {#UNDELAY {delay_session_login_stall}};
+    #DELAY {delay_session_login_stall} {
+        _session_login_stall_fire;
+    } {$Session[LOGIN_STALL_TIMEOUT]};
+};
+
+#ALIAS {_session_disarm_login_stall} {
+    #LINE QUIET {#UNDELAY {delay_session_login_stall}};
+    #VARIABLE {Session[LOGIN_STALL_ARMED]} {0};
+    #VARIABLE {Session[LOGIN_STALL_TRIG]} {};
+};
+
+#NOP {_session_login_stall_redact {varname}: scrub credentials from the variable named in place.};
+#ALIAS {_session_login_stall_redact} {
+    #REPLACE {%1} {\r} {};
+    #REPLACE {%1} {{proxy=[^ \t\r\n]+}} {proxy=<REDACTED>};
+    #REPLACE {%1} {{Authorization:[ \t]*[^\r\n]+}} {Authorization: <REDACTED>};
+    #IF {&{Profile[password]} && "$Profile[password]" !== ""} {
+        #LOCAL {_rv} {$%1};
+        #IF {{$_rv} === {$Profile[password]}} {
+            #REPLACE {%1} {{^.*$}} {<REDACTED>};
+        };
+        #ELSEIF {"$Profile[password]" == "{^[A-Za-z0-9_.-]{4,}$}"} {
+            #REPLACE {%1} {$Profile[password]} {<REDACTED>};
+        };
+    };
+    #IF {&{Proxy[PASSWORD]} && "$Proxy[PASSWORD]" !== ""} {
+        #LOCAL {_rv2} {$%1};
+        #IF {{$_rv2} === {$Proxy[PASSWORD]}} {
+            #REPLACE {%1} {{^.*$}} {<REDACTED>};
+        };
+        #ELSEIF {"$Proxy[PASSWORD]" == "{^[A-Za-z0-9_.-]{4,}$}"} {
+            #REPLACE {%1} {$Proxy[PASSWORD]} {<REDACTED>};
+        };
+    };
+};
+
+#NOP {_session_login_stall_capture_buf: gather up to 60 redacted scrollback lines since CONNECTED into _SessionStallLines.};
+#ALIAS {_session_login_stall_capture_buf} {
+    #VARIABLE {_SessionStallLines} {};
+    #UNVARIABLE {_SessStallBufInfo};
+    #LINE QUIET {#BUFFER INFO SAVE {_SessStallBufInfo}};
+    #LOCAL {_used} {0};
+    #IF {&{_SessStallBufInfo[USED]}} {
+        #LOCAL {_used} {$_SessStallBufInfo[USED]};
+    };
+    #UNVARIABLE {_SessStallBufInfo};
+    #IF {$_used < 2} {
+        #RETURN;
+    };
+    #LOCAL {_max_lines} {0};
+    #MATH {_max_lines} {$_used - 1};
+    #LOCAL {_count} {40};
+    #IF {&{Session[LOGIN_STALL_BUF_WM]} && $Session[LOGIN_STALL_BUF_WM] > 0 && $_used > $Session[LOGIN_STALL_BUF_WM]} {
+        #MATH {_count} {$_used - $Session[LOGIN_STALL_BUF_WM] - 1};
+    };
+    #IF {$_count > 60} {
+        #LOCAL {_count} {60};
+    };
+    #IF {$_count > $_max_lines} {
+        #LOCAL {_count} {$_max_lines};
+    };
+    #IF {$_count < 1} {
+        #RETURN;
+    };
+    #LOCAL {_lo} {0};
+    #MATH {_lo} {0 - $_count};
+    #LOCAL {_raw} {};
+    #LINE QUIET {#BUFFER GET {_raw} {$_lo} {-1}};
+    #LOCAL {_nl} {};
+    #FORMAT {_nl} {%a} {10};
+    #LOCAL {_out} {};
+    #LOCAL {_i} {1};
+    #LOCAL {_n} {&{_raw[]}};
+    #LOCAL {_line} {};
+    #WHILE {$_i <= $_n} {
+        #LOCAL {_line} {$_raw[+$_i]};
+        _session_login_stall_redact {_line};
+        #IF {$_i > 1} {
+            #LOCAL {_out} {$_out$_nl};
+        };
+        #LOCAL {_out} {$_out$_line};
+        #MATH {_i} {$_i + 1};
+    };
+    #LOCAL {_len} {0};
+    #FORMAT {_len} {%L} {$_out};
+    #IF {$_len > 8000} {
+        #FORMAT {_out} {%.8000s} {$_out};
+    };
+    #VARIABLE {_SessionStallLines} {$_out};
+};
+
+#NOP {_session_login_stall_broker_dump: best-effort snapshot of mud-broker's upstream ring buffer.};
+#NOP {Sets _SessionStallBrokerDump to the written path (or err token / empty). Stubbable in unit tests.};
+#ALIAS {_session_login_stall_broker_dump} {
+    #VARIABLE {_SessionStallBrokerDump} {};
+    #IF {&{Broker[ACTIVE]} == 0 || "$Broker[ACTIVE]" != "1"} {
+        #RETURN;
+    };
+    #LOCAL {_bid} {};
+    #IF {&{Broker[ID]}} {
+        #LOCAL {_bid} {$Broker[ID]};
+    };
+    #IF {"$_bid" != "{^[A-Za-z0-9_.-]{1,64}$}"} {
+        #RETURN;
+    };
+    #LOCAL {_root} {./log};
+    #IF {&{Config[LOG_ROOT]} && "$Config[LOG_ROOT]" == "{^[A-Za-z0-9_./][A-Za-z0-9_./-]*$}" && "$Config[LOG_ROOT]" != "%*..%*" && "$Config[LOG_ROOT]" !== "/"} {
+        #LOCAL {_root} {$Config[LOG_ROOT]};
+        #REPLACE {_root} {{/+$}} {};
+    };
+    #LOCAL {_login} {$_bid};
+    #IF {&{Profile[username]} && "$Profile[username]" == "{^[A-Za-z0-9_-]{1,64}$}"} {
+        #LOCAL {_login} {$Profile[username]};
+    };
+    #LOCAL {_out_dir} {$_root/incidents/$_login/login_stall};
+    #LOCAL {_sock} {};
+    #IF {&{Config[BROKER_SOCK]} && "$Config[BROKER_SOCK]" == "{^[A-Za-z0-9_./-]+$}"} {
+        #LOCAL {_sock} {$Config[BROKER_SOCK]};
+    };
+    #SCRIPT {_SessRingOut} {python3 ./scripts/broker_ring_dump.py --session '$_bid' --out-dir '$_out_dir' --sock '$_sock' --replay 65536 2>&1 || true};
+    #IF {&{_SessRingOut[1]}} {
+        #VARIABLE {_SessionStallBrokerDump} {$_SessRingOut[1]};
+    };
+    #UNVARIABLE {_SessRingOut};
+};
+
+#ALIAS {_session_login_stall_fire} {
+    #IF {!$Session[LOGIN_STALL_ARMED] || $Session[READY]} {
+        _session_disarm_login_stall;
+        #RETURN;
+    };
+    #LOCAL {trig} {$Session[LOGIN_STALL_TRIG]};
+    _session_disarm_login_stall;
+
+    #LOCAL {_now} {@Epoch{}};
+    #LOCAL {conn_age} {0};
+    #IF {&{Session[LOGIN_STALL_CONN_AT]} && $Session[LOGIN_STALL_CONN_AT] > 0 && $_now >= $Session[LOGIN_STALL_CONN_AT]} {
+        #MATH {conn_age} {$_now - $Session[LOGIN_STALL_CONN_AT]};
+    };
+    #LOCAL {seen_login} {0};
+    #IF {&{Session[LOGIN_STALL_SEEN_LOGIN]}} {
+        #LOCAL {seen_login} {$Session[LOGIN_STALL_SEEN_LOGIN]};
+    };
+    #LOCAL {login_complete_val} {};
+    #IF {&{Events[SESSION][LOGIN_COMPLETE]}} {
+        #LOCAL {login_complete_val} {$Events[SESSION][LOGIN_COMPLETE]};
+    };
+    #LOCAL {init_complete} {0};
+    #IF {&{Events[INITIATION][COMPLETE]}} {
+        #LOCAL {init_complete} {$Events[INITIATION][COMPLETE]};
+    };
+    #LOCAL {packet_patch} {@SessionPacketLive{}};
+    #LOCAL {line_prev} {};
+    #IF {&{Line[PREV]}} {
+        #LOCAL {line_prev} {$Line[PREV]};
+        _session_login_stall_redact {line_prev};
+    };
+    #LOCAL {line_raw} {};
+    #IF {&{Line[RAW]}} {
+        #LOCAL {line_raw} {$Line[RAW]};
+        _session_login_stall_redact {line_raw};
+    };
+    #LOCAL {line_prev_tail} {};
+    #IF {&{Line[PREV_TAIL]}} {
+        #LOCAL {line_prev_tail} {$Line[PREV_TAIL]};
+    };
+    #LOCAL {broker_active} {0};
+    #IF {&{Broker[ACTIVE]} && "$Broker[ACTIVE]" == "1"} {
+        #LOCAL {broker_active} {1};
+    };
+
+    #LOCAL {_last_zap} {0};
+    #LOCAL {_raw_lz} {@gts{$Session[LOGIN_STALL_LAST_ZAP]}};
+    #IF {"$_raw_lz" == "{^[0-9]+$}"} {
+        #LOCAL {_last_zap} {$_raw_lz};
+    };
+    #ELSEIF {&{Session[LOGIN_STALL_LAST_ZAP]} && "$Session[LOGIN_STALL_LAST_ZAP]" == "{^[0-9]+$}"} {
+        #LOCAL {_last_zap} {$Session[LOGIN_STALL_LAST_ZAP]};
+    };
+    #LOCAL {zaps} {0};
+    #LOCAL {_raw_z} {@gts{$Session[LOGIN_STALL_ZAPS]}};
+    #IF {"$_raw_z" == "{^[0-9]+$}"} {
+        #LOCAL {zaps} {$_raw_z};
+    };
+    #ELSEIF {&{Session[LOGIN_STALL_ZAPS]} && "$Session[LOGIN_STALL_ZAPS]" == "{^[0-9]+$}"} {
+        #LOCAL {zaps} {$Session[LOGIN_STALL_ZAPS]};
+    };
+
+    #LOCAL {zap_action} {zap};
+    #IF {&{Config[INTERACTIVE_MODE]} && "$Config[INTERACTIVE_MODE]" == "1"} {
+        #LOCAL {zap_action} {disabled_interactive};
+    };
+    #ELSEIF {"$Session[AUTO_LOGIN]" == "0"} {
+        #LOCAL {zap_action} {disabled_auto_login};
+    };
+    #ELSEIF {!@ReconnectAllowed{}} {
+        #LOCAL {zap_action} {disabled_no_reconnect};
+    };
+    #ELSEIF {$zaps >= $Session[LOGIN_STALL_MAX_ZAPS]} {
+        #LOCAL {zap_action} {suppressed_max_zaps};
+    };
+    #ELSEIF {$_last_zap > 0 && $_now >= $_last_zap && $_now - $_last_zap < $Session[LOGIN_STALL_COOLDOWN]} {
+        #LOCAL {zap_action} {suppressed_cooldown};
+    };
+
+    _session_login_stall_capture_buf;
+    #LOCAL {lines} {$_SessionStallLines};
+    #UNVARIABLE {_SessionStallLines};
+    _session_login_stall_broker_dump;
+    #LOCAL {broker_dump} {$_SessionStallBrokerDump};
+    #UNVARIABLE {_SessionStallBrokerDump};
+
+    #IF {"$zap_action" === "zap"} {
+        #MATH {zaps} {$zaps + 1};
+    };
+
+    #IF {&{EventLog[DIR]}} {
+        EventLog {login_stall} {WARN} {trig;conn_age;seen_login;login_complete_val;init_complete;packet_patch;line_prev;line_raw;line_prev_tail;broker_active;broker_dump;zap_action;zaps;lines};
+    };
+    Warn {[session] In-game signal ($trig) received without LOGIN_COMPLETE for $Session[LOGIN_STALL_TIMEOUT]s (action=$zap_action zaps=$zaps)};
+
+    #IF {"$zap_action" === "zap"} {
+        #VARIABLE {Session[LOGIN_STALL_ZAPS]} {$zaps};
+        #VARIABLE {Session[LOGIN_STALL_LAST_ZAP]} {$_now};
+        #{gts} {
+            #VARIABLE {Session[LOGIN_STALL_ZAPS]} {$zaps};
+            #VARIABLE {Session[LOGIN_STALL_LAST_ZAP]} {$_now};
+        };
+        _session_zap;
+    };
+};
+
+#EVENT {VARIABLE UPDATED Hooks[state_updated][ko][session]} {
+    #IF {!$Session[AWAITING_PROMPT]} {
+        #RETURN;
+    };
+
+    Info {Character is unconscious. Prompt watchdog disarmed.};
+    _session_disarm_prompt_watchdog;
+};
+
+#ALIAS {_session_recover_stalled} {
+    #IF {!$Session[AWAITING_PROMPT]} {
+        #RETURN;
+    };
+    #IF {&{Session[PROMPT_TIMEOUT]} == 0 || "$Session[PROMPT_TIMEOUT]" === "0" || $Session[PROMPT_TIMEOUT] <= 0} {
+        _session_disarm_prompt_watchdog;
+        #RETURN;
+    };
+
+    #IF {"$Char[State][ko]" == "1"} {
+        Warn {No prompt received, but character is unconscious. Forced reconnect suppressed.};
+        _session_disarm_prompt_watchdog;
+        #RETURN;
+    };
+
+    Warn {No prompt received for $Session[PROMPT_TIMEOUT] seconds. Reconnecting session.};
+    #VARIABLE {Events[SESSION][PROMPT_TIMEOUT]} {@Epoch{}};
+    _session_disarm_prompt_watchdog;
+    #VARIABLE {Session[FORCE_TAKEOVER]} {1};
+    #{gts} {#VARIABLE {Session[FORCE_TAKEOVER]} {1}};
+    _session_zap;
+};
+
+#ALIAS {_session_disarm_prompt_watchdog} {
+    #UNDELAY {delay_session_prompt_timeout};
+    #VARIABLE {Session[AWAITING_PROMPT]} {0};
+};
+
+#ALIAS {_session_zap} {
+    #ZAP;
+};
+
+#NOP {Events[SESSION][ALREADY_LOGGED_IN]: the take-over prompt (pkg/event_bus/event_bus_server.tin).};
+#NOP {The take-over answer y is a login answer too: sent bare at its prompt (task 10-25-fh-contract-leaks R12).};
+#NOP {hook-leaf Events[SESSION][ALREADY_LOGGED_IN] Hooks[SESSION][ALREADY_LOGGED_IN][session] 20};
+#EVENT {VARIABLE UPDATED Hooks[SESSION][ALREADY_LOGGED_IN][session]} {
+    #IF {$Session[FORCE_TAKEOVER]} {
+        y;
+    };
+    #ELSEIF {$Session[takeover]} {
+        y;
+    };
+};

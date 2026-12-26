@@ -1,0 +1,3 @@
+#NOP loader of core;
+
+class_read {core} {./core/core.tin};

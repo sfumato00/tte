@@ -1,0 +1,61 @@
+#NOP State Module;
+
+#ALIAS state {
+
+    #SWITCH {"%1"} {
+
+        #CASE {"load"} {
+            _state_read_state {%2};
+        };
+
+        #CASE {"save"} {
+            _state_save_state {%2};
+        };
+
+        #CASE {"update"} {
+            _state_update {%2} {%3} {%4};
+        };
+    };
+};
+
+#ALIAS _state_read_state {
+
+    #IF {"$%1" == ""} {
+        Error {"State name is required."};
+        #RETURN;
+    };
+
+    #LOCAL class_name = state_%1;
+    class_read {$class_name} {./state/state_%1.tin};
+};
+
+#ALIAS _state_save_state {
+
+    #IF {"$%1" == ""} {
+        Error {"State name is required."};
+        #RETURN;
+    };
+
+    #LOCAL class_name = state_%1;
+    #CLASS $class_name WRITE {./state/state_%1.tin};
+};
+
+#ALIAS _state_update {
+    #LOCAL name %1;
+    #LOCAL key %2;
+    #LOCAL value %3;
+
+    #IF {"$name" == "" || "$key" == "" || "$value" == ""} {
+        Error {"State name, key, and value are required."};
+        #RETURN;
+    };
+
+    _state_read_state {$name};
+    #LOCAL state_variable_name {State_$name};
+    Debug {state_variable_name: $state_variable_name};
+
+    
+    #VARIABLE $$state_variable_name[$key] {$value};
+    _state_save_state {$name};
+};
+

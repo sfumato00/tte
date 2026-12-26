@@ -1,0 +1,69 @@
+#NOP {Hot reload runtime classes (task 12-10-hot-reload-runtime-classes; parent design.md §3). A module arms a named};
+#NOP {delay and a #EVENT handler in its runtime class rr_mod_rt; reload_local KILLs and re-reads rr_mod but never};
+#NOP {rr_mod_rt. RT-1: the pending delay keeps its fire time (no re-arm). RT-2: the handler still fires and runs the};
+#NOP {new alias body. RT-3: the delay fires once, with the new body. RT-4: class_kill rr_mod (a teardown) removes both.};
+
+#CLASS {test_kit} {READ} {./tests/lib/kit.tin};
+#NOP {Working copy under RrDir (a variable: R005 checks only literal paths, and it exists only at run time).};
+#VARIABLE {RrDir} {./.state/test/reload_runtime};
+TestBegin {RELOAD_RUNTIME};
+TestStubLog record;
+
+#VARIABLE {Config[RELOAD_ENABLED]} {1};
+#VARIABLE {Reload[TEST_NO_EXIT]} {1};
+#VARIABLE {RrFired} {};
+#VARIABLE {RrEvN} {};
+#SYSTEM {mkdir -p ./.state/test/reload_runtime};
+#ALIAS {rr_use} {#SYSTEM {cp ./tests/fixtures/reload_runtime/%1 ./.state/test/reload_runtime/%2}};
+
+#NOP {rr_find KIND NAME: Test[f] = {class}{…}{at}{…} of the named ticker / event (class empty when absent). A named};
+#NOP {#DELAY is a one-shot ticker; its arg4 is the fire time, which a re-arm would move.};
+#ALIAS {rr_find} {
+    #SWITCH {"%1"} {
+        #CASE {"TICKER"} {#INFO {TICKERS} {SAVE}; #VARIABLE {rr_list} {$info[TICKERS]}};
+        #CASE {"EVENT"} {#INFO {EVENTS} {SAVE}; #VARIABLE {rr_list} {$info[EVENTS]}};
+    };
+    #VARIABLE {Test[f]} {{class}{}{at}{}};
+    #FOREACH {*rr_list[]} {rr_i} {
+        #IF {"$rr_list[$rr_i][arg1]" === "%2"} {
+            #VARIABLE {Test[f]} {{class}{$rr_list[$rr_i][class]}{at}{$rr_list[$rr_i][arg4]}};
+            #BREAK;
+        };
+    };
+    #UNVARIABLE {rr_list};
+};
+
+rr_use rt_v1.tin rt.tin;
+class_read {rr_mod} {$RrDir/rt.tin};
+rr_arm {2};
+rr_find TICKER rr_delay;
+Expect {$Test[f][class]} {rr_mod_rt} {RT-0 the module arms its delay in rr_mod_rt};
+#VARIABLE {Test[at_before]} {$Test[f][at]};
+rr_find EVENT {VARIABLE UPDATED RrEv};
+Expect {$Test[f][class]} {rr_mod_rt} {RT-0 and its handler};
+
+#NOP {The reload: v2 redefines the aliases the delay and the handler name.};
+rr_use rt_v2.tin rt.tin;
+#VARIABLE {Test[log][Error][count]} {0};
+reload_local;
+Expect {$Reload[ACTIVE]/$Events[RELOAD][DONE]/$Test[log][Error][count]} {0/gts/0} {RT-0 the reload ran to the end};
+rr_find TICKER rr_delay;
+Expect {$Test[f][class]|$Test[f][at]} {rr_mod_rt|$Test[at_before]} {RT-1 the pending delay survives with its fire time};
+rr_find EVENT {VARIABLE UPDATED RrEv};
+Expect {$Test[f][class]} {rr_mod_rt} {RT-2 the handler survives};
+#VARIABLE {RrEv} {1};
+Expect {$RrEvN[v2]|&{RrEvN[v1]}} {1|0} {RT-2 the handler runs the new alias body};
+
+#DELAY {zz_TEST_STEP} {
+    Expect {$RrFired[v2]|&{RrFired[v1]}} {1|0} {RT-3 the delay fired once, with the new alias body};
+    rr_arm {30};
+    class_kill {rr_mod};
+    rr_find TICKER rr_delay;
+    Expect {$Test[f][class]} {} {RT-4 class_kill rr_mod removes the pending _rt delay};
+    rr_find EVENT {VARIABLE UPDATED RrEv};
+    Expect {$Test[f][class]} {} {RT-4 and the _rt handler};
+    #VARIABLE {RrEv} {2};
+    Expect {$RrEvN[v2]} {1} {RT-4 the handler no longer runs};
+    TestEnd;
+    #END {\};
+} {2.5};

@@ -1,0 +1,437 @@
+#NOP Log only through Info / Warn / Error / Debug (AGENTS.md hard constraints).
+#NOP print module.
+#NOP {Self-contained apart from @Epoch{} (pkg_datetime.tin), needed only at call time.};
+#NOP {Warn / Error also keep their line in the session UI's alert ring Ui[ALERTS] (pkg/pkg_ui.tin, task};
+#NOP {12-02-ui-hud-panels) while Ui[ON] is 1; unset (UI off or not loaded) the quoted compare is false: no entry.};
+
+#FUNCTION OutputPrefix {
+    #LOCAL formatted_time {};
+    #FORMAT {formatted_time} {%t} {%Y-%m-%d %H:%M:%S} {@Epoch{}};
+    #RETURN {$formatted_time};
+};
+
+#NOP {Hold gate (task 10-23-prompt-swallow-packet-patch, its research/mechanism.md). With PACKET PATCH, tt++ holds the};
+#NOP {newline-less tail of a server packet (the prompt "> ") for 0.75 s. Any output first flushes that tail, and a};
+#NOP {flush inside #LINE IGNORE runs it with every #ACTION and event off: ^> never fires, the room scan waits for its};
+#NOP {10 s look. So while a tail is held (PACKET PATCH event -> _print_hold) a log line is queued, already formatted};
+#NOP {(call-time timestamp), and shown by _print_release when the tail is processed (RECEIVED LINE in};
+#NOP {pkg/pkg_capture.tin), at link loss (the DISCONNECTED leaf below), or by the next log call once the hold is older};
+#NOP {than _PrintHold[MAX_US] (a tail that is never processed must not silence the log). Not held, each alias is};
+#NOP {byte for byte the former #LINE IGNORE {#SHOW {$msg}}; the message is never passed through another alias, which};
+#NOP {would substitute it a second time (tests/print_hold.test.tin). The [CMD] echo of SEND OUTPUT (print_echo) is queued};
+#NOP {the same way and released with #ECHO (task 12-13-cmd-echo-held-prompt): shown at once it flushed the tail with events};
+#NOP {on but as a plain line (no RECEIVED PROMPT), or cut a held text line. ECHO[i] marks a queued echo.};
+#VARIABLE {_PrintHold} {{HELD}{0}{SINCE}{0}{MAX_US}{2000000}{QUEUE}{}{ECHO}{}};
+state_keep {_PrintHold[HELD]};
+state_keep {_PrintHold[QUEUE]};
+state_keep {_PrintHold[SINCE]};
+state_keep {_PrintHold[ECHO]};
+
+#NOP {Opt-in JSONL console ring (Config[CONSOLE_LOG_DIR], default empty = disabled): appends one compact line per};
+#NOP {Info / Warn / Error / System call (never Debug) to <dir>/<login>.jsonl via #LINE LOGMODE PLAIN {#LINE LOG ...}};
+#NOP {(zero subprocess fork on hot path, zero SQLite touch, no PACKET PATCH tail flush). When approximate written bytes};
+#NOP {would exceed Config[CONSOLE_LOG_MAX_BYTES] (default 131072) or ConsoleLog[LINES] reaches ConsoleLog[MAX_LINES] (400),};
+#NOP {rotates via copytruncate (cp -f -> .1, then : > file) so tt++'s cached O_APPEND #LINE LOG fd keeps writing offset 0};
+#NOP {even within the same second (src/line.c line_log caches line_file for gtd->time).};
+#VARIABLE {ConsoleLog} {{PATH}{}{BYTES}{0}{LINES}{0}{ROTATIONS}{0}{MAX_LINES}{400}{ERR_COUNT}{0}{BACKOFF_PATH}{}{BACKOFF_UNTIL}{0}{BACKOFF_SEC}{60}};
+state_keep {ConsoleLog[PATH]};
+state_keep {ConsoleLog[BYTES]};
+state_keep {ConsoleLog[LINES]};
+state_keep {ConsoleLog[ROTATIONS]};
+state_keep {ConsoleLog[ERR_COUNT]};
+state_keep {ConsoleLog[BACKOFF_PATH]};
+state_keep {ConsoleLog[BACKOFF_UNTIL]};
+
+#NOP {_print_console_log {LEVEL} {VAR_NAME}: append one compact JSONL line {"ts":<epoch>,"level":"<LEVEL>","text":"..."} to};
+#NOP {$Config[CONSOLE_LOG_DIR]/<login>.jsonl. Value is read by variable name so message text is never substituted a second};
+#NOP {time through an alias argument. Uses #SCRIPT (never #SYSTEM) for one-time mkdir/init and rare rotation so nothing};
+#NOP {writes to the terminal or flushes a held PACKET PATCH tail.};
+#ALIAS {_print_console_log} {
+    #IF {&{Config[MONITOR_ENABLED]} && "$Config[MONITOR_ENABLED]" === "0"} {
+        #RETURN;
+    };
+    #LOCAL _level {%1};
+    #LOCAL _dir {$Config[CONSOLE_LOG_DIR]};
+    #REPLACE {_dir} {{/+$}} {};
+    #LOCAL _dir_len {0};
+    #FORMAT {_dir_len} {%L} {$_dir};
+    #IF {$_dir_len == 0} {
+        #RETURN;
+    };
+    #LOCAL _trav {0};
+    #LOCAL _dir_ok {0};
+    #REGEXP {$_dir} {{(^|/)\.\.(/|$)}} {
+        #VARIABLE {_trav} {1};
+    };
+    #REGEXP {$_dir} {{^/$}} {
+        #VARIABLE {_trav} {1};
+    };
+    #REGEXP {$_dir} {{^[A-Za-z0-9_./][A-Za-z0-9_./-]*$}} {
+        #VARIABLE {_dir_ok} {1};
+    };
+    #IF {$_trav || !$_dir_ok} {
+        #RETURN;
+    };
+    #LOCAL _login {@SessionId{}};
+    #LOCAL _sid_ok {0};
+    #REGEXP {$_login} {{^[A-Za-z0-9_]+$}} {
+        #VARIABLE {_sid_ok} {1};
+    };
+    #IF {!$_sid_ok} {
+        #IF {&{Profile[username]} == 0} {
+            #RETURN;
+        };
+        #LOCAL _login {$Profile[username]};
+    };
+    #LOCAL _login_bad {0};
+    #LOCAL _login_ok {0};
+    #REGEXP {$_login} {{\.\.}} {
+        #VARIABLE {_login_bad} {1};
+    };
+    #REGEXP {$_login} {{^\.$}} {
+        #VARIABLE {_login_bad} {1};
+    };
+    #REGEXP {$_login} {{^[A-Za-z0-9_.][A-Za-z0-9_.-]{0,63}$}} {
+        #VARIABLE {_login_ok} {1};
+    };
+    #IF {$_login_bad || !$_login_ok} {
+        #RETURN;
+    };
+    #LOCAL _path {$_dir/$_login.jsonl};
+    #LOCAL _ts {@Epoch{}};
+    #IF {"$_ts" != "{^[0-9]+$}"} {
+        #FORMAT {_ts} {%T};
+    };
+    #IF {&{ConsoleLog[BACKOFF_PATH]} && "$ConsoleLog[BACKOFF_PATH]" === "$_path"} {
+        #IF {&{ConsoleLog[BACKOFF_UNTIL]} && "$ConsoleLog[BACKOFF_UNTIL]" == "{^[0-9]+$}" && $_ts < $ConsoleLog[BACKOFF_UNTIL]} {
+            #RETURN;
+        };
+        #VARIABLE {ConsoleLog[BACKOFF_PATH]} {};
+        #VARIABLE {ConsoleLog[BACKOFF_UNTIL]} {0};
+    };
+    #ELSEIF {&{ConsoleLog[BACKOFF_PATH]} && "$ConsoleLog[BACKOFF_PATH]" !== ""} {
+        #VARIABLE {ConsoleLog[BACKOFF_PATH]} {};
+        #VARIABLE {ConsoleLog[BACKOFF_UNTIL]} {0};
+    };
+    #IF {"$ConsoleLog[PATH]" !== "$_path"} {
+        #SCRIPT {_clog_init} {if [ -L "$_dir" ] || [ -L "$_path" ]; then printf 'err\n'; else mkdir -p -m 700 -- "$_dir" >/dev/null 2>&1 && chmod -- 700 "$_dir" >/dev/null 2>&1 && { if [ -L "$_dir" ] || [ -L "$_path" ]; then printf 'err\n'; elif [ -f "$_path" ]; then chmod -- 600 "$_path" >/dev/null 2>&1 && wc -c < "$_path" | awk '{print $1}' || printf 'err\n'; else install -m 600 -- /dev/null "$_path" >/dev/null 2>&1 && printf '0\n' || printf 'err\n'; fi; } || printf 'err\n'; fi};
+        #LOCAL _init_out {};
+        #IF {&{_clog_init[1]}} {
+            #LOCAL _init_out {$_clog_init[1]};
+        };
+        #UNVARIABLE {_clog_init};
+        #IF {"$_init_out" != "{^[0-9]+$}"} {
+            #LOCAL _bsec {60};
+            #IF {&{ConsoleLog[BACKOFF_SEC]} && "$ConsoleLog[BACKOFF_SEC]" == "{^[0-9]+$}" && $ConsoleLog[BACKOFF_SEC] > 0} {
+                #LOCAL _bsec {$ConsoleLog[BACKOFF_SEC]};
+            };
+            #MATH {ConsoleLog[ERR_COUNT]} {$ConsoleLog[ERR_COUNT] + 1};
+            #VARIABLE {ConsoleLog[BACKOFF_PATH]} {$_path};
+            #MATH {ConsoleLog[BACKOFF_UNTIL]} {$_ts + $_bsec};
+            #RETURN;
+        };
+        #VARIABLE {ConsoleLog[PATH]} {$_path};
+        #VARIABLE {ConsoleLog[BYTES]} {$_init_out};
+        #VARIABLE {ConsoleLog[LINES]} {0};
+    };
+    #LOCAL _cs {};
+    #IF {&{%2}} {
+        #LOCAL _cs {$%2};
+    };
+    #NOP {Strip ANSI CSI escape sequences first so colored text stays clean plain text in JSON.};
+    #REPLACE {_cs} {{\x1B\[[0-9\x3B?]*[\x40-\x7E]}} {};
+    #NOP {Redact any accidental $Profile[password] or $Proxy[PASSWORD]: exact match always; literal substring for len >= 4.};
+    #IF {&{Profile[password]}} {
+        #LOCAL _pw {$Profile[password]};
+        #LOCAL _pw_len {0};
+        #FORMAT {_pw_len} {%L} {$_pw};
+        #IF {$_pw_len > 0} {
+            #LOCAL _pw_pat {$_pw};
+            #REPLACE {_pw_pat} {\\} {\\};
+            #REPLACE {_pw_pat} {\x7B} {\x7B};
+            #REPLACE {_pw_pat} {\x7D} {\x7D};
+            #REPLACE {_pw_pat} {\x25} {\x25};
+            #REPLACE {_pw_pat} {\x5E} {\x5E};
+            #REPLACE {_pw_pat} {\x7E} {\x7E};
+            #REPLACE {_pw_pat} {\x24} {\x24};
+            #REPLACE {_pw_pat} {\x40} {\x40};
+            #REPLACE {_pw_pat} {\x26} {\x26};
+            #IF {$_pw_len >= 4} {
+                #REPLACE {_cs} {$_pw_pat} {<REDACTED>};
+            };
+            #ELSE {
+                #REPLACE {_cs} {\A$_pw_pat\z} {<REDACTED>};
+            };
+        };
+    };
+    #IF {&{Proxy[PASSWORD]}} {
+        #LOCAL _ppw {$Proxy[PASSWORD]};
+        #LOCAL _ppw_len {0};
+        #FORMAT {_ppw_len} {%L} {$_ppw};
+        #IF {$_ppw_len > 0} {
+            #LOCAL _ppw_pat {$_ppw};
+            #REPLACE {_ppw_pat} {\\} {\\};
+            #REPLACE {_ppw_pat} {\x7B} {\x7B};
+            #REPLACE {_ppw_pat} {\x7D} {\x7D};
+            #REPLACE {_ppw_pat} {\x25} {\x25};
+            #REPLACE {_ppw_pat} {\x5E} {\x5E};
+            #REPLACE {_ppw_pat} {\x7E} {\x7E};
+            #REPLACE {_ppw_pat} {\x24} {\x24};
+            #REPLACE {_ppw_pat} {\x40} {\x40};
+            #REPLACE {_ppw_pat} {\x26} {\x26};
+            #IF {$_ppw_len >= 4} {
+                #REPLACE {_cs} {$_ppw_pat} {<REDACTED>};
+            };
+            #ELSE {
+                #REPLACE {_cs} {\A$_ppw_pat\z} {<REDACTED>};
+            };
+        };
+    };
+    #NOP {JSON string escaping for #LINE LOG (SUB_ESC reads one level of backslash escapes, matching pkg_eventlog @JsonStr).};
+    #REPLACE {_cs} {\\} {\\\\};
+    #REPLACE {_cs} {"} {\\"};
+    #REPLACE {_cs} {\x7B} {\\u007b};
+    #REPLACE {_cs} {\x7D} {\\u007d};
+    #REPLACE {_cs} {\x24} {\\u0024};
+    #REPLACE {_cs} {\t} {\\t};
+    #REPLACE {_cs} {\r} {\\r};
+    #REPLACE {_cs} {\n} {\\n};
+    #LOCAL _ctl {0};
+    #REGEXP {$_cs} {{[\x01-\x1F]}} {
+        #VARIABLE {_ctl} {1};
+    };
+    #IF {$_ctl} {
+        #LOCAL _jc {};
+        #LOCAL _jch {};
+        #LOCAL _jhex {};
+        #LOOP {1} {31} {_jc} {
+            #FORMAT {_jch} {%a} {$_jc};
+            #FORMAT {_jhex} {%X} {$_jc};
+            #IF {$_jc < 16} {
+                #LOCAL _jhex {0$_jhex};
+            };
+            #REPLACE {_cs} {$_jch} {\\u00$_jhex};
+        };
+    };
+    #LOCAL _max_bytes {131072};
+    #IF {&{Config[CONSOLE_LOG_MAX_BYTES]} && "$Config[CONSOLE_LOG_MAX_BYTES]" == "{^[0-9]+$}"} {
+        #IF {$Config[CONSOLE_LOG_MAX_BYTES] > 0} {
+            #LOCAL _max_bytes {$Config[CONSOLE_LOG_MAX_BYTES]};
+        };
+    };
+    #LOCAL _text_len {0};
+    #FORMAT {_text_len} {%L} {$_cs};
+    #LOCAL _line_bytes {0};
+    #MATH {_line_bytes} {($_text_len * 3 + 1) / 2 + 48};
+    #IF {$ConsoleLog[BYTES] > 0 && ($ConsoleLog[BYTES] + $_line_bytes > $_max_bytes || $ConsoleLog[LINES] >= $ConsoleLog[MAX_LINES])} {
+        #SCRIPT {_clog_rot} {if [ -L "$_dir" ] || [ -L "$_path" ] || [ -L "$_path.1" ]; then printf 'err\n'; else (umask 077; if [ -f "$_path" ]; then cp -f -- "$_path" "$_path.1" >/dev/null 2>&1 && chmod -- 600 "$_path.1" >/dev/null 2>&1 || exit 1; fi; : > "$_path" && chmod -- 600 "$_path" >/dev/null 2>&1) && printf 'ok\n' || printf 'err\n'; fi};
+        #LOCAL _rot_out {};
+        #IF {&{_clog_rot[1]}} {
+            #LOCAL _rot_out {$_clog_rot[1]};
+        };
+        #UNVARIABLE {_clog_rot};
+        #IF {"$_rot_out" === "ok"} {
+            #VARIABLE {ConsoleLog[BYTES]} {0};
+            #VARIABLE {ConsoleLog[LINES]} {0};
+            #VARIABLE {ConsoleLog[BACKOFF_PATH]} {};
+            #VARIABLE {ConsoleLog[BACKOFF_UNTIL]} {0};
+            #MATH {ConsoleLog[ROTATIONS]} {$ConsoleLog[ROTATIONS] + 1};
+        } {
+            #LOCAL _bsec {60};
+            #IF {&{ConsoleLog[BACKOFF_SEC]} && "$ConsoleLog[BACKOFF_SEC]" == "{^[0-9]+$}" && $ConsoleLog[BACKOFF_SEC] > 0} {
+                #LOCAL _bsec {$ConsoleLog[BACKOFF_SEC]};
+            };
+            #MATH {ConsoleLog[ERR_COUNT]} {$ConsoleLog[ERR_COUNT] + 1};
+            #VARIABLE {ConsoleLog[BACKOFF_PATH]} {$_path};
+            #MATH {ConsoleLog[BACKOFF_UNTIL]} {$_ts + $_bsec};
+            #RETURN;
+        };
+    };
+    #LINE LOGMODE PLAIN {#LINE LOG {$_path} {{"ts":$_ts,"level":"$_level","text":"$_cs"}}};
+    #MATH {ConsoleLog[BYTES]} {$ConsoleLog[BYTES] + $_line_bytes};
+    #MATH {ConsoleLog[LINES]} {$ConsoleLog[LINES] + 1};
+};
+
+#NOP {_print_hold: a tail is held. Idempotent: a tail extended by a later packet keeps the start of the hold.};
+#ALIAS {_print_hold} {
+    #IF {!$_PrintHold[HELD]} {
+        #VARIABLE {_PrintHold[HELD]} {1};
+        #FORMAT {_PrintHold[SINCE]} {%U};
+    };
+};
+
+#NOP {_print_release: end the hold and show the queue in call order. Idempotent. Each line is read by index, so its};
+#NOP {text is substituted once, as #SHOW {$msg} / #ECHO {$_PrintEcho} did.};
+#ALIAS {_print_release} {
+    #VARIABLE {_PrintHold[HELD]} {0};
+    #IF {&{_PrintHold[QUEUE][]}} {
+        #LOOP {1} {&{_PrintHold[QUEUE][]}} {_print_i} {
+            #IF {&{_PrintHold[ECHO][$_print_i]}} {
+                #ECHO {$_PrintHold[QUEUE][$_print_i]};
+            };
+            #ELSE {
+                #LINE IGNORE {#SHOW {$_PrintHold[QUEUE][$_print_i]}};
+            };
+        };
+        #UNVARIABLE {_print_i};
+    };
+    #VARIABLE {_PrintHold[QUEUE]} {};
+    #VARIABLE {_PrintHold[ECHO]} {};
+};
+
+#NOP {print_echo: show _PrintEcho with #ECHO (SEND OUTPUT's [CMD] line, pkg/event_bus/event_bus.tin), or queue it while a};
+#NOP {tail is held. Read from a variable, so it is substituted once, as #ECHO {$display_cmd} was. Not held: the same #ECHO,};
+#NOP {byte for byte. No stale check here: it reads the clock, which moves the logical clock on every send during a hold;};
+#NOP {the next server line or log call releases a stale hold.};
+#ALIAS {print_echo} {
+    #IF {$_PrintHold[HELD]} {
+        #LIST {_PrintHold[QUEUE]} {ADD} {{$_PrintEcho}};
+        #LOCAL i {&{_PrintHold[QUEUE][]}};
+        #VARIABLE {_PrintHold[ECHO][$i]} {1};
+    };
+    #ELSE {
+        #ECHO {$_PrintEcho};
+    };
+};
+
+#NOP {print_replay {text}: run the actions on text as on a server line of its own, without showing it (the prompt action};
+#NOP {replays an answer glued to a prompt, pkg/event_bus/event_bus_server.tin, task 12-05-cmd-response-ledger E3). Pass an};
+#NOP {action argument as is (%3): it is secured (SUB_SEC) and #SHOWME undoes exactly that; a < is escaped first, else <abc>};
+#NOP {would turn into a colour code (tests/command_ledger_glued.test.tin). #LINE GAG before #SHOWME hides the replayed line;};
+#NOP {log lines of its action are held meanwhile so they do not use up the gag (a raw #SHOW from the action still would:};
+#NOP {the line is then shown twice). No RECEIVED LINE and no capture row for the replay.};
+#ALIAS {print_replay} {
+    #LOCAL rest {%1};
+    #REPLACE {rest} {<} {\<};
+    #LOCAL held {$_PrintHold[HELD]};
+    _print_hold;
+    #LINE GAG;
+    #SHOWME {$rest};
+    #IF {!$held} {
+        _print_release;
+    };
+};
+
+#NOP {_print_stale: release a hold older than _PrintHold[MAX_US]. Only the log aliases call it, and their #LINE IGNORE};
+#NOP {#SHOW then flushes a tail tt++ may still hold with events off (no RECEIVED LINE): the command ledger's hold ends here.};
+#ALIAS {_print_stale} {
+    #LOCAL now {};
+    #FORMAT {now} {%U};
+    #IF {$now - $_PrintHold[SINCE] > $_PrintHold[MAX_US]} {
+        _print_release;
+        #IF {&{Command[LEDGER][HELD]}} {
+            #VARIABLE {Command[LEDGER][HELD]} {0};
+        };
+    };
+};
+
+#NOP {hook-leaf Events[SESSION][DISCONNECTED] Hooks[SESSION][DISCONNECTED][print] 5 first -- cleanup_session drops a held tail unprocessed: show the queued log lines before the other leaves log};
+#EVENT {VARIABLE UPDATED Hooks[SESSION][DISCONNECTED][print]} {
+    _print_release;
+};
+
+#ALIAS Info {
+    #LOCAL msg {@OutputPrefix{} <cfa>[Info] %1};
+    #IF {$_PrintHold[HELD]} {
+        _print_stale;
+    };
+    #IF {$_PrintHold[HELD]} {
+        #LIST {_PrintHold[QUEUE]} {ADD} {{$msg}};
+    };
+    #ELSE {
+        #LINE IGNORE {#SHOW {$msg}};
+    };
+    #IF {&{Config[CONSOLE_LOG_DIR]} && "$Config[CONSOLE_LOG_DIR]" !== ""} {
+        #LOCAL _clog_raw {%1};
+        _print_console_log {INFO} {_clog_raw};
+    };
+};
+
+#ALIAS Warn {
+    #LOCAL msg {@OutputPrefix{} <fca>[Warn] %1};
+    #IF {$_PrintHold[HELD]} {
+        _print_stale;
+    };
+    #IF {$_PrintHold[HELD]} {
+        #LIST {_PrintHold[QUEUE]} {ADD} {{$msg}};
+    };
+    #ELSE {
+        #LINE IGNORE {#SHOW {$msg}};
+    };
+    #IF {"$Ui[ON]" == "1"} {
+        #LIST {Ui[ALERTS]} {INSERT} {1} {$msg};
+        #IF {&{Ui[ALERTS][]} > $UiConf[ALERT_CAP]} {
+            #LIST {Ui[ALERTS]} {DELETE} {-1};
+        };
+        #MATH {Ui[ALERT_N]} {$Ui[ALERT_N] + 1};
+    };
+    #IF {&{Config[CONSOLE_LOG_DIR]} && "$Config[CONSOLE_LOG_DIR]" !== ""} {
+        #LOCAL _clog_raw {%1};
+        _print_console_log {WARN} {_clog_raw};
+    };
+};
+
+#ALIAS Error {
+    #LOCAL msg {@OutputPrefix{} <faa>[Error] %1};
+    #IF {$_PrintHold[HELD]} {
+        _print_stale;
+    };
+    #IF {$_PrintHold[HELD]} {
+        #LIST {_PrintHold[QUEUE]} {ADD} {{$msg}};
+    };
+    #ELSE {
+        #LINE IGNORE {#SHOW {$msg}};
+    };
+    #IF {"$Ui[ON]" == "1"} {
+        #LIST {Ui[ALERTS]} {INSERT} {1} {$msg};
+        #IF {&{Ui[ALERTS][]} > $UiConf[ALERT_CAP]} {
+            #LIST {Ui[ALERTS]} {DELETE} {-1};
+        };
+        #MATH {Ui[ALERT_N]} {$Ui[ALERT_N] + 1};
+    };
+    #IF {&{Config[CONSOLE_LOG_DIR]} && "$Config[CONSOLE_LOG_DIR]" !== ""} {
+        #LOCAL _clog_raw {%1};
+        _print_console_log {ERROR} {_clog_raw};
+    };
+};
+
+#ALIAS Debug {
+    #LOCAL msg {@OutputPrefix{} <acf>[Debug] %1};
+    #IF {$_PrintHold[HELD]} {
+        _print_stale;
+    };
+    #IF {$_PrintHold[HELD]} {
+        #LIST {_PrintHold[QUEUE]} {ADD} {{$msg}};
+    };
+    #ELSE {
+        #LINE IGNORE {#SHOW {$msg}};
+    };
+};
+
+#ALIAS System {
+    #LOCAL msg {@OutputPrefix{} <ded>[System] %1};
+    #IF {$_PrintHold[HELD]} {
+        _print_stale;
+    };
+    #IF {$_PrintHold[HELD]} {
+        #LIST {_PrintHold[QUEUE]} {ADD} {{$msg}};
+    };
+    #ELSE {
+        #LINE IGNORE {#SHOW {$msg}};
+    };
+    #IF {&{Config[CONSOLE_LOG_DIR]} && "$Config[CONSOLE_LOG_DIR]" !== ""} {
+        #LOCAL _clog_raw {%1};
+        _print_console_log {SYSTEM} {_clog_raw};
+    };
+};
+
+#NOP {PACKET PATCH fires when tt++ starts holding a tail (src/net.c readmud); only this module handles it.};
+#NOP {Line[PATCH_US]: the micro-epoch of the last hold start, for the room-title cut recorder (pkg/pkg_capture.tin Line[]).};
+#NOP {The command ledger's hold (_cmd_ledger_hold, pkg/pkg_command_engine.tin) only while it is on.};
+#EVENT {PACKET PATCH} {
+    #FORMAT {Line[PATCH_US]} {%U};
+    _print_hold;
+    #IF {"$Command[LEDGER][ON]" == "1"} {
+        _cmd_ledger_hold;
+    };
+};

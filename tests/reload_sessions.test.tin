@@ -1,0 +1,64 @@
+#NOP {Hot reload across sessions (task 12-10-hot-reload-engine; parent design.md §7, probe P5): reload typed in s1 runs};
+#NOP {reload_local in gts first, then in s1, never in the #PORT listener; a session created after it copies gts and};
+#NOP {has the new code.};
+
+#CLASS {test_kit} {READ} {./tests/lib/kit.tin};
+#NOP {Working copies live under RlsDir (a variable: R005 checks only literal paths, and these exist only at run time).};
+#VARIABLE {RlsDir} {./.state/test/reload_sessions};
+TestBegin {RELOAD_SESSIONS};
+TestStubLog record;
+#VARIABLE {Config[RELOAD_ENABLED]} {1};
+#VARIABLE {Reload[TEST_NO_EXIT]} {1};
+#SYSTEM {mkdir -p ./.state/test/reload_sessions};
+#NOP {Journal and session-end stubs, defined in gts before the sessions exist (each copies them); both note into gts.};
+#VARIABLE {EventLog[DIR]} {./.state/test/reload_sessions/};
+#VARIABLE {RlsJ} {};
+#NOP {The stubs name %1: a body without %N gets its arguments appended.};
+#ALIAS {EventLog} {#NOP {%1};#gts #LIST {RlsJ} {ADD} {{$outcome@$session}}};
+#VARIABLE {SessionEnd[ATTEMPTS]} {0};
+#VARIABLE {RlsEnd} {};
+#ALIAS {session_end_request} {
+    #INFO {SESSION} {SAVE};
+    #gts #LIST {RlsEnd} {ADD} {{$info[SESSION][NAME]:%1:%2}};
+};
+#SYSTEM {cp ./tests/fixtures/reload_engine/ses_v1.tin ./.state/test/reload_sessions/mod.tin};
+class_read {rls_mod} {$RlsDir/mod.tin};
+#NOP {rls_note NAME: in the session it runs in, rls_ver and the reload marker (0 when none), noted in gts.};
+#ALIAS {rls_note} {
+    rls_ver;
+    #LOCAL {rls_done} {0};
+    #IF {&{Events[RELOAD][DONE]}} {#LOCAL {rls_done} {$Events[RELOAD][DONE]}};
+    #gts #VARIABLE {RlsSeen[%1]} {$RlsVer/$rls_done};
+};
+#SCRIPT {rls_port} {python3 -I -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])'};
+#DELAY {0.2} {
+    #gts #PORT {INITIALIZE} {rlsrv} {$rls_port[1]};
+    #gts #SESSION {s1} {127.0.0.1} {$rls_port[1]};
+    #gts #DELAY {rls_a} {rls_a} {0.5};
+};
+#ALIAS {rls_a} {
+    #s1 {rls_note s1_before};
+    #SYSTEM {cp ./tests/fixtures/reload_engine/ses_v2.tin ./.state/test/reload_sessions/mod.tin};
+    #s1 {reload};
+    #s1 {rls_note s1_after};
+    #gts rls_note gts_after;
+    #rlsrv {rls_note port};
+    #gts #SESSION {s2} {127.0.0.1} {$rls_port[1]};
+    #gts #DELAY {rls_b} {rls_b} {0.5};
+};
+#ALIAS {rls_b} {
+    #s2 {rls_note s2_new};
+    #NOP {Back to gts as the active session, so its #SHOWME (the PASS / FAIL lines) reaches the output.};
+    #gts;
+    #NOP {A version exit marks a requested end in every game session, never in gts or the #PORT listener.};
+    _reload_exit {version} {t};
+    #LIST {RlsEnd} {SORT};
+    Expect {$RlsEnd[1]|$RlsEnd[2]|&{RlsEnd[]}} {s1:reload_exit:version|s2:reload_exit:version|2} {S6 a version exit marks the end in each game session};
+    Expect {$RlsJ[1]|$RlsJ[2]|$RlsJ[3]|$RlsJ[4]} {done@gts|done@s1|end@s1|exit@gts} {S5 journal rows: each session's done, then end, from the typed session};
+    Expect {$RlsSeen[s1_before]} {v1/0} {S1 s1 runs the old code before the reload};
+    Expect {$RlsSeen[gts_after]/$RlsSeen[s1_after]} {v2/gts/v2/s1} {S2 reload in s1 reloads gts and s1};
+    Expect {$RlsSeen[port]} {v1/0} {S3 the #PORT listener is not reloaded};
+    Expect {$RlsSeen[s2_new]} {v2/gts} {S4 a session created after the reload copies gts: the new code};
+    TestEnd;
+    #END {\};
+};

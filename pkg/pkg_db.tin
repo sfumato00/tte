@@ -1,0 +1,410 @@
+#NOP Database interface for game.db (static) and state.db (ephemeral shared state);
+#NOP Domain helpers on top of these wrappers live with their owners (the overlay READs them as class db).;
+#NOP game.db  -- built from db/migrations/ + db/seed.sql via scripts/db_init.sh;
+#NOP state.db -- ephemeral shared state under the configured state root,;
+#NOP             dropped and recreated each run by db_init.sh. See state.conf.example.;
+#NOP;
+#NOP CALLING CONVENTION -- see docs/plan-db-hardening.md;
+#NOP   SQL is passed as ONE BRACE-WRAPPED argument:  @StateExec{{$sql}};
+#NOP   tt++ splits function args on a semicolon at brace depth 0, and substitutes;
+#NOP   before splitting, so the extra brace layer is what protects embedded ones.;
+#NOP   Callers NEVER write BEGIN / COMMIT / PRAGMA -- use the *ExecTxn variants (StateQueryTxn to read back).;
+#NOP   Exec/ExecTxn return 1 on success, 0 on failure (and log via Error).;
+#NOP   Query returns the raw #SCRIPT list. Zero rows is NOT an error.;
+
+#IF {&{Config[GAME_DB]} && "$Config[GAME_DB]" !== ""} {
+    #VARIABLE DB[GAME_PATH] {$Config[GAME_DB]};
+} {
+    #VARIABLE DB[GAME_PATH] {./db/game.db};
+};
+#IF {&{Config[GAME_DB_READONLY]} == 0} {
+    #VARIABLE {Config[GAME_DB_READONLY]} {0};
+};
+#VARIABLE DB[TIMEOUT_MS] {5000};
+
+#NOP monitor.db is the durable CN-change record. It sits in ./db/ like game.db,;
+#NOP but unlike game.db it is never rebuilt: scripts/monitor_db_init.sh creates;
+#NOP it once and only ever adds missing tables. See db/monitor_schema.sql.;
+#IF {&{Config[MONITOR_DB]} && "$Config[MONITOR_DB]" !== ""} {
+    #VARIABLE DB[MONITOR_PATH] {$Config[MONITOR_DB]};
+} {
+    #VARIABLE DB[MONITOR_PATH] {./db/monitor.db};
+};
+
+#NOP state.db lives under the single deployment-specific state root that;
+#NOP core/core.tin derives from ./state.conf. The fallback only applies when;
+#NOP pkg_db.tin is loaded outside the normal core boot order.;
+#IF {"$Config[STATE_DB]" != ""} {
+    #VARIABLE DB[STATE_PATH] {$Config[STATE_DB]};
+} {
+    #VARIABLE DB[STATE_PATH] {./.state/state.db};
+};
+
+#NOP Diagnostics from the most recent _DbRun. Globals by design (#SCRIPT is;
+#NOP synchronous, so there is no re-entrancy window).;
+state_init {_DbOut} {};
+state_init {_DbRc}  {0};
+
+#NOP ── escaping ────────────────────────────────────────────────────────────────;
+
+#FUNCTION {SqlEscape} {
+    #NOP Make a value safe to interpolate into a SQL string literal.;
+    #NOP 1. doubles ' for SQL;
+    #NOP 2. strips braces -- brace-wrapped argument passing only survives BALANCED;
+    #NOP    braces, and MUD-sourced text is unvalidated, so a stray brace would;
+    #NOP    truncate the statement. Braces are #REPLACE pattern metacharacters, so;
+    #NOP    they are matched by hex escape with ONE backslash: \x7B = {, \x7D = }.;
+    #NOP    A doubled backslash matches nothing (measured, tests/sql_escape.test.tin).;
+    #NOP    Stripping is loud, not silent.;
+    #NOP Usage: @SqlEscape{<name>-guard's man};
+    #LOCAL s {%1};
+    #LOCAL n0 {};
+    #LOCAL n1 {};
+    #FORMAT n0 {%L} {$s};
+    #REPLACE s {\x7B} {};
+    #REPLACE s {\x7D} {};
+    #FORMAT n1 {%L} {$s};
+    #NOP {Compare lengths: an #IF string compare does not survive the braces themselves.};
+    #IF {$n0 != $n1} {
+        Warn {[db] SqlEscape stripped brace(s) from value: $s};
+    };
+    #REPLACE s {'} {''};
+    #RETURN {$s};
+};
+
+#FUNCTION {_DbShellQuote} {
+    #NOP Wrap text as a single-quoted shell word. Backslash-free: a literal ';
+    #NOP becomes '"'"' (close, quoted-quote, reopen). Single quotes stop the shell;
+    #NOP evaluating backticks, $(...) and $VARS in MUD-sourced text.;
+    #LOCAL s {%1};
+    #REPLACE s {'} {'"'"'};
+    #RETURN {'$s'};
+};
+
+#NOP ── core runner ─────────────────────────────────────────────────────────────;
+
+#FUNCTION {_DbRun} {
+    #NOP Args (brace-wrapped, semicolon-separated): db_path, sql, separator 1 or 0.;
+    #NOP Sets _DbRc (sqlite3 exit code) and _DbOut (stdout+stderr, rc line removed).;
+    #NOP Returns _DbOut. -bail makes a mid-transaction failure abort instead of;
+    #NOP reaching COMMIT. .timeout is a dot-command, so unlike PRAGMA busy_timeout;
+    #NOP it prints nothing and needs no tail -n +2 hack.;
+    #LOCAL db  {%1};
+    #LOCAL sql {%2};
+    #LOCAL sep {%3};
+    #LOCAL dbq {@_DbShellQuote{{$db}}};
+    #LOCAL q   {@_DbShellQuote{{$sql}}};
+    #LOCAL t   {$DB[TIMEOUT_MS]};
+
+    #VARIABLE _DbOut {};
+    #VARIABLE _DbRc  {0};
+
+    #NOP Do NOT double & or $ here. tt++ passes #SCRIPT bodies through verbatim,;
+    #NOP so 2>&&1 and $$? reach the shell literally and are a syntax error.;
+    #IF {"$sep" == "1"} {
+        #SCRIPT {_DbOut} {sqlite3 -bail -cmd '.timeout $t' -separator '|' $dbq $q 2>&1; echo __ttv3_rc__=$?};
+    } {
+        #SCRIPT {_DbOut} {sqlite3 -bail -cmd '.timeout $t' $dbq $q 2>&1; echo __ttv3_rc__=$?};
+    };
+
+    #NOP Last line is always the rc marker, so peel it off.;
+    #LOCAL n {0};
+    #LIST _DbOut SIZE n;
+    #IF {$n == 0} {
+        #NOP #SCRIPT produced nothing at all -- sqlite3 missing, or fork failed.;
+        #VARIABLE _DbRc {127};
+        Error {[db] no output from sqlite3 -- check it is installed and the #SCRIPT body is valid. db=$db};
+        #RETURN {};
+    };
+    #LOCAL rc {$_DbOut[$n]};
+    #REPLACE rc {__ttv3_rc__=} {};
+    #LIST _DbOut DELETE $n 1;
+    #VARIABLE _DbRc {$rc};
+
+    #IF {"$rc" != "0"} {
+        Error {[db] sqlite3 rc=$rc db=$db :: $_DbOut};
+        Error {[db] failing sql: $sql};
+        #VARIABLE _DbOut {};
+        #RETURN {};
+    };
+
+    #RETURN {$_DbOut};
+};
+
+#FUNCTION {_DbExec} {
+    #NOP Args (brace-wrapped): db_path, sql. Returns 1 on success, 0 on failure.;
+    #LOCAL db  {%1};
+    #LOCAL sql {%2};
+    #LOCAL _   {@_DbRun{{$db};{$sql};{0}}};
+    #IF {"$_DbRc" == "0"} {
+        #RETURN {1};
+    };
+    #RETURN {0};
+};
+
+#FUNCTION {_DbExecTxn} {
+    #NOP Args (brace-wrapped): db_path, stmts. stmts is a semicolon-terminated;
+    #NOP statement list with NO BEGIN/COMMIT. BEGIN IMMEDIATE (not deferred);
+    #NOP avoids the read to write;
+    #NOP upgrade that returns SQLITE_BUSY without honouring the busy timeout.;
+    #LOCAL db    {%1};
+    #LOCAL stmts {%2};
+    #RETURN {@_DbExec{{$db};{BEGIN IMMEDIATE;$stmts COMMIT;}}};
+};
+
+#FUNCTION {_DbQueryTxn} {
+    #NOP Args (brace-wrapped): db_path, stmts. As _DbExecTxn, but returns the rows;
+    #NOP of the SELECTs in stmts (empty and _DbRc non-zero on failure, nothing committed).;
+    #LOCAL db    {%1};
+    #LOCAL stmts {%2};
+    #RETURN {@_DbRun{{$db};{BEGIN IMMEDIATE;$stmts COMMIT;};{1}}};
+};
+
+#NOP ── game.db ─────────────────────────────────────────────────────────────────;
+#NOP Read/write: the players table is updated at runtime, so game.db is no longer;
+#NOP single-writer and needs the same timeout/transaction handling as state.db.;
+
+#FUNCTION {GameQuery} {
+    #NOP Execute a SELECT against game.db. Returns pipe-delimited rows (a list).;
+    #NOP Usage: @GameQuery{{SELECT cn FROM npcs WHERE alias='guard'}};
+    #RETURN {@_DbRun{{$DB[GAME_PATH]};{%1};{1}}};
+};
+
+#FUNCTION {DbQuery} {
+    #NOP Backwards-compatible synonym for GameQuery (used by pkg_db_loaders.tin).;
+    #RETURN {@_DbRun{{$DB[GAME_PATH]};{%1};{1}}};
+};
+
+#FUNCTION {GameExec} {
+    #NOP One write statement against game.db, no trailing semicolon. Returns 1 or 0.;
+    #NOP Usage: @GameExec{{UPDATE npcs SET cn='<name>' WHERE alias='guard'}};
+    #IF {&{Config[GAME_DB_READONLY]} && "$Config[GAME_DB_READONLY]" == "1"} {
+        #VARIABLE _DbOut {};
+        #VARIABLE _DbRc  {1};
+        Warn {[db] GameExec blocked (Config[GAME_DB_READONLY]=1): db=$DB[GAME_PATH]};
+        #RETURN {0};
+    };
+    #RETURN {@_DbExec{{$DB[GAME_PATH]};{%1}}};
+};
+
+#FUNCTION {GameExecTxn} {
+    #NOP A semicolon-terminated statement list against game.db, no BEGIN/COMMIT.;
+    #IF {&{Config[GAME_DB_READONLY]} && "$Config[GAME_DB_READONLY]" == "1"} {
+        #VARIABLE _DbOut {};
+        #VARIABLE _DbRc  {1};
+        Warn {[db] GameExecTxn blocked (Config[GAME_DB_READONLY]=1): db=$DB[GAME_PATH]};
+        #RETURN {0};
+    };
+    #RETURN {@_DbExecTxn{{$DB[GAME_PATH]};{%1}}};
+};
+
+#NOP {GameQueryTxn {{stmts}}: StateQueryTxn against game.db (writes and reads in one BEGIN IMMEDIATE transaction).};
+#FUNCTION {GameQueryTxn} {
+    #IF {&{Config[GAME_DB_READONLY]} && "$Config[GAME_DB_READONLY]" == "1"} {
+        #VARIABLE _DbOut {};
+        #VARIABLE _DbRc  {1};
+        Warn {[db] GameQueryTxn blocked (Config[GAME_DB_READONLY]=1): db=$DB[GAME_PATH]};
+        #RETURN {};
+    };
+    #RETURN {@_DbQueryTxn{{$DB[GAME_PATH]};{%1}}};
+};
+
+#NOP ── state.db ────────────────────────────────────────────────────────────────;
+
+#FUNCTION {StateQuery} {
+    #NOP Execute a SELECT against state.db. Returns pipe-delimited rows (a list).;
+    #NOP Usage: @StateQuery{{SELECT count FROM room_npc WHERE room_id='<room> south'}};
+    #RETURN {@_DbRun{{$DB[STATE_PATH]};{%1};{1}}};
+};
+
+#FUNCTION {StateExec} {
+    #NOP One write statement against state.db, no trailing semicolon. Returns 1 or 0.;
+    #NOP Usage: @StateExec{{INSERT OR REPLACE INTO room_npc VALUES('a','b',1)}};
+    #RETURN {@_DbExec{{$DB[STATE_PATH]};{%1}}};
+};
+
+#FUNCTION {StateExecTxn} {
+    #NOP A semicolon-terminated statement list against state.db, no BEGIN/COMMIT.;
+    #NOP Usage: see _room_state_store in pkg_room.tin for the canonical example.;
+    #RETURN {@_DbExecTxn{{$DB[STATE_PATH]};{%1}}};
+};
+
+#NOP {StateQueryTxn {{stmts}}: writes and reads against state.db in ONE fork and one BEGIN IMMEDIATE};
+#NOP {transaction. stmts is a semicolon-terminated list, no BEGIN/COMMIT, as for StateExecTxn. Returns the};
+#NOP {rows of its SELECTs (pipe-separated, a list). Failure: empty, _DbRc non-zero and nothing committed};
+#NOP {(-bail stops before COMMIT, the closed connection rolls back). For a write and its read back, e.g.};
+#NOP {UPDATE ...; SELECT changes();  (changes() needs sqlite >= 3.16; RETURNING is still not used).};
+#FUNCTION {StateQueryTxn} {
+    #RETURN {@_DbQueryTxn{{$DB[STATE_PATH]};{%1}}};
+};
+
+#NOP {StateEnsureColumn {table;column;decl}: 1 when state.db table has column (now or after an ALTER TABLE};
+#NOP {ADD COLUMN), 0 on failure. A running host gets a new column without re-running db_init.sh. table and};
+#NOP {column are code constants ([a-z_]+); decl is the column declaration. pragma_table_info is the read-only};
+#NOP {table-valued form of PRAGMA table_info, so callers still never write PRAGMA. A lost ALTER race (another};
+#NOP {process added it first: one Error from _DbRun) is settled by the second read.};
+#FUNCTION {StateEnsureColumn} {
+    #LOCAL tbl {%1};
+    #LOCAL col {%2};
+    #LOCAL decl {%3};
+    #IF {"$tbl" != "{^[a-z_]+$}" || "$col" != "{^[a-z_]+$}"} {
+        Error {[db] StateEnsureColumn 表名或列名无效：$tbl.$col};
+        #RETURN {0};
+    };
+    #LOCAL _r {@StateQuery{{SELECT COUNT(*) FROM pragma_table_info('$tbl') WHERE name='$col'}}};
+    #IF {"$_r[1]" == "1"} {
+        #RETURN {1};
+    };
+    #IF {"$_r[1]" != "0"} {
+        #RETURN {0};
+    };
+    #LOCAL ok {@StateExec{{ALTER TABLE $tbl ADD COLUMN $col $decl}}};
+    #IF {$ok} {
+        #RETURN {1};
+    };
+    #LOCAL _r {@StateQuery{{SELECT COUNT(*) FROM pragma_table_info('$tbl') WHERE name='$col'}}};
+    #IF {"$_r[1]" == "1"} {
+        #RETURN {1};
+    };
+    #RETURN {0};
+};
+
+#NOP ── monitor.db ──────────────────────────────────────────────────────────────;
+
+#FUNCTION {MonitorQuery} {
+    #NOP Execute a SELECT against monitor.db. Returns pipe-delimited rows (a list).;
+    #RETURN {@_DbRun{{$DB[MONITOR_PATH]};{%1};{1}}};
+};
+
+#FUNCTION {MonitorExec} {
+    #NOP One write statement against monitor.db, no trailing semicolon. 1 or 0.;
+    #RETURN {@_DbExec{{$DB[MONITOR_PATH]};{%1}}};
+};
+
+#FUNCTION {MonitorExecTxn} {
+    #NOP A statement list against monitor.db in one BEGIN IMMEDIATE transaction.;
+    #RETURN {@_DbExecTxn{{$DB[MONITOR_PATH]};{%1}}};
+};
+
+#NOP ── state.db lease (generic: one row per resource) ─────────────────────────;
+#NOP {A live lease (until_epoch > now) belongs to holder; token tells one acquisition from the next. Every};
+#NOP {epoch is @Epoch{} put into the SQL, never sqlite time, so test and e2e clocks hold. Each call that writes};
+#NOP {and reads back is one StateQueryTxn (one fork): a won lease and its read back commit together.};
+#NOP {Resource names belong to the modules that hold them (.trellis/spec/backend/database-guidelines.md).};
+
+#NOP {Running hosts get the table without re-running db_init.sh.};
+#VARIABLE {_lease_schema_ok} {@StateExec{{CREATE TABLE IF NOT EXISTS lease (resource TEXT PRIMARY KEY, holder TEXT NOT NULL DEFAULT '', token TEXT NOT NULL DEFAULT '', until_epoch INTEGER NOT NULL DEFAULT 0, updated_epoch INTEGER NOT NULL DEFAULT 0)}}};
+#IF {"$_lease_schema_ok" != "1"} {
+    Warn {[db] lease 表检查失败，租约不可用，持租约的模块不会派单。};
+};
+#UNVARIABLE {_lease_schema_ok};
+#IF {&{DB[LEASE_SEQ]} == 0} {
+    state_init {DB[LEASE_SEQ]} {0};
+};
+#NOP {Optional external lease driver alias name (set by an adapter when delegating lease ops; empty = local SQLite).};
+#IF {&{DB[LEASE_DRIVER]} == 0} {
+    #VARIABLE {DB[LEASE_DRIVER]} {};
+};
+state_init {DB[LEASE_OUT]} {};
+
+#NOP {DbLeaseAcquire {resource;holder;ttl}: take resource for ttl seconds only while nobody holds it (the same};
+#NOP {holder again does not win either). Returns the new token on a win, else empty. ttl 0 never wins.};
+#FUNCTION {DbLeaseAcquire} {
+    #IF {&{DB[LEASE_DRIVER]} && "$DB[LEASE_DRIVER]" !== ""} {
+        #VARIABLE {DB[LEASE_OUT]} {__FALLBACK__};
+        $DB[LEASE_DRIVER] {lease} {acquire} {%1} {%2} {%3};
+        #IF {"$DB[LEASE_OUT]" !== "__FALLBACK__"} {
+            #RETURN {$DB[LEASE_OUT]};
+        };
+    };
+    #LOCAL now {@Epoch{}};
+    #MATH {DB[LEASE_SEQ]} {$DB[LEASE_SEQ] + 1};
+    #LOCAL res_sql {@SqlEscape{%1}};
+    #LOCAL holder_sql {@SqlEscape{%2}};
+    #LOCAL tok {%2-lease-$now-$DB[LEASE_SEQ]};
+    #LOCAL tok_sql {@SqlEscape{$tok}};
+    #LOCAL until {};
+    #MATH {until} {$now + %3};
+    #LOCAL _r {@StateQueryTxn{{INSERT OR IGNORE INTO lease (resource) VALUES ('$res_sql');UPDATE lease SET holder='$holder_sql', token='$tok_sql', until_epoch=$until, updated_epoch=$now WHERE resource='$res_sql' AND until_epoch <= $now;SELECT COUNT(*) FROM lease WHERE resource='$res_sql' AND token='$tok_sql' AND until_epoch > $now;}}};
+    #IF {"$_r[1]" == "1"} {
+        #RETURN {$tok};
+    };
+    #RETURN {};
+};
+
+#NOP {DbLeaseHold {resource;holder;ttl}: take resource when free, or renew it when holder already has it (its};
+#NOP {token stays). Returns holder's token while the lease is live, else empty (another holder, or failure).};
+#FUNCTION {DbLeaseHold} {
+    #IF {&{DB[LEASE_DRIVER]} && "$DB[LEASE_DRIVER]" !== ""} {
+        #VARIABLE {DB[LEASE_OUT]} {__FALLBACK__};
+        $DB[LEASE_DRIVER] {lease} {hold} {%1} {%2} {%3};
+        #IF {"$DB[LEASE_OUT]" !== "__FALLBACK__"} {
+            #RETURN {$DB[LEASE_OUT]};
+        };
+    };
+    #LOCAL now {@Epoch{}};
+    #MATH {DB[LEASE_SEQ]} {$DB[LEASE_SEQ] + 1};
+    #LOCAL res_sql {@SqlEscape{%1}};
+    #LOCAL holder_sql {@SqlEscape{%2}};
+    #LOCAL tok_sql {@SqlEscape{%2-lease-$now-$DB[LEASE_SEQ]}};
+    #LOCAL until {};
+    #MATH {until} {$now + %3};
+    #LOCAL _r {@StateQueryTxn{{INSERT OR IGNORE INTO lease (resource) VALUES ('$res_sql');UPDATE lease SET token=CASE WHEN holder='$holder_sql' AND until_epoch > $now THEN token ELSE '$tok_sql' END, holder='$holder_sql', until_epoch=$until, updated_epoch=$now WHERE resource='$res_sql' AND (until_epoch <= $now OR holder='$holder_sql');SELECT token FROM lease WHERE resource='$res_sql' AND holder='$holder_sql' AND until_epoch > $now;}}};
+    #RETURN {$_r[1]};
+};
+
+#NOP {DbLeaseRelease {resource;holder;token}: free resource only while that token (when given) or else that};
+#NOP {holder still has it. 1 = the statement ran (whether or not it freed anything), 0 = DB failure.};
+#FUNCTION {DbLeaseRelease} {
+    #IF {&{DB[LEASE_DRIVER]} && "$DB[LEASE_DRIVER]" !== ""} {
+        #VARIABLE {DB[LEASE_OUT]} {__FALLBACK__};
+        $DB[LEASE_DRIVER] {lease} {release} {%1} {%2} {%3};
+        #IF {"$DB[LEASE_OUT]" !== "__FALLBACK__"} {
+            #RETURN {$DB[LEASE_OUT]};
+        };
+    };
+    #LOCAL now {@Epoch{}};
+    #LOCAL res_sql {@SqlEscape{%1}};
+    #IF {"%3" != ""} {
+        #LOCAL tok_sql {@SqlEscape{%3}};
+        #RETURN {@StateExec{{UPDATE lease SET until_epoch=0, updated_epoch=$now WHERE resource='$res_sql' AND token='$tok_sql'}}};
+    };
+    #IF {"%2" == ""} {
+        Error {[db] DbLeaseRelease 需要 holder 或 token：%1};
+        #RETURN {0};
+    };
+    #LOCAL holder_sql {@SqlEscape{%2}};
+    #RETURN {@StateExec{{UPDATE lease SET until_epoch=0, updated_epoch=$now WHERE resource='$res_sql' AND holder='$holder_sql'}}};
+};
+
+#NOP {DbLeaseBreak {resource}: free resource whoever holds it. 1 or 0.};
+#FUNCTION {DbLeaseBreak} {
+    #IF {&{DB[LEASE_DRIVER]} && "$DB[LEASE_DRIVER]" !== ""} {
+        #VARIABLE {DB[LEASE_OUT]} {__FALLBACK__};
+        $DB[LEASE_DRIVER] {lease} {break} {%1};
+        #IF {"$DB[LEASE_OUT]" !== "__FALLBACK__"} {
+            #RETURN {$DB[LEASE_OUT]};
+        };
+    };
+    #LOCAL now {@Epoch{}};
+    #LOCAL res_sql {@SqlEscape{%1}};
+    #RETURN {@StateExec{{UPDATE lease SET until_epoch=0, updated_epoch=$now WHERE resource='$res_sql'}}};
+};
+
+#NOP {DbLeaseFree {resource}: 1 when no lease on resource is live, 0 when one is or the read failed (fail closed).};
+#FUNCTION {DbLeaseFree} {
+    #IF {&{DB[LEASE_DRIVER]} && "$DB[LEASE_DRIVER]" !== ""} {
+        #VARIABLE {DB[LEASE_OUT]} {__FALLBACK__};
+        $DB[LEASE_DRIVER] {lease} {free} {%1};
+        #IF {"$DB[LEASE_OUT]" !== "__FALLBACK__"} {
+            #RETURN {$DB[LEASE_OUT]};
+        };
+    };
+    #LOCAL now {@Epoch{}};
+    #LOCAL res_sql {@SqlEscape{%1}};
+    #LOCAL _r {@StateQuery{{SELECT COUNT(*) FROM lease WHERE resource='$res_sql' AND until_epoch > $now}}};
+    #IF {"$_r[1]" === "0"} {
+        #RETURN {1};
+    };
+    #RETURN {0};
+};

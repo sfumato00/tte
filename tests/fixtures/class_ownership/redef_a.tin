@@ -1,0 +1,5 @@
+#NOP {Fixture for tests/class_ownership.test.tin (vi): read into class co_red_a; redef_a.tin and redef_b.tin define};
+#NOP {the same #EVENT, #FUNCTION and #ALIAS, so the second READ redefines them while its own class is open.};
+#EVENT {VARIABLE UPDATED CoRedefPing} {#VARIABLE {CoRedefHit} {A}};
+#FUNCTION {CoRedefFn} {#RETURN A};
+#ALIAS {CoRedefAl} {#VARIABLE {CoRedefAlHit} {A}};

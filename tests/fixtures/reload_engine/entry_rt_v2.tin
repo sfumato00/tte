@@ -1,0 +1,2 @@
+#NOP {reload_entry fixture rle_late v2: loaded after boot (as loadm / a task module).};
+#ALIAS {rle_late} {#VARIABLE {RlePing} {late_v2}};

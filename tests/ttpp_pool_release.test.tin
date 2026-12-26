@@ -1,0 +1,50 @@
+#NOP {tt++ string pool release (task 10-20-ttpp-pool-free). Stock tt++ keeps every freed pool string};
+#NOP {forever, so one burst of garbage inside a dispose window raised RSS for the life of the bot.};
+#NOP {The patched build (third_party/tintin) frees FREE entries above TTV3_POOL_KEEP in memory_update};
+#NOP {and compacts the slot table. Asserts on tt++'s own #INFO MEMORY counters, not RSS (macOS rarely};
+#NOP {lowers RSS after small frees; RSS is judged on tc1). A stock binary has no RELEASED line: SKIP.};
+#NOP {TTE_POOL_KEEP=-1 e2e/tte unit (passed on as TTV3_POOL_KEEP) restores stock behaviour, and this};
+#NOP {test then fails (it bites).};
+
+#CLASS {test_kit} {READ} {./tests/lib/kit.tin};
+TestBegin {TTPP_POOL_RELEASE};
+
+#ALIAS {_tp_mem} {
+    #LINE CAPTURE {_tp_lines} {#INFO MEMORY};
+    #VARIABLE {%1} {{released}{-1}{freed_size}{-1}{alloc_len}{-1}{compacted}{-1}};
+    #LOOP 1 &_tp_lines[] {_tp_i} {
+        #REGEXP {$_tp_lines[$_tp_i]} {RELEASED: %d} {#VARIABLE {%1[released]} {&1}};
+        #REGEXP {$_tp_lines[$_tp_i]} {COMPACTED: %d} {#VARIABLE {%1[compacted]} {&1}};
+        #REGEXP {$_tp_lines[$_tp_i]} {FREED SIZE: %d} {#VARIABLE {%1[freed_size]} {&1}};
+        #REGEXP {$_tp_lines[$_tp_i]} {ALLOC  LEN: %d} {#VARIABLE {%1[alloc_len]} {&1}};
+    };
+};
+
+#NOP {The burst: 20000 #LOCAL calls inside this one #READ, so no memory_update runs in between and};
+#NOP {about 80000 short-lived strings are allocated at the same time (the room-scan pattern).};
+#ALIAS {_tp_one} {#LOCAL x {1}};
+#LOOP 1 20000 {_tp_n} {_tp_one};
+_tp_mem {_tp_burst};
+
+#ALIAS {_tp_check} {
+    _tp_mem {_tp_after};
+    #SHOWME {TTPP_POOL_RELEASE info: burst alloc_len=$_tp_burst[alloc_len] freed_size=$_tp_burst[freed_size]; after alloc_len=$_tp_after[alloc_len] freed_size=$_tp_after[freed_size] released=$_tp_after[released] compacted=$_tp_after[compacted]};
+    #IF {$_tp_after[released] == -1} {
+        #SHOWME {TTPP_POOL_RELEASE SKIP: tt++ without the pool-release patch};
+    };
+    #ELSE {
+        ExpectGreater {$_tp_after[released]} {60000} {pooled strings released after the burst};
+        ExpectGreater {$_tp_after[compacted]} {0} {slot table compacted};
+        #MATH {_tp_bound} {$_tp_burst[alloc_len] / 2};
+        ExpectGreater {$_tp_bound} {$_tp_after[alloc_len]} {slot table shrunk below half the burst};
+        ExpectGreater {262144} {$_tp_after[freed_size]} {pooled FREE bytes bounded by the kept set};
+    };
+    TestEnd;
+    #END {\};
+};
+
+#NOP {memory_update runs every 10 pulses (100 ms); a few of them dispose the burst and release it.};
+#NOP {Two steps: a #DELAY is timed from the pulse that started this #READ, so after a slow burst (an};
+#NOP {ASan build) a single delay would fire before the first memory_update. The second one is armed};
+#NOP {in a later pulse and gives the dispose windows a full second.};
+#DELAY {_tp_wait} {#DELAY {_tp_wait2} {_tp_check} {1}} {0.1};

@@ -1,0 +1,7 @@
+#NOP Linter fixture -- NOT loadable game code. lint.pl judges this file as pkg/pkg_vitals_ledger.tin
+#NOP (scope_path). Expected output: selftest/expected.txt.
+
+#NOP ---- R020: must NOT fire in the ledger itself ----
+#ALIAS {vitals_spend} {
+    #MATH {Vitals[%1]} {$Vitals[%1] - (%2)};
+};

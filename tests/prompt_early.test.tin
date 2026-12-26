@@ -1,0 +1,183 @@
+#NOP {pkg/pkg_prompt_early.tin (task 12-13-smart-prompt-adoption, design.md "Guard"): the #PROMPT is defined iff the};
+#NOP {binary carries TTV3-PATCH prompt-whole-line N >= 2, the switch is on for this bot and GamePort[PROMPT_RAW] is set.};
+#NOP {The probe reads fixture files instead of the running binary (_prompt_early_probe <path>); the load-time probe of};
+#NOP {the real binary is only checked for consistency (a TTE_TTPP stock run must give CAP 0, the vendored build 1).};
+
+#CLASS {test_kit} {READ} {./tests/lib/kit.tin};
+TestBegin {PROMPT_EARLY};
+TestStubLog record;
+
+#VARIABLE {T[dir]} {./.state/test/prompt_early};
+#SYSTEM {rm -rf ./.state/test/prompt_early; mkdir -p ./.state/test/prompt_early};
+#SYSTEM {printf 'junk TTV3-PATCH prompt-whole-line 2 junk' > ./.state/test/prompt_early/v2};
+#SYSTEM {printf 'junk TTV3-PATCH prompt-whole-line 12 junk' > ./.state/test/prompt_early/v12};
+#SYSTEM {printf 'junk TTV3-PATCH prompt-whole-line 1 junk' > ./.state/test/prompt_early/v1};
+#SYSTEM {printf 'junk TTV3-PATCH detect-prompt-copy 1 TTV3-PATCH eof-replay 1 junk' > ./.state/test/prompt_early/stock};
+
+#VARIABLE {GamePort[PROMPT_RAW]} {~^{(?:\e\[[0-9;]*m)*}> $};
+#VARIABLE {T[port]} {$GamePort[PROMPT_RAW]};
+#VARIABLE {Config[PROMPT_EARLY]} {0};
+#VARIABLE {SessionEnd[TMUX]} {};
+
+class_read {prompt_early} {./pkg/pkg_prompt_early.tin};
+
+#NOP {_tpe_prompts: T[n] = number of #PROMPTs, T[arg1] / T[arg3] / T[class] of the first.};
+#ALIAS {_tpe_prompts} {
+    #INFO {PROMPTS} {SAVE};
+    #VARIABLE {T[n]} {&info[PROMPTS][]};
+    #VARIABLE {T[arg1]} {};
+    #VARIABLE {T[arg3]} {};
+    #VARIABLE {T[class]} {};
+    #IF {$T[n] > 0} {
+        #VARIABLE {T[arg1]} {$info[PROMPTS][1][arg1]};
+        #VARIABLE {T[arg3]} {$info[PROMPTS][1][arg3]};
+        #VARIABLE {T[class]} {$info[PROMPTS][1][class]};
+    };
+    #UNVARIABLE {info};
+};
+
+#SHOWME {PROMPT_EARLY info: load probe of the running tt++: CAP $PromptEarly[CAP], MARK <$PromptEarly[MARK]>};
+#NOP {Load: the real binary's probe is consistent (CAP 1 only with a parsed marker N >= 2); the switch is off, so no #PROMPT.};
+#IF {"$PromptEarly[CAP]" === "1"} {
+    #REGEXP {$PromptEarly[MARK]} {^TTV3-PATCH prompt-whole-line {[0-9]+}$} {#VARIABLE {T[lm]} {&1}} {#VARIABLE {T[lm]} {0}};
+    ExpectGreater {$T[lm]} {1} {load: CAP 1 comes with a marker N >= 2 (MARK <$PromptEarly[MARK]>)};
+};
+#ELSE {
+    Expect {$PromptEarly[CAP]} {0} {load: CAP is 1 or 0};
+};
+_tpe_prompts;
+Expect {$T[n]} {0} {load with Config 0: no #PROMPT};
+Expect {<$PromptEarly[PAT]>} {<>} {load with Config 0: PAT empty};
+#NOP {The real binary with the switch on: one #PROMPT on the vendored build (0005 v2), none on a stock or older one.};
+#VARIABLE {Config[PROMPT_EARLY]} {1};
+_prompt_early_apply;
+_tpe_prompts;
+Expect {$T[n]} {$PromptEarly[CAP]} {running tt++, Config 1: #PROMPTs = CAP (stock / no 0005: 0)};
+#VARIABLE {Config[PROMPT_EARLY]} {0};
+_prompt_early_apply;
+
+#NOP {Probe on fixtures.};
+_prompt_early_probe {$T[dir]/v2};
+Expect {$PromptEarly[CAP]} {1} {prompt-whole-line 2: CAP 1};
+Expect {<$PromptEarly[MARK]>} {<TTV3-PATCH prompt-whole-line 2>} {prompt-whole-line 2: MARK};
+_prompt_early_probe {$T[dir]/v12};
+Expect {$PromptEarly[CAP]} {1} {prompt-whole-line 12: CAP 1 (numeric, not text, comparison)};
+_prompt_early_probe {$T[dir]/v1};
+Expect {$PromptEarly[CAP]} {0} {prompt-whole-line 1 (v1 overflows): CAP 0};
+_prompt_early_probe {$T[dir]/stock};
+Expect {$PromptEarly[CAP]} {0} {0004 without 0005: CAP 0};
+Expect {<$PromptEarly[MARK]>} {<>} {0004 without 0005: no MARK};
+_prompt_early_probe {$T[dir]/missing};
+Expect {$PromptEarly[CAP]} {0} {missing binary: CAP 0 (fail closed)};
+
+#NOP {Switch on, stock binary: no #PROMPT.};
+#VARIABLE {Config[PROMPT_EARLY]} {1};
+_prompt_early_apply;
+_tpe_prompts;
+Expect {$T[n]} {0} {Config 1, stock binary: no #PROMPT};
+
+#NOP {Switch on, patched binary: exactly the raw pattern, row 0, in prompt_early_rt.};
+_prompt_early_probe {$T[dir]/v2};
+#VARIABLE {Test[log][Info][count]} {0};
+_prompt_early_apply;
+_tpe_prompts;
+Expect {$T[n]} {1} {Config 1, patched binary: one #PROMPT};
+#IF {"$T[arg1]" !== "$T[port]"} {
+    Fail {Config 1, patched binary: the #PROMPT is GamePort[PROMPT_RAW] byte for byte};
+};
+Expect {<$T[arg3]>} {<0>} {Config 1, patched binary: row 0 (no split row, no gag)};
+Expect {<$T[class]>} {<prompt_early_rt>} {Config 1, patched binary: class prompt_early_rt};
+Expect {$Test[log][Info][count]} {1} {one Info when it turns on};
+_prompt_early_apply;
+_tpe_prompts;
+Expect {$T[n]} {1} {apply again: still one #PROMPT};
+Expect {$Test[log][Info][count]} {1} {apply again: no second Info};
+
+#NOP {Switch off: removed.};
+#VARIABLE {Config[PROMPT_EARLY]} {0};
+_prompt_early_apply;
+_tpe_prompts;
+Expect {$T[n]} {0} {Config 0: #PROMPT removed};
+Expect {<$PromptEarly[PAT]>} {<>} {Config 0: PAT empty};
+Expect {$Test[log][Info][count]} {2} {one Info when it turns off};
+
+#NOP {Session list (the A/B).};
+#VARIABLE {Config[PROMPT_EARLY]} {aa;bb};
+#VARIABLE {SessionEnd[TMUX]} {bb};
+_prompt_early_apply;
+_tpe_prompts;
+Expect {$T[n]} {1} {list aa;bb, session bb: on};
+#VARIABLE {SessionEnd[TMUX]} {b};
+_prompt_early_apply;
+_tpe_prompts;
+Expect {$T[n]} {0} {list aa;bb, session b: off (whole names only)};
+#VARIABLE {SessionEnd[TMUX]} {};
+_prompt_early_apply;
+_tpe_prompts;
+Expect {$T[n]} {0} {list aa;bb, no tmux session (harness): off};
+
+#NOP {Operator override.};
+#VARIABLE {Config[PROMPT_EARLY]} {0};
+prompt_early 1;
+_tpe_prompts;
+Expect {$T[n]} {1} {prompt_early 1 over Config 0: on};
+Expect {$PromptEarly[OVERRIDE]} {1} {prompt_early 1: OVERRIDE 1};
+#VARIABLE {Config[PROMPT_EARLY]} {1};
+prompt_early 0;
+_tpe_prompts;
+Expect {$T[n]} {0} {prompt_early 0 over Config 1: off (the rollback)};
+prompt_early;
+_tpe_prompts;
+Expect {$T[n]} {0} {prompt_early without argument: state only, nothing changes};
+Expect {$PromptEarly[OVERRIDE]} {0} {prompt_early without argument: OVERRIDE kept};
+
+#NOP {Port unset: no #PROMPT even with everything else on.};
+prompt_early 1;
+#UNVARIABLE {GamePort[PROMPT_RAW]};
+_prompt_early_apply;
+_tpe_prompts;
+Expect {$T[n]} {0} {GamePort[PROMPT_RAW] unset: no #PROMPT};
+#VARIABLE {GamePort[PROMPT_RAW]} {$T[port]};
+_prompt_early_apply;
+
+#NOP {A hot reload replay (pkg/pkg_reload.tin): class prompt_early KILLed, PromptEarly missing while the file is re-read,};
+#NOP {the declared paths put back afterwards; prompt_early_rt is never KILLed. The replay must neither probe nor apply.};
+#NOP {The bug it guards: the operator turned it off over Config 1; a replay that applied from Config defined the #PROMPT};
+#NOP {again, and the restored PAT (empty) then made prompt_early 0 a no-op.};
+#VARIABLE {Config[PROMPT_EARLY]} {1};
+prompt_early 0;
+_tpe_prompts;
+Expect {$T[n]} {0} {replay (off by operator): no #PROMPT before};
+#VARIABLE {T[keep]} {$PromptEarly};
+#VARIABLE {Test[log][Info][count]} {0};
+#CLASS {prompt_early} {KILL};
+#UNVARIABLE {PromptEarly};
+#VARIABLE {Reload[ACTIVE]} {1};
+class_read {prompt_early} {./pkg/pkg_prompt_early.tin};
+Expect {$PromptEarly[CAP]|<$PromptEarly[MARK]>} {0|<>} {replay: no probe, CAP 0 until the restore (fail closed)};
+_tpe_prompts;
+Expect {$T[n]} {0} {replay (off by operator): the #PROMPT is not defined from Config};
+Expect {$Test[log][Info][count]} {0} {replay: no Info};
+#VARIABLE {Reload[ACTIVE]} {0};
+#VARIABLE {PromptEarly} {$T[keep]};
+Expect {$PromptEarly[OVERRIDE]} {0} {after the restore: the override is back};
+prompt_early 1;
+_tpe_prompts;
+Expect {$T[n]} {1} {after the restore: prompt_early 1 defines it};
+#VARIABLE {T[keep]} {$PromptEarly};
+#CLASS {prompt_early} {KILL};
+#UNVARIABLE {PromptEarly};
+#VARIABLE {Reload[ACTIVE]} {1};
+class_read {prompt_early} {./pkg/pkg_prompt_early.tin};
+_tpe_prompts;
+Expect {$T[n]} {1} {replay (on): the #PROMPT in prompt_early_rt stays, still one};
+#VARIABLE {Reload[ACTIVE]} {0};
+#VARIABLE {PromptEarly} {$T[keep]};
+prompt_early 0;
+_tpe_prompts;
+Expect {$T[n]} {0} {after a replay prompt_early 0 still removes it (the rollback is never stuck)};
+
+prompt_early 0;
+#SYSTEM {rm -rf ./.state/test/prompt_early};
+TestEnd;
+#END {\};

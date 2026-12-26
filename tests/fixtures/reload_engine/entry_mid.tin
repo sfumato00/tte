@@ -1,0 +1,6 @@
+#CLASS {reload} {READ} {./pkg/pkg_reload.tin};
+reload_entry_begin {$RleDir/mid.tin};
+#NOP {reload_entry fixture: the middle entry file (as run.tin). Its definitions after the nested read stay in class entry.};
+#READ {$RleDir/inner.tin};
+#ALIAS {rle_mid_after} {#NOP};
+reload_entry_end {$RleDir/mid.tin};

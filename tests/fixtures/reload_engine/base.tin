@@ -1,0 +1,5 @@
+#NOP {reload_engine fixture rl_base: owns the RlHooks root (a registration table other modules add keys to) and reads};
+#NOP {rl_nested at depth 1 (the replay reads it once even after a runtime class_kill + class_read re-recorded it).};
+#VARIABLE {RlHooks} {{EV}{{rl_base}{1}}};
+class_read {rl_nested} {$RlDir/nested.tin};
+#MATH {RlReads[base]} {$RlReads[base] + 1};

@@ -1,0 +1,19 @@
+#NOP {Vitals ledger: the only writer of OPTIMISTIC Vitals, the cost or gain a module predicts};
+#NOP {right after it queues a command (a heal, a recovery, a skill ...). The next hp response};
+#NOP {overwrites the prediction with canonical values (pkg/event_bus/event_bus_vitals.tin).};
+#NOP {Modules call these aliases and never write Vitals[...] themselves. No dependencies.};
+
+#NOP {vitals_spend KEY N: Vitals[KEY] -= N.};
+#ALIAS {vitals_spend} {
+    #MATH {Vitals[%1]} {$Vitals[%1] - (%2)};
+};
+
+#NOP {vitals_gain KEY N: Vitals[KEY] += N.};
+#ALIAS {vitals_gain} {
+    #MATH {Vitals[%1]} {$Vitals[%1] + (%2)};
+};
+
+#NOP {vitals_set KEY VALUE: stores VALUE verbatim, without evaluating it.};
+#ALIAS {vitals_set} {
+    #VARIABLE {Vitals[%1]} {%2};
+};

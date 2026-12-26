@@ -1,0 +1,10 @@
+#NOP {reload_runtime fixture rr_mod v1: a module that arms its runtime delay and handler in rr_mod_rt, as R024 asks.};
+#NOP {Their bodies only name an alias, so a reload that redefines the alias changes what they run.};
+#ALIAS {rr_fire} {#MATH {RrFired[v1]} {$RrFired[v1] + 1}};
+#ALIAS {rr_on_ev} {#MATH {RrEvN[v1]} {$RrEvN[v1] + 1}};
+#ALIAS {rr_arm} {
+    #CLASS {rr_mod_rt} {ASSIGN} {#DELAY {rr_delay} {rr_fire} {%1}};
+    #CLASS {rr_mod_rt} {OPEN};
+    #EVENT {VARIABLE UPDATED RrEv} {rr_on_ev};
+    #CLASS {rr_mod_rt} {CLOSE};
+};

@@ -1,0 +1,496 @@
+log enospc handling, line log recursion and fd guards
+
+Check fputs(), fflush(), and ferror() return values in logit() and
+fprintf(), ferror(), and fclose() in buffer_write(), clearing stream
+error indicators and reporting failures with strerror(errno) (rate-
+limited to once per 10s per session for logit()). Include strerror(errno)
+on fopen() failures in line.c, log.c, and buffer.c, and emit the
+#BUFFER WRITE success line only after write and close succeed.
+
+Add a ttv3_line_log_err_depth re-entry guard around log error reporting
+to break RECEIVED ERROR -> #LINE LOG synchronous recursion at depth 1,
+and suppress ses->check_output flush in tintin_puts3() while
+ttv3_in_log_error() is active so held PACKET PATCH tails stay intact.
+
+Bound logit() out[BUFFER_SIZE] copies and newline appends with strnlen/
+memcpy, close idle ses->log->line_file and next_file handles in
+time_update() when gtd->time > *_time + 1, and guard sock >= 0 &&
+sock < FD_SETSIZE before FD_SET in update_sessions() and wait_on_connect().
+
+Marker "TTV3-PATCH log-safety 1".
+---
+ src/buffer.c |  42 ++++++++++++--
+ src/line.c   |  16 +++---
+ src/log.c    | 151 ++++++++++++++++++++++++++++++++++++++++++++++++---
+ src/net.c    |   7 +++
+ src/show.c   |   2 +-
+ src/tintin.h |   3 +
+ src/update.c |  46 ++++++++++++++++
+ 7 files changed, 245 insertions(+), 22 deletions(-)
+
+diff --git a/src/buffer.c b/src/buffer.c
+index b91ae6d..7def83d 100644
+--- a/src/buffer.c
++++ b/src/buffer.c
+@@ -1135,11 +1135,20 @@ DO_BUFFER(buffer_write)
+ 	{
+ 		if ((fp = fopen(arg1, "w")))
+ 		{
+-			show_message(ses, LIST_COMMAND, "#BUFFER WRITE: %d LINES WRITTEN TO {%s}.", ses->scroll->used - 1, arg1);
++			int write_err = 0;
++			int saved_errno = 0;
++			int line_cnt = ses->scroll->used - 1;
+ 
++			errno = 0;
+ 			logheader(ses, fp, ses->log->mode | LOG_FLAG_OVERWRITE);
+ 
+-			for (cnt = 1 ; cnt < ses->scroll->used ; cnt++)
++			if (ferror(fp))
++			{
++				write_err = 1;
++				saved_errno = errno;
++			}
++
++			for (cnt = 1 ; !write_err && cnt < ses->scroll->used ; cnt++)
+ 			{
+ 				if (HAS_BIT(ses->log->mode, LOG_FLAG_PLAIN))
+ 				{
+@@ -1153,14 +1162,37 @@ DO_BUFFER(buffer_write)
+ 				{
+ 					strcpy(arg2, ses->scroll->buffer[cnt]->str);
+ 				}
+-				fprintf(fp, "%s\n", arg2);
++				errno = 0;
++				if (fprintf(fp, "%s\n", arg2) < 0 || ferror(fp))
++				{
++					write_err = 1;
++					saved_errno = errno;
++					break;
++				}
++			}
++
++			errno = 0;
++			if (fclose(fp) != 0)
++			{
++				if (!write_err)
++				{
++					write_err = 1;
++					saved_errno = errno;
++				}
+ 			}
+ 
+-			fclose(fp);
++			if (write_err)
++			{
++				ttv3_report_log_error(ses, "#BUFFER WRITE", arg1, saved_errno ? saved_errno : EIO, "WRITE FAILED", 0);
++			}
++			else
++			{
++				show_message(ses, LIST_COMMAND, "#BUFFER WRITE: %d LINES WRITTEN TO {%s}.", line_cnt, arg1);
++			}
+ 		}
+ 		else
+ 		{
+-			show_error(ses, LIST_COMMAND, "#ERROR: #BUFFER WRITE {%s}: COULDN'T OPEN FILE.", arg1);
++			ttv3_report_log_error(ses, "#BUFFER WRITE", arg1, errno, "COULDN'T OPEN FILE", 0);
+ 		}
+ 	}
+ 	return;
+diff --git a/src/line.c b/src/line.c
+index a696c36..e2849a1 100644
+--- a/src/line.c
++++ b/src/line.c
+@@ -303,7 +303,7 @@ DO_LINE(line_log)
+ 		{
+ 			logit(ses, arg2, ses->log->file, LOG_FLAG_NONE);
+ 		}
+-		else if (ses->log->line_time == gtd->time && !strcmp(ses->log->line_name, arg1))
++		else if (ses->log->line_file && ses->log->line_time == gtd->time && !strcmp(ses->log->line_name, arg1))
+ 		{
+ 			logit(ses, arg2, ses->log->line_file, LOG_FLAG_NONE);
+ 		}
+@@ -327,13 +327,13 @@ DO_LINE(line_log)
+ 			}
+ 			else
+ 			{
+-				show_error(ses, LIST_COMMAND, "#ERROR: #LINE LOG {%s}: COULDN'T OPEN FILE.", arg1);
++				ttv3_report_log_error(ses, "#LINE LOG", arg1, errno, "COULDN'T OPEN FILE", 0);
+ 			}
+ 		}
+ 	}
+ 	else if (*arg1)
+ 	{
+-		if (ses->log->next_time == gtd->time && !strcmp(ses->log->next_name, arg1))
++		if (ses->log->next_file && ses->log->next_time == gtd->time && !strcmp(ses->log->next_name, arg1))
+ 		{
+ 			SET_BIT(ses->log->mode, LOG_FLAG_NEXT);
+ 		}
+@@ -353,7 +353,7 @@ DO_LINE(line_log)
+ 		}
+ 		else
+ 		{
+-			show_error(ses, LIST_COMMAND, "#ERROR: #LINE LOG {%s}: COULDN'T OPEN FILE.", arg1);
++			ttv3_report_log_error(ses, "#LINE LOG", arg1, errno, "COULDN'T OPEN FILE", 0);
+ 		}
+ 	}
+ 	else
+@@ -377,7 +377,7 @@ DO_LINE(line_logverbatim)
+ 		{
+ 			logit(ses, arg2, ses->log->file, LOG_FLAG_LINEFEED);
+ 		}
+-		else if (ses->log->line_time == gtd->time && !strcmp(ses->log->line_name, arg1))
++		else if (ses->log->line_file && ses->log->line_time == gtd->time && !strcmp(ses->log->line_name, arg1))
+ 		{
+ 			logit(ses, arg2, ses->log->line_file, LOG_FLAG_LINEFEED|LOG_FLAG_PLAIN);
+ 		}
+@@ -399,13 +399,13 @@ DO_LINE(line_logverbatim)
+ 			}
+ 			else
+ 			{
+-				show_error(ses, LIST_COMMAND, "#ERROR: #LINE LOGVERBATIM {%s}: COULDN'T OPEN FILE.", arg1);
++				ttv3_report_log_error(ses, "#LINE LOGVERBATIM", arg1, errno, "COULDN'T OPEN FILE", 0);
+ 			}
+ 		}
+ 	}
+ 	else if (*arg1)
+ 	{
+-		if (ses->log->next_time == gtd->time && !strcmp(ses->log->next_name, arg1))
++		if (ses->log->next_file && ses->log->next_time == gtd->time && !strcmp(ses->log->next_name, arg1))
+ 		{
+ 			SET_BIT(ses->log->mode, LOG_FLAG_NEXT);
+ 		}
+@@ -425,7 +425,7 @@ DO_LINE(line_logverbatim)
+ 		}
+ 		else
+ 		{
+-			show_error(ses, LIST_COMMAND, "#ERROR: #LINE LOGVERBATIM {%s}: COULDN'T OPEN FILE.", arg1);
++			ttv3_report_log_error(ses, "#LINE LOGVERBATIM", arg1, errno, "COULDN'T OPEN FILE", 0);
+ 		}
+ 	}
+ 	else
+diff --git a/src/log.c b/src/log.c
+index cd45744..a9064b8 100644
+--- a/src/log.c
++++ b/src/log.c
+@@ -25,6 +25,57 @@
+ 
+ #include "tintin.h"
+ 
++// ttv3 patch: identifies the build with ENOSPC log error handling,
++// #LINE LOG recursion/hold-gate guards, idle log FD closure, and FD_SETSIZE checks.
++
++__attribute__((used)) static const char ttv3_patch_marker_log_safety[] = "TTV3-PATCH log-safety 1";
++
++static int ttv3_line_log_err_depth = 0;
++static time_t ttv3_line_log_stderr_time = 0;
++
++int ttv3_in_log_error(void)
++{
++	return ttv3_line_log_err_depth > 0;
++}
++
++void ttv3_report_log_error(struct session *ses, const char *label, const char *path, int saved_errno, const char *reason, int rate_limit)
++{
++	time_t now = (gtd && gtd->time) ? gtd->time : time(NULL);
++	const char *errstr = strerror(saved_errno ? saved_errno : EIO);
++	const char *safe_label = label ? label : "#LOG";
++	const char *safe_path = path ? path : "";
++	const char *safe_reason = reason ? reason : "WRITE FAILED";
++
++	if (ses == NULL)
++	{
++		ses = gtd ? gtd->ses : gts;
++	}
++
++	if (ttv3_line_log_err_depth > 0 || ses == NULL)
++	{
++		if (ttv3_line_log_stderr_time == 0 || now >= ttv3_line_log_stderr_time + 10)
++		{
++			ttv3_line_log_stderr_time = now ? now : 1;
++			fprintf(stderr, "#ERROR: %s {%s}: %s (%s).\n", safe_label, safe_path, safe_reason, errstr ? errstr : "unknown error");
++		}
++		return;
++	}
++
++	if (rate_limit && ses->log && ses->log->err_time && now < ses->log->err_time + 10)
++	{
++		return;
++	}
++
++	if (rate_limit && ses->log)
++	{
++		ses->log->err_time = now ? now : 1;
++	}
++
++	ttv3_line_log_err_depth++;
++	show_error(ses, LIST_COMMAND, "#ERROR: %s {%s}: %s (%s).", safe_label, safe_path, safe_reason, errstr ? errstr : "unknown error");
++	ttv3_line_log_err_depth--;
++}
++
+ #define DO_LOG(log) void log (struct session *ses, char *arg, char *arg1, char *arg2)
+ 
+ DO_LOG(log_append);
+@@ -117,7 +168,11 @@ DO_LOG(log_append)
+ 	}
+ 	else
+ 	{
+-		show_error(ses, LIST_COMMAND, "#ERROR: #LOG {%s} {%s}: COULDN'T OPEN FILE.", arg1, arg2);
++		int saved_errno = errno;
++		char label[64];
++
++		snprintf(label, sizeof(label), "#LOG {%s}", arg1);
++		ttv3_report_log_error(ses, label, arg2, saved_errno, "COULDN'T OPEN FILE", 0);
+ 	}
+ }
+ 
+@@ -190,7 +245,11 @@ DO_LOG(log_overwrite)
+ 	}
+ 	else
+ 	{
+-		show_error(ses, LIST_COMMAND, "#ERROR: #LOG {%s} {%s}: COULDN'T OPEN FILE.", arg1, arg2);
++		int saved_errno = errno;
++		char label[64];
++
++		snprintf(label, sizeof(label), "#LOG {%s}", arg1);
++		ttv3_report_log_error(ses, label, arg2, saved_errno, "COULDN'T OPEN FILE", 0);
+ 	}
+ }
+ 
+@@ -254,9 +313,18 @@ void free_log(struct session *ses)
+ void logit(struct session *ses, char *txt, FILE *file, int flags)
+ {
+ 	char out[BUFFER_SIZE];
++	int write_err = 0;
++	int saved_errno = 0;
++	size_t max_copy, len;
+ 
+ 	push_call("logit(%p,%p,%p,%d)",ses,txt,file,flags);
+ 
++	if (file == NULL)
++	{
++		pop_call();
++		return;
++	}
++
+ 	if (*ses->log->stamp_strf && (HAS_BIT(ses->log->mode, LOG_FLAG_STAMP) || file == ses->log->file))
+ 	{
+ 		if (ses->log->stamp_time != gtd->time)
+@@ -269,12 +337,22 @@ void logit(struct session *ses, char *txt, FILE *file, int flags)
+ 
+ 			strftime(ses->log->stamp_text, 99, out, &timeval_tm);
+ 		}
+-		fputs(ses->log->stamp_text, file);
++		errno = 0;
++		if (fputs(ses->log->stamp_text, file) == EOF)
++		{
++			write_err = 1;
++			saved_errno = errno;
++		}
+ 	}
+ 
++	max_copy = HAS_BIT(flags, LOG_FLAG_LINEFEED) ? (BUFFER_SIZE - 2) : (BUFFER_SIZE - 1);
++
+ 	if (HAS_BIT(ses->log->mode, LOG_FLAG_PLAIN) || HAS_BIT(flags, LOG_FLAG_PLAIN))
+ 	{
+-		strip_vt102_codes(txt, out);
++		len = strnlen(txt, max_copy);
++		memcpy(out, txt, len);
++		out[len] = 0;
++		strip_vt102_codes(out, out);
+ 	}
+ 	else if (HAS_BIT(ses->log->mode, LOG_FLAG_HTML))
+ 	{
+@@ -282,16 +360,73 @@ void logit(struct session *ses, char *txt, FILE *file, int flags)
+ 	}
+ 	else
+ 	{
+-		strcpy(out, txt);
++		len = strnlen(txt, max_copy);
++		memcpy(out, txt, len);
++		out[len] = 0;
+ 	}
+ 
+ 	if (HAS_BIT(flags, LOG_FLAG_LINEFEED))
+ 	{
+-		strcat(out, "\n");
++		len = strnlen(out, BUFFER_SIZE - 2);
++		out[len] = '\n';
++		out[len + 1] = 0;
++	}
++
++	if (!write_err)
++	{
++		errno = 0;
++		if (fputs(out, file) == EOF)
++		{
++			write_err = 1;
++			saved_errno = errno;
++		}
+ 	}
+-	fputs(out, file);
+ 
+-	fflush(file);
++	if (!write_err)
++	{
++		errno = 0;
++		if (fflush(file) == EOF)
++		{
++			write_err = 1;
++			saved_errno = errno;
++		}
++	}
++
++	if (ferror(file))
++	{
++		if (!write_err)
++		{
++			write_err = 1;
++			saved_errno = errno;
++		}
++		clearerr(file);
++	}
++
++	if (write_err)
++	{
++		const char *label = "#LOG";
++		const char *path = "";
++
++		if (ses && ses->log)
++		{
++			if (file == ses->log->line_file)
++			{
++				label = "#LINE LOG";
++				path = ses->log->line_name;
++			}
++			else if (file == ses->log->next_file)
++			{
++				label = "#LINE LOG";
++				path = ses->log->next_name;
++			}
++			else if (file == ses->log->file)
++			{
++				label = "#LOG";
++				path = ses->log->name;
++			}
++		}
++		ttv3_report_log_error(ses, label, path, saved_errno ? saved_errno : EIO, "WRITE FAILED", 1);
++	}
+ 
+ 	pop_call();
+ 	return;
+diff --git a/src/net.c b/src/net.c
+index bb0cab5..c914c0f 100644
+--- a/src/net.c
++++ b/src/net.c
+@@ -46,6 +46,13 @@ int wait_on_connect(struct session *ses, int sock, int connect_error)
+ 	static fd_set wfd;
+ 	socklen_t len, val;
+ 
++	if (sock < 0 || sock >= FD_SETSIZE)
++	{
++		errno = EBADF;
++		syserr_printf(ses, "wait_on_connect: socket %d out of FD_SETSIZE (%d)", sock, FD_SETSIZE);
++		return -1;
++	}
++
+ 	FD_ZERO(&rfd);
+ 	FD_ZERO(&wfd);
+ 
+diff --git a/src/show.c b/src/show.c
+index f2aa547..52753ce 100644
+--- a/src/show.c
++++ b/src/show.c
+@@ -655,7 +655,7 @@ void tintin_puts3(struct session *ses, char *string, int prompt)
+ 		return;
+ 	}
+ 
+-	if (ses->check_output)
++	if (ses->check_output && !ttv3_in_log_error())
+ 	{
+ 		process_more_output(ses, "", FALSE);
+ 	}
+diff --git a/src/tintin.h b/src/tintin.h
+index ec88657..c19958f 100644
+--- a/src/tintin.h
++++ b/src/tintin.h
+@@ -1322,6 +1322,7 @@ struct log_data
+ 	char                    stamp_text[100];
+ 	char                  * stamp_strf;
+ 	time_t                  stamp_time;
++	time_t                  err_time;
+ };
+ 
+ struct split_data
+@@ -2378,6 +2379,8 @@ extern void init_log(struct session *ses);
+ extern void free_log(struct session *ses);
+ 
+ extern void logit(struct session *ses, char *txt, FILE *file, int newline);
++extern int ttv3_in_log_error(void);
++extern void ttv3_report_log_error(struct session *ses, const char *label, const char *path, int saved_errno, const char *reason, int rate_limit);
+ extern void write_html_header(struct session *ses, FILE *fp);
+ extern void vt102_to_html(struct session *ses, char *txt, char *out);
+ 
+diff --git a/src/update.c b/src/update.c
+index 893f6a2..4d57ca6 100644
+--- a/src/update.c
++++ b/src/update.c
+@@ -608,6 +608,14 @@ void update_sessions(void)
+ 
+ 			if (HAS_BIT(ses->flags, SES_FLAG_CONNECTED))
+ 			{
++				if (ses->socket < 0 || ses->socket >= FD_SETSIZE)
++				{
++					errno = EBADF;
++					syserr_printf(ses, "update_sessions: socket %d out of FD_SETSIZE (%d)", ses->socket, FD_SETSIZE);
++					SET_BIT(ses->flags, SES_FLAG_LINKLOST);
++					cleanup_session(ses);
++					continue;
++				}
+ 
+ 				while (TRUE)
+ 				{
+@@ -1319,6 +1327,44 @@ void time_update(void)
+ 	}
+ 	gtd->time = time(NULL);
+ 
++	if (gts)
++	{
++		struct session *ses;
++
++		for (ses = gts ; ses ; ses = gtd->update)
++		{
++			gtd->update = ses->next;
++
++			if (ses->log)
++			{
++				if (ses->log->line_file && gtd->time > ses->log->line_time + 1)
++				{
++					FILE *fp = ses->log->line_file;
++					ses->log->line_file = NULL;
++					ses->log->line_time = 0;
++
++					errno = 0;
++					if (fclose(fp) != 0)
++					{
++						ttv3_report_log_error(ses, "#LINE LOG", ses->log->line_name, errno ? errno : EIO, "WRITE FAILED", 1);
++					}
++				}
++				if (ses->log->next_file && !HAS_BIT(ses->log->mode, LOG_FLAG_NEXT) && gtd->time > ses->log->next_time + 1)
++				{
++					FILE *fp = ses->log->next_file;
++					ses->log->next_file = NULL;
++					ses->log->next_time = 0;
++
++					errno = 0;
++					if (fclose(fp) != 0)
++					{
++						ttv3_report_log_error(ses, "#LINE LOG", ses->log->next_name, errno ? errno : EIO, "WRITE FAILED", 1);
++					}
++				}
++			}
++		}
++	}
++
+ 	if (!HAS_BIT(gtd->event_flags, EVENT_FLAG_TIME))
+ 	{
+ 		return;

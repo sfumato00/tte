@@ -1,0 +1,109 @@
+#NOP {tt++ loop tokens left BROKEN by #RETURN (task 10-25-scavenge-rss-growth). Stock 2.02.61 marks a};
+#NOP {#FOREACH / #LOOP / #PARSE token BROKEN on its last iteration and unmarks it at the end of the body;};
+#NOP {a #RETURN leaves the body first and deltoken() then skips the token's data (cpy, hlt, str): about};
+#NOP {200 bytes of malloc per call, invisible to #INFO MEMORY (not pooled). Patch 0002 frees it. Each shape};
+#NOP {returns from the last (only) iteration 20000 times over #DELAY rounds and process RSS may grow less};
+#NOP {than 1 MB (stock: about 3.5 MB per shape). A binary without the TTV3-PATCH token-free marker: SKIP.};
+
+#CLASS {test_kit} {READ} {./tests/lib/kit.tin};
+TestBegin {TTPP_TOKEN_FREE};
+
+#FUNCTION {_tf_foreach} {
+    #LOCAL l {a};
+    #LIST {l} {EXPLODE} {;};
+    #LOCAL i {};
+    #FOREACH {*l[%*]} {i} {
+        #IF {"$l[$i]" === "a"} {
+            #RETURN 1;
+        };
+    };
+    #RETURN 0;
+};
+
+#FUNCTION {_tf_loop} {
+    #LOCAL i {};
+    #LOOP 1 1 {i} {
+        #RETURN 1;
+    };
+    #RETURN 0;
+};
+
+#FUNCTION {_tf_parse} {
+    #LOCAL c {};
+    #PARSE {a} {c} {
+        #RETURN 1;
+    };
+    #RETURN 0;
+};
+
+#ALIAS {_tf_rss} {
+    #SCRIPT {_tf_ps} {ps -o rss= -p $PPID};
+    #FORMAT {%1} {%d} {$_tf_ps[1]};
+    #UNVARIABLE {_tf_ps};
+};
+
+#ALIAS {_tf_calls} {
+    #SWITCH {"$_tf_shape"} {
+        #CASE {"foreach"} {#LOOP 1 2000 {_tf_n} {#MATH {_tf_sum} {$_tf_sum + @_tf_foreach{}}}};
+        #CASE {"loop"} {#LOOP 1 2000 {_tf_n} {#MATH {_tf_sum} {$_tf_sum + @_tf_loop{}}}};
+        #CASE {"parse"} {#LOOP 1 2000 {_tf_n} {#MATH {_tf_sum} {$_tf_sum + @_tf_parse{}}}};
+    };
+};
+
+#NOP {Rounds 0 and 1 warm the allocator up, then the reference RSS; rounds 2..11 are measured. One pulse};
+#NOP {between rounds, so the pool's own burst high-water (tests/ttpp_pool_release.test.tin) stays out.};
+#VARIABLE {_tf_shapes} {{1}{foreach}{2}{loop}{3}{parse}};
+#VARIABLE {_tf_idx} {1};
+#VARIABLE {_tf_round} {0};
+#VARIABLE {_tf_sum} {0};
+#VARIABLE {_tf_shape} {$_tf_shapes[1]};
+
+#ALIAS {_tf_step} {
+    _tf_calls;
+    #IF {$_tf_round == 1} {
+        _tf_rss {_tf_rss0};
+    };
+    #MATH {_tf_round} {$_tf_round + 1};
+    #IF {$_tf_round <= 11} {
+        #DELAY {_tf_d} {_tf_step} {0.01};
+        #RETURN;
+    };
+    _tf_rss {_tf_rss1};
+    #MATH {_tf_grow} {$_tf_rss1 - $_tf_rss0};
+    #SHOWME {TTPP_TOKEN_FREE info: $_tf_shape rss_kb $_tf_rss0 -> $_tf_rss1 (+$_tf_grow) after 20000 returns};
+    ExpectGreater {1024} {$_tf_grow} {RSS growth (KB) of 20000 #RETURN in the last $_tf_shape iteration};
+    #MATH {_tf_idx} {$_tf_idx + 1};
+    #IF {&{_tf_shapes[$_tf_idx]} == 0} {
+        Expect {$_tf_sum} {72000} {every call returned 1 from inside the loop body};
+        TestEnd;
+        #END {\};
+    };
+    #VARIABLE {_tf_shape} {$_tf_shapes[$_tf_idx]};
+    #VARIABLE {_tf_round} {0};
+    #DELAY {_tf_d} {_tf_step} {0.01};
+};
+
+#NOP {The binary of this tt++: /proc on Linux, else ps -o comm= (argv[0], the absolute path e2e/tte execs);};
+#NOP {grep never reads stdin. No binary found: the marker count is empty and the test SKIPs.};
+#NOP {An AddressSanitizer build (scripts/build_tintin.sh --asan) quarantines freed memory, so RSS says nothing.};
+#ALIAS {_tf_grep} {
+    #SCRIPT {%1} {grep -ac '%2' /proc/$PPID/exe </dev/null 2>/dev/null || ps -o comm= -p $PPID | xargs grep -ac '%2' 2>/dev/null};
+};
+#ALIAS {_tf_start} {
+    _tf_grep {_tf_marker} {TTV3-PATCH token-free};
+    _tf_grep {_tf_asan} {__asan_init};
+    #IF {"$_tf_marker[1]" == "0" || "$_tf_marker[1]" == ""} {
+        #SHOWME {TTPP_TOKEN_FREE SKIP: tt++ without the token-free patch};
+        TestEnd;
+        #END {\};
+    };
+    #ELSEIF {"$_tf_asan[1]" != "0" && "$_tf_asan[1]" != ""} {
+        #SHOWME {TTPP_TOKEN_FREE SKIP: AddressSanitizer build};
+        TestEnd;
+        #END {\};
+    };
+    #ELSE {
+        #DELAY {_tf_d} {_tf_step} {0.1};
+    };
+};
+_tf_start;

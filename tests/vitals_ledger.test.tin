@@ -1,0 +1,37 @@
+#NOP {Vitals ledger (pkg/pkg_vitals_ledger.tin): spend / gain / set semantics.};
+
+#CLASS {test_kit} {READ} {./tests/lib/kit.tin};
+TestBegin {VITALS_LEDGER};
+
+#CLASS {math} {READ} {./pkg/pkg_math.tin};
+#CLASS {vitals_ledger} {READ} {./pkg/pkg_vitals_ledger.tin};
+
+#VARIABLE {Vitals} {{内力}{100}{气血}{50}{气血_max}{80}};
+#ALIAS {CallerWithLocal} {
+    #LOCAL {cost} {30};
+    vitals_spend {内力} {$cost};
+};
+CallerWithLocal;
+Expect {$Vitals[内力]} {70} {spend subtracts a caller local};
+vitals_spend {内力} {40 / 2};
+Expect {$Vitals[内力]} {50} {spend evaluates its operand as one term};
+vitals_gain {内力} {@Math{5 * 2}};
+Expect {$Vitals[内力]} {60} {gain adds a function value};
+vitals_gain {内力} {10 - 4};
+Expect {$Vitals[内力]} {66} {gain operand is parenthesised};
+vitals_spend {内力} {10 - 4};
+Expect {$Vitals[内力]} {60} {spend operand is parenthesised: x - (a - b)};
+
+vitals_set {气血} {$Vitals[气血] + 5};
+Expect {$Vitals[气血]} {50 + 5} {set stores the value verbatim, unevaluated};
+vitals_set {气血} {@Min{120;$Vitals[气血_max]}};
+Expect {$Vitals[气血]} {80} {set stores an evaluated function value};
+#ALIAS {CallerWithKey} {
+    #LOCAL {type} {精神};
+    vitals_set {$type} {7};
+};
+CallerWithKey;
+Expect {$Vitals[精神]} {7} {key may come from a caller variable};
+
+TestEnd;
+#END {\};

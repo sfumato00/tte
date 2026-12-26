@@ -1,0 +1,153 @@
+#NOP {pkg/pkg_print.tin hold gate (task 10-23-prompt-swallow-packet-patch, design.md section 4). While tt++ holds a};
+#NOP {newline-less server tail (PACKET PATCH event -> _print_hold), a log line is queued instead of shown: showing it};
+#NOP {inside #LINE IGNORE would flush the tail with every trigger off (research/mechanism.md). The queue is shown by};
+#NOP {_print_release (RECEIVED LINE in pkg/pkg_capture.tin, the DISCONNECTED leaf, the stale guard). tt++ events};
+#NOP {cannot be fired from a script, so the event wiring is covered by e2e/scenarios/w2b_prompt_log_window.};
+#NOP {Output is observed with #LINE CAPTURE (it records what tintin_puts3 shows, IGNORE or not). Byte identity is};
+#NOP {checked against a copy of the 34fedfb2 alias (_tph_old) by cmp on files, so braces or semicolons in a message};
+#NOP {never pass through an #IF.};
+
+#CLASS {test_kit} {READ} {./tests/lib/kit.tin};
+TestBegin {PRINT_HOLD};
+#CLASS {print} {READ} {./pkg/pkg_print.tin};
+#NOP {OutputPrefix formats tt++'s own clock (the %t argument is not used), so a pair captured across a second};
+#NOP {boundary would differ: a fixed prefix keeps the old/new comparisons exact.};
+#FUNCTION {OutputPrefix} {#RETURN {PFX}};
+
+#SYSTEM {rm -rf ./.state/test/print_hold; mkdir -p ./.state/test/print_hold};
+#VARIABLE {T[dir]} {./.state/test/print_hold};
+#VARIABLE {T[n]} {0};
+#VARIABLE {T_v} {VAL};
+#FUNCTION {t_f} {#RETURN {FX}};
+
+#NOP {The 34fedfb2 Info, verbatim.};
+#ALIAS {_tph_old} {
+    #LOCAL msg {@OutputPrefix{} <cfa>[Info] %1};
+    #LINE IGNORE {#SHOW {$msg}};
+};
+
+#NOP {_tph_cap VAR CMD: run CMD, its shown lines in VAR ({1}{line}{2}{line}...; unset when nothing showed).};
+#ALIAS {_tph_cap} {
+    #UNVARIABLE {%1};
+    #LINE CAPTURE {%1} {%2};
+};
+
+#NOP {_tph_write VAR FILE: every captured line of VAR, verbatim, one per row.};
+#ALIAS {_tph_write} {
+    #SYSTEM {: > %2};
+    #FOREACH {*%1[]} {_tph_k} {
+        #LINE LOGMODE RAW {#LINE LOG {%2} {$%1[$_tph_k]}};
+    };
+};
+
+#NOP {_tph_same LABEL: T[old] and T[new] hold the same lines, byte for byte.};
+#ALIAS {_tph_same} {
+    #MATH {T[n]} {$T[n] + 1};
+    _tph_write {T[old]} {$T[dir]/old_$T[n].txt};
+    _tph_write {T[new]} {$T[dir]/new_$T[n].txt};
+    #SCRIPT {T[cmp]} {cmp -s $T[dir]/old_$T[n].txt $T[dir]/new_$T[n].txt && printf same || printf differ};
+    Expect {$T[cmp][1]} {same} {%1 (files $T[dir]/old_$T[n].txt / new_$T[n].txt)};
+    Expect {&{T[new][1]}} {1} {%1: something was shown};
+};
+
+#NOP {1. Not held: Info is byte-identical to the 34fedfb2 alias, special characters included (no second substitution).};
+Expect {$_PrintHold[HELD]} {0} {1 load: not held};
+_tph_cap {T[old]} {_tph_old {plain line}};
+_tph_cap {T[new]} {Info {plain line}};
+_tph_same {1a plain};
+_tph_cap {T[old]} {_tph_old {a;b}};
+_tph_cap {T[new]} {Info {a;b}};
+_tph_same {1b semicolon};
+_tph_cap {T[old]} {_tph_old {pre {x} post}};
+_tph_cap {T[new]} {Info {pre {x} post}};
+_tph_same {1c braces};
+_tph_cap {T[old]} {_tph_old {v=$T_v w=\$T_v}};
+_tph_cap {T[new]} {Info {v=$T_v w=\$T_v}};
+_tph_same {1d dollar};
+_tph_cap {T[old]} {_tph_old {f=@t_f{} g=\@t_f{}}};
+_tph_cap {T[new]} {Info {f=@t_f{} g=\@t_f{}}};
+_tph_same {1e function};
+_tph_cap {T[old]} {_tph_old {p=%1 q=%%1}};
+_tph_cap {T[new]} {Info {p=%1 q=%%1}};
+_tph_same {1f percent};
+
+#NOP {2. Held: nothing is shown; the release shows the queue in call order, each line as the old alias shows it.};
+_print_hold;
+Expect {$_PrintHold[HELD]} {1} {2 _print_hold holds};
+#VARIABLE {T[since]} {$_PrintHold[SINCE]};
+_tph_cap {T[held]} {Info {first};Warn {a;b};Info {pre {x} post};Info {v=$T_v w=\$T_v};Info {f=@t_f{} g=\@t_f{}};Info {p=%1 q=%%1}};
+Expect {&{T[held][1]}} {0} {2 held: no line is shown};
+_print_hold;
+Expect {$_PrintHold[SINCE]} {$T[since]} {2 a second _print_hold keeps the start of the hold};
+_tph_cap {T[old]} {_tph_old {first};#LOCAL msg {@OutputPrefix{} <fca>[Warn] a;b};#LINE IGNORE {#SHOW {$msg}};_tph_old {pre {x} post};_tph_old {v=$T_v w=\$T_v};_tph_old {f=@t_f{} g=\@t_f{}};_tph_old {p=%1 q=%%1}};
+_tph_cap {T[new]} {_print_release};
+_tph_same {2 release shows the queue in order, unchanged};
+Expect {$_PrintHold[HELD]} {0} {2 release ends the hold};
+_tph_cap {T[again]} {_print_release};
+Expect {&{T[again][1]}} {0} {2 a second release shows nothing};
+_tph_cap {T[old]} {_tph_old {after}};
+_tph_cap {T[new]} {Info {after}};
+_tph_same {2 after the release Info shows at once};
+
+#NOP {3. Stale guard: a hold older than _PrintHold[MAX_US] is released by the next log call, queue first.};
+_print_hold;
+_tph_cap {T[held]} {Info {queued}};
+Expect {&{T[held][1]}} {0} {3 fresh hold queues};
+#MATH {_PrintHold[SINCE]} {$_PrintHold[SINCE] - $_PrintHold[MAX_US] - 1000000};
+_tph_cap {T[old]} {_tph_old {queued};_tph_old {late}};
+_tph_cap {T[new]} {Info {late}};
+_tph_same {3 stale hold: queue, then the line};
+Expect {$_PrintHold[HELD]} {0} {3 stale guard ends the hold};
+
+#NOP {4. Disconnect: the Hooks[SESSION][DISCONNECTED][print] leaf releases (cleanup_session drops a held tail).};
+_print_hold;
+_tph_cap {T[held]} {Info {before the link loss}};
+Expect {&{T[held][1]}} {0} {4 held};
+_tph_cap {T[old]} {_tph_old {before the link loss}};
+_tph_cap {T[new]} {#VARIABLE {Hooks[SESSION][DISCONNECTED][print]} {1}};
+_tph_same {4 the DISCONNECTED leaf shows the queue};
+Expect {$_PrintHold[HELD]} {0} {4 the DISCONNECTED leaf ends the hold};
+
+#NOP {5. Every level goes through the gate.};
+_print_hold;
+_tph_cap {T[held]} {Info {i};Warn {w};Error {e};Debug {d};System {s}};
+Expect {&{T[held][1]}} {0} {5 all five levels queue while held};
+_print_release;
+
+#NOP {6. [CMD] echo (print_echo, task 12-13-cmd-echo-held-prompt): not held, the same #ECHO as the former SEND OUTPUT code};
+#NOP {(_tph_old_echo, display_cmd a local); held, queued in call order with the log lines and released by #ECHO, byte for};
+#NOP {byte as unheld. The text carries %, $, <, \ and a ;.};
+#ALIAS {_tph_old_echo} {
+    #LOCAL display_cmd {$_PrintEcho};
+    #ECHO {$display_cmd};
+};
+#VARIABLE {_PrintEcho} {PFX <ded>[CMD] 输入指令: say 50% %s \$T_v \@t_f{} <abc> <128> a\\b c;d {e} *** 3/50};
+_tph_cap {T[old]} {_tph_old_echo};
+_tph_cap {T[new]} {print_echo};
+_tph_same {6a not held: print_echo is the former #ECHO};
+_print_hold;
+_tph_cap {T[held]} {Info {before};print_echo;Info {after}};
+Expect {&{T[held][1]}|&{_PrintHold[QUEUE][]}|$_PrintHold[ECHO][2]} {0|3|1} {6b held: nothing shown, the echo queued between the log lines};
+_tph_cap {T[old]} {_tph_old {before};_tph_old_echo;_tph_old {after}};
+_tph_cap {T[new]} {_print_release};
+_tph_same {6c release: log lines and the echo in call order, each as shown unheld};
+Expect {&{_PrintHold[ECHO][]}|&{_PrintHold[QUEUE][]}} {0|0} {6c release empties the echo marks};
+_print_hold;
+_tph_cap {T[held]} {Info {only a log line}};
+_tph_cap {T[old]} {_tph_old {only a log line}};
+_tph_cap {T[new]} {_print_release};
+_tph_same {6d a later queue without an echo shows the log line with #SHOW};
+
+#NOP {7. A stale hold released by a log call ends the command ledger's hold: its #LINE IGNORE #SHOW flushes a tail tt++};
+#NOP {may still hold with events off, so no RECEIVED LINE will.};
+#VARIABLE {Command[LEDGER][HELD]} {1};
+_print_hold;
+_tph_cap {T[held]} {Info {fresh}};
+Expect {$Command[LEDGER][HELD]} {1} {7 a fresh hold keeps the ledger hold};
+#MATH {_PrintHold[SINCE]} {$_PrintHold[SINCE] - $_PrintHold[MAX_US] - 1000000};
+_tph_cap {T[new]} {Info {late}};
+Expect {$Command[LEDGER][HELD]|$_PrintHold[HELD]} {0|0} {7 the stale release ends the ledger hold};
+#UNVARIABLE {Command};
+
+TestEnd;
+#END {\};

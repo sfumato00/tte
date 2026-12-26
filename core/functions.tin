@@ -1,0 +1,276 @@
+#NOP The essential functions
+
+#FUNCTION ParseFlakyNumber {
+    #VARIABLE {result} {0};
+    #LOCAL x {};
+    #PARSE {%1} {x} {
+        #MATH result {$result * 10 + $x};
+    };
+};
+
+#NOP {CombatAndBusyCheck OWNER {ON_READY} {ON_TIMEOUT} [{SECONDS}]: never move or act in a fight. An NPC can block a};
+#NOP {move, the move fails and the position state goes wrong. Each round sends GamePort[SURRENDER] (when a fight is};
+#NOP {suspected) and the busy probe GamePort[BUSY_PROBE] (overlay ports, docs/task-workflow.md "Busy probe port"), then};
+#NOP {waits INTERVAL seconds. A round is free when it saw an un_busy answer and no exercise refusal; only the event bus};
+#NOP {patterns (pkg/event_bus/) decide which answers count. Several owners may wait at once (task};
+#NOP {10-25-fh-combat-gate R1): T<gen> the task gate (pkg/pkg_task.tin), W<walk> a paused walk (pkg/pkg_travel.tin),};
+#NOP {a module name (a preempter's own key). They share one probe loop (one probe per round, queued as C<seq>), all};
+#NOP {ON_READY run on the free round (owner key order); each ON_TIMEOUT runs SECONDS (default TIMEOUT) after its own};
+#NOP {call. A call with an owner already waiting replaces that owner's handlers and timeout only.};
+#NOP {CombatBusyCheck[OWNER] mirrors the waiting owners, ';'-joined (read-only for others, e.g. the preempt refusal).};
+#IF {&{CombatBusyCheck[INTERVAL]} == 0} {
+    #VARIABLE {CombatBusyCheck[INTERVAL]} {2};
+    state_keep {CombatBusyCheck[BARE]};
+    state_keep {CombatBusyCheck[FREE]};
+    state_keep {CombatBusyCheck[GATE]};
+    state_keep {CombatBusyCheck[OWNER]};
+    state_keep {CombatBusyCheck[REFUSED]};
+    state_keep {CombatBusyCheck[SEQ]};
+    state_keep {CombatBusyCheck[WAIT]};
+};
+#IF {&{CombatBusyCheck[TIMEOUT]} == 0} {
+    #VARIABLE {CombatBusyCheck[TIMEOUT]} {60};
+};
+#IF {&{CombatBusyCheck[KILL_AT]} == 0} {
+    state_init {CombatBusyCheck[KILL_AT]} {};
+};
+#IF {&{CombatBusyCheckSeq} == 0} {
+    state_init {CombatBusyCheckSeq} {0};
+};
+
+#ALIAS CombatAndBusyCheck {
+    #LOCAL owner {%1};
+    #IF {"$owner" == ""} {
+        Warn {[CombatBusyCheck] 缺少 owner，忽略。};
+        #RETURN;
+    };
+    #LOCAL secs {%4};
+    #IF {"$secs" == ""} {
+        #LOCAL secs {$CombatBusyCheck[TIMEOUT]};
+    };
+    #VARIABLE {CombatBusyCheck[WAIT][$owner][READY]} {%2};
+    #VARIABLE {CombatBusyCheck[WAIT][$owner][TIMEOUT]} {%3};
+    #LINE QUIET {#UNDELAY {combat_busy_check_timeout_$owner}};
+    #NOP {%1, not $owner: a #DELAY command runs later, where the #LOCAL is gone.};
+    #DELAY {combat_busy_check_timeout_%1} {_combat_busy_check_timeout %1} {$secs};
+    _combat_busy_check_owners;
+    #IF {"$CombatBusyCheck[OWNER]" == ""} {
+        _combat_busy_check_stop;
+        #RETURN;
+    };
+    #IF {"$CombatBusyCheck[SEQ]" == ""} {
+        #MATH {CombatBusyCheckSeq} {$CombatBusyCheckSeq + 1};
+        #VARIABLE {CombatBusyCheck[SEQ]} {$CombatBusyCheckSeq};
+        _combat_busy_check_probe;
+    };
+};
+
+#NOP {CombatAndBusyCheckCancel [OWNER]: drop that owner's waiter, running nothing; with no OWNER, every waiter. The};
+#NOP {loop stops with the last waiter: its queued probes (C<seq>) are withdrawn, nothing more is sent.};
+#ALIAS CombatAndBusyCheckCancel {
+    #IF {"%1" == ""} {
+        _combat_busy_check_stop;
+        #RETURN;
+    };
+    #IF {&{CombatBusyCheck[WAIT][%1]} == 0} {
+        #RETURN;
+    };
+    #LINE QUIET {#UNDELAY {combat_busy_check_timeout_%1}};
+    #UNVARIABLE {CombatBusyCheck[WAIT][%1]};
+    _combat_busy_check_owners;
+    #IF {"$CombatBusyCheck[OWNER]" == ""} {
+        _combat_busy_check_stop;
+    };
+};
+
+#NOP {CombatBusyCheck[OWNER] = the waiting owners; a T<n> / W<n> owner whose task / walk is gone is dropped here.};
+#ALIAS _combat_busy_check_owners {
+    #LOCAL list {};
+    #LOCAL o {};
+    #LOCAL n {};
+    #IF {&{CombatBusyCheck[WAIT]}} {
+        #FOREACH {*CombatBusyCheck[WAIT][]} {o} {
+            #LOCAL gone {0};
+            #IF {"$o" == "T%+1..d"} {
+                #LOCAL n {$o};
+                #REPLACE {n} {T} {};
+                #IF {&{Task[MODULE]} == 0 || "$Task[GEN]" !== "$n"} {
+                    #LOCAL gone {1};
+                };
+            };
+            #ELSEIF {"$o" == "W%+1..d"} {
+                #LOCAL n {$o};
+                #REPLACE {n} {W} {};
+                #IF {"$Travel[WALK]" !== "$n"} {
+                    #LOCAL gone {1};
+                };
+            };
+            #IF {$gone} {
+                Debug {[CombatBusyCheck] $o 已结束，移除等待。};
+                #LINE QUIET {#UNDELAY {combat_busy_check_timeout_$o}};
+                #UNVARIABLE {CombatBusyCheck[WAIT][$o]};
+            };
+            #ELSEIF {"$list" == ""} {
+                #LOCAL list {$o};
+            };
+            #ELSE {
+                #LOCAL list {$list;$o};
+            };
+        };
+    };
+    #VARIABLE {CombatBusyCheck[OWNER]} {$list};
+};
+
+#ALIAS _combat_busy_check_stop {
+    #LINE QUIET {#UNDELAY {combat_busy_check_round}};
+    #LOCAL o {};
+    #IF {&{CombatBusyCheck[WAIT]}} {
+        #FOREACH {*CombatBusyCheck[WAIT][]} {o} {
+            #LINE QUIET {#UNDELAY {combat_busy_check_timeout_$o}};
+        };
+        #UNVARIABLE {CombatBusyCheck[WAIT]};
+    };
+    #IF {"$CombatBusyCheck[SEQ]" != ""} {
+        _command_withdraw {C$CombatBusyCheck[SEQ]};
+    };
+    #VARIABLE {CombatBusyCheck[SEQ]} {};
+    #VARIABLE {CombatBusyCheck[OWNER]} {};
+    #VARIABLE {CombatBusyCheck[FREE]} {0};
+    #VARIABLE {CombatBusyCheck[REFUSED]} {};
+    #VARIABLE {CombatBusyCheck[BARE]} {0};
+};
+
+#NOP {surrender when the last round was refused for a fight, Char[State] says fight, or a kill attempt came since the};
+#NOP {last free round (KILL_AT: the kill attempt sets no state). A needless surrender is harmless: its no-fight answer};
+#NOP {clears Char[State][combat]. Surrender and probe go out in one CE call (no surrender port: the probe alone; no probe};
+#NOP {port: nothing, core/core.tin reported it at load). The probe is queued as C<seq> (withdrawn when the loop stops);};
+#NOP {GATE records the throttle close count: a close since then may have cleared the probe, so the round is not taken as};
+#NOP {free (D4).};
+#ALIAS _combat_busy_check_probe {
+    #LOCAL surrender {0};
+    #IF {"$CombatBusyCheck[REFUSED]" == "COMBAT" || "$Char[State][combat]" == "1" || "$CombatBusyCheck[KILL_AT]" != ""} {
+        #LOCAL surrender {1};
+    };
+    #VARIABLE {CombatBusyCheck[FREE]} {0};
+    #VARIABLE {CombatBusyCheck[REFUSED]} {};
+    #VARIABLE {CombatBusyCheck[BARE]} {@Math{1 - $surrender}};
+    #VARIABLE {CombatBusyCheck[GATE]} {@CommandGateCloses{}};
+    #LOCAL own_prev {};
+    #IF {&{OwnCtx}} {
+        #LOCAL own_prev {$OwnCtx};
+    };
+    #NOP {The last probe may still be queued (a throttle close holds the queue): replace it, never pile them up.};
+    _command_withdraw {C$CombatBusyCheck[SEQ]};
+    #VARIABLE {OwnCtx} {C$CombatBusyCheck[SEQ]};
+    #IF {&{GamePort[BUSY_PROBE]} && "$GamePort[BUSY_PROBE]" != ""} {
+        #IF {$surrender && &{GamePort[SURRENDER]} && "$GamePort[SURRENDER]" != ""} {
+            CE {$GamePort[SURRENDER];$GamePort[BUSY_PROBE]};
+        } {
+            CE {$GamePort[BUSY_PROBE]};
+        };
+    };
+    #VARIABLE {OwnCtx} {$own_prev};
+    #LINE QUIET {#UNDELAY {combat_busy_check_round}};
+    #DELAY {combat_busy_check_round} {_combat_busy_check_round} {$CombatBusyCheck[INTERVAL]};
+};
+
+#NOP {The loop is released before ON_READY runs, so a handler may cancel or start a check itself.};
+#ALIAS _combat_busy_check_round {
+    #IF {"$CombatBusyCheck[SEQ]" == ""} {
+        #RETURN;
+    };
+    _combat_busy_check_owners;
+    #IF {"$CombatBusyCheck[OWNER]" == ""} {
+        _combat_busy_check_stop;
+        #RETURN;
+    };
+    #IF {"$CombatBusyCheck[FREE]" != "1" || "$CombatBusyCheck[REFUSED]" != ""
+        || "@CommandGateCloses{}" !== "$CombatBusyCheck[GATE]"} {
+        _combat_busy_check_probe;
+        #RETURN;
+    };
+    #VARIABLE {CombatBusyCheck[KILL_AT]} {};
+    #LOCAL run {};
+    #LOCAL o {};
+    #FOREACH {*CombatBusyCheck[WAIT][]} {o} {
+        #LIST {run} {ADD} {{$CombatBusyCheck[WAIT][$o][READY]}};
+    };
+    _combat_busy_check_stop;
+    #LOCAL h {};
+    #FOREACH {$run[%*]} {h} {
+        $h;
+    };
+};
+
+#ALIAS _combat_busy_check_timeout {
+    #IF {&{CombatBusyCheck[WAIT][%1]} == 0} {
+        #RETURN;
+    };
+    #LOCAL handler {$CombatBusyCheck[WAIT][%1][TIMEOUT]};
+    #UNVARIABLE {CombatBusyCheck[WAIT][%1]};
+    _combat_busy_check_owners;
+    #IF {"$CombatBusyCheck[OWNER]" == ""} {
+        _combat_busy_check_stop;
+    };
+    $handler;
+};
+
+#NOP {@CombatSuspected{}: 1 while a fight or busy is known or suspected: Char[State][combat] / [busy], or a kill};
+#NOP {attempt since the last free round (KILL_AT). A ghost is never suspected (user Q4, 2026-10-25). The task gate};
+#NOP {(pkg/pkg_task.tin) and a walk start (pkg/pkg_travel.tin) read it.};
+#FUNCTION CombatSuspected {
+    #IF {"$Char[State][dead]" == "1"} {
+        #RETURN 0;
+    };
+    #IF {"$Char[State][combat]" == "1" || "$Char[State][busy]" == "1" || "$CombatBusyCheck[KILL_AT]" != ""} {
+        #RETURN 1;
+    };
+    #RETURN 0;
+};
+
+#NOP {hook-leaf Events[KILL][ATTEMPT] Hooks[KILL][ATTEMPT][combat_busy_check] 33 after:security? -- the fight emergency exit decides first, and KILL_AT is set before the travel pause probes, so that probe already surrenders};
+#NOP {A kill attempt while a round is in flight vetoes that round, even after its free answer (surrender stops an NPC};
+#NOP {only briefly; it may attack again before the round ends): the round probes again, with surrender.};
+#EVENT {VARIABLE UPDATED Hooks[KILL][ATTEMPT][combat_busy_check]} {
+    #VARIABLE {CombatBusyCheck[KILL_AT]} {@Epoch{}};
+    #IF {"$CombatBusyCheck[SEQ]" != ""} {
+        #VARIABLE {CombatBusyCheck[FREE]} {0};
+        #VARIABLE {CombatBusyCheck[REFUSED]} {COMBAT};
+    };
+};
+
+#NOP {D24: a round whose probe was bare (no fight suspected) ends soon after its un_busy answer, not at the};
+#NOP {end of the round: a busy wait then costs one answer, not a whole INTERVAL. An exercise refusal glued to the same};
+#NOP {burst still vetoes it (the early round waits up to 1 s).};
+#EVENT {VARIABLE UPDATED Hooks[state_updated][un_busy][combat_busy_check]} {
+    #IF {"$CombatBusyCheck[SEQ]" == ""} {
+        #RETURN;
+    };
+    #VARIABLE {CombatBusyCheck[FREE]} {1};
+    #IF {"$CombatBusyCheck[BARE]" == "1" && "$CombatBusyCheck[REFUSED]" == ""} {
+        #VARIABLE {CombatBusyCheck[BARE]} {0};
+        #LOCAL early {1};
+        #IF {$CombatBusyCheck[INTERVAL] < 1} {
+            #LOCAL early {$CombatBusyCheck[INTERVAL]};
+        };
+        #LINE QUIET {#UNDELAY {combat_busy_check_round}};
+        #DELAY {combat_busy_check_round} {_combat_busy_check_round} {$early};
+    };
+};
+
+#NOP {WORLD NO_COMBAT (pkg/event_bus/): in a no-exercise room the busy probe never answers un_busy; without a};
+#NOP {combat refusal the round counts as free there (user Q3 (a), 2026-10-25: no fight happens in such a room).};
+#EVENT {VARIABLE UPDATED Hooks[WORLD][NO_COMBAT][combat_busy_check]} {
+    #IF {"$CombatBusyCheck[SEQ]" == ""} {
+        #RETURN;
+    };
+    #VARIABLE {CombatBusyCheck[FREE]} {1};
+};
+
+#NOP {A fight refusal outranks a busy one in the same round: it decides whether the next probe surrenders.};
+#EVENT {VARIABLE UPDATED Hooks[state_updated][exercise_refused][combat_busy_check]} {
+    #IF {"$CombatBusyCheck[SEQ]" == "" || "$CombatBusyCheck[REFUSED]" == "COMBAT"} {
+        #RETURN;
+    };
+    #VARIABLE {CombatBusyCheck[REFUSED]} {$Hooks[state_updated][exercise_refused][combat_busy_check]};
+};

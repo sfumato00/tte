@@ -1,0 +1,6 @@
+#NOP Event Bus;
+#NOP {Engine part only (task 10-09-oss-c1-decouple S3): tt++ system, program, session and I/O events. The};
+#NOP {game's server-text pattern files are READ by the overlay (Config[OVERLAY]) as class event_bus too.};
+
+class_read {event_bus} {./pkg/event_bus/event_bus_system.tin};
+class_read {event_bus} {./pkg/event_bus/event_bus.tin};

@@ -1,0 +1,295 @@
+#NOP mission module;
+
+#NOP {Hot reload (E4): Mission is the live mission's per-run state; a reload keeps all of it (without creating};
+#NOP {Mission at boot when idle), and what a mission file sets at load (SEQ, NAME, REPEAT) applies from the next};
+#NOP {mission load. Without this, replaying a root-style mission file wipes NAME / FILE / CURRENT / ACTIVE_TASK};
+#NOP {and stalls the running mission.};
+state_keep {Mission};
+
+#NOP {Graceful-shutdown registry (task 10-09-oss-c1-decouple S7, decision D4): a mission <name> accepts};
+#NOP {mission shutdown <name> when the overlay initialises its process-lifetime latch MissionControl[SHUTDOWN][<NAME>]};
+#NOP {(name upper-cased) to 0. The engine defines no latch: an unset key means not registered. The loaded mission};
+#NOP {module names its handler in Mission[SHUTDOWN_HANDLER] (docs/task-workflow.md "Mission graceful shutdown").};
+
+#NOP {Failure budget (task 10-25-fh-mission-failure-budget, user decision 3 (b)): a repeating mission stops after};
+#NOP {this many consecutive rounds in which every task ended ABORT.};
+#VARIABLE {MissionControl[ABORT_ROUND_LIMIT]} {3};
+#NOP {Hot reload: MissionControl is owned by class mission, so keep runtime shutdown latches across reload without};
+#NOP {creating MissionControl[SHUTDOWN] at boot (unset keys stay unregistered).};
+state_keep {MissionControl[SHUTDOWN]};
+
+#ALIAS mi {
+    mission %0;
+};
+
+#ALIAS mission {
+    #SWITCH {"%1"} {
+
+        #CASE {""} {
+            #VARIABLE Mission;
+        };
+
+        #CASE {"off"} {
+            mission_end;
+        };
+
+        #CASE {"shutdown"} {
+            mission_shutdown {%2};
+        };
+
+        #DEFAULT {
+            #NOP {Halt gate (task 10-24-fault-halt-across-reconnect E3): refused before anything is loaded or stopped.};
+            #IF {"@FaultHalted{}" == "1"} {
+                fault_start_refused {mi %1};
+                #RETURN;
+            };
+            #IF {"@DrainLatched{}" == "1"} {
+                Info {[drain] 重启前排空中：不启动 mi %1（drain off 解除）。};
+                #RETURN;
+            };
+            #IF {"@ResumeClaimed{}" == "1"} {
+                Info {[resume] 恢复接管中：忽略默认启动 mi %1。};
+                #RETURN;
+            };
+            #LOCAL {shutdown_key} {};
+            #FORMAT {shutdown_key} {%u} {%1};
+            #IF {"$MissionControl[SHUTDOWN][$shutdown_key]" == "1"} {
+                Info {[mission] %1 shutdown 已锁定，本进程不再启动新一轮 %1 mission。};
+                #RETURN;
+            };
+            mission_load %1;
+            mission_run;
+        };
+    };
+};
+
+#ALIAS {mission_shutdown} {
+    #LOCAL {name} {%1};
+    #LOCAL {key} {};
+    #FORMAT {key} {%u} {$name};
+    #IF {"$name" == "" || &{MissionControl[SHUTDOWN][$key]} == 0} {
+        Error {[mission] mission "$name" 未注册 graceful shutdown（overlay 未初始化 MissionControl[SHUTDOWN][$key]）。};
+        #RETURN;
+    };
+
+    #VARIABLE {MissionControl[SHUTDOWN][$key]} {1};
+    #IF {"@ResumeReady{}" == "1"} {
+        resume_checkpoint_save {transition};
+    };
+
+    #IF {&{Mission[NAME]} == 0 || "$Mission[NAME]" != "$name"} {
+        #NOP {A plan of the same name shares the latch (pkg/pkg_plan.tin refuses plan <name> while it is 1) and};
+        #NOP {names its own handler in Plan[SHUTDOWN_HANDLER] (docs/task-workflow.md "Mission graceful shutdown").};
+        #IF {&{Plan[NAME]} && "$Plan[NAME]" === "$name"} {
+            #IF {&{Plan[SHUTDOWN_HANDLER]} == 0 || "$Plan[SHUTDOWN_HANDLER]" == ""} {
+                Error {[mission] $name plan 未提供 shutdown handler。};
+                #RETURN;
+            };
+            #LOCAL {plan_handler} {$Plan[SHUTDOWN_HANDLER]};
+            $plan_handler;
+            #RETURN;
+        };
+        Info {[mission] $name shutdown 已锁定；当前没有活动的 $name mission。};
+        #RETURN;
+    };
+
+    #IF {&{Mission[SHUTDOWN_HANDLER]} == 0 || "$Mission[SHUTDOWN_HANDLER]" == ""} {
+        Error {[mission] $name mission 未提供 shutdown handler。};
+        #RETURN;
+    };
+
+    #LOCAL {handler} {$Mission[SHUTDOWN_HANDLER]};
+    $handler;
+};
+
+#ALIAS mission_load {
+    #LOCAL name {%1};
+    #NOP {Plan and mission exclude each other (pkg/pkg_plan.tin). Guarded: plan_stop is unknown without pkg_plan.};
+    #IF {&{Plan[NAME]}} {
+        plan_stop;
+    };
+    Info {开启 使命 $name 模块};
+    #VARIABLE {Mission[NAME]} {$name};
+    class_read {mission_module} {./missions/mission_$name.tin};
+    #NOP {Root-style modules may discard the seeded name; preserve explicit module names.};
+    #IF {&{Mission[NAME]} == 0} {
+        #VARIABLE {Mission[NAME]} {$name};
+    };
+    #IF {"$Mission[NAME]" == ""} {
+        #VARIABLE {Mission[NAME]} {$name};
+    };
+    #NOP {The file name restarts this mission (mi $Mission[FILE], a preempter's resume): a module may set};
+    #NOP {its own NAME (mission_acquire_sl_books.tin says acquire SL books), so NAME alone can start another mission.};
+    #VARIABLE {Mission[FILE]} {$name};
+    #VARIABLE Mission[CURRENT] 1;
+    #LIST Mission[SEQ] SIZE Mission[N];
+    #NOP {Set after the READ: a root-style module replaces the whole Mission root. Every mi <name> starts afresh.};
+    #VARIABLE {Mission[ABORT_ROUNDS]} {0};
+    _mission_round_reset;
+    #IF {"@ResumeReady{}" == "1"} {
+        resume_checkpoint_save {transition};
+    };
+};
+
+#NOP {Round state of the failure budget. A round is one pass over Mission[SEQ] (CURRENT 1 .. N).};
+#ALIAS {_mission_round_reset} {
+    #VARIABLE {Mission[ROUND_ENDS]} {0};
+    #VARIABLE {Mission[ROUND_OK]} {0};
+    #VARIABLE {Mission[ROUND_ABORTS]} {};
+};
+
+#NOP {_mission_record_end RESULT NAME REASON: one mission task end, from the teardown subscriber. ABORT, and a TIMEOUT};
+#NOP {of an ABORT (REASON is the earlier latch), is a failure; any other end marks the round and resets the count.};
+#ALIAS {_mission_record_end} {
+    #MATH {Mission[ROUND_ENDS]} {$Mission[ROUND_ENDS] + 1};
+    #IF {"%1" === "ABORT" || ("%1" === "TIMEOUT" && "%3" === "ABORT")} {
+        #IF {"$Mission[ROUND_ABORTS]" === ""} {
+            #VARIABLE {Mission[ROUND_ABORTS]} {%2=%1/%3};
+        } {
+            #VARIABLE {Mission[ROUND_ABORTS]} {$Mission[ROUND_ABORTS], %2=%1/%3};
+        };
+        #RETURN;
+    };
+    #VARIABLE {Mission[ROUND_OK]} {1};
+    #VARIABLE {Mission[ABORT_ROUNDS]} {0};
+};
+
+#ALIAS mission_end {
+    Info {卸载 使命 $Mission[NAME] 模块};
+    mission_unload;
+    task off;
+    #IF {&{Task[MODULE]} == 0 && "@ResumeReady{}" == "1"} {
+        resume_checkpoint_save {transition};
+    };
+};
+
+#ALIAS mission_unload {
+    #UNDELAY {delay_mission_next_task};
+    class_kill {mission_module};
+    #UNVARIABLE Mission;
+    #VARIABLE {Events[mission][complete]} 1;
+};
+
+#ALIAS mission_run {
+    #IF {&{Mission[NAME]} == 0} {
+        Debug {[mission] 忽略运行请求: 当前没有活动使命。};
+        #RETURN;
+    };
+    #IF {"$Mission[NAME]" == ""} {
+        Debug {[mission] 忽略运行请求: 当前没有活动使命。};
+        #RETURN;
+    };
+
+    #IF {$Mission[CURRENT] > $Mission[N]} {
+        #IF {$Mission[REPEAT]} {
+            #IF {$Mission[ROUND_ENDS] > 0 && $Mission[ROUND_OK] == 0} {
+                #MATH {Mission[ABORT_ROUNDS]} {$Mission[ABORT_ROUNDS] + 1};
+            };
+            #IF {$Mission[ABORT_ROUNDS] >= $MissionControl[ABORT_ROUND_LIMIT]} {
+                Error {[mission] $Mission[FILE] 连续 $Mission[ABORT_ROUNDS] 轮所有任务均 ABORT，停止使命。最后一轮: $Mission[ROUND_ABORTS]};
+                mission_end;
+                #RETURN;
+            };
+            _mission_round_reset;
+            #VARIABLE Mission[CURRENT] 1;
+            #DELAY delay_mission_new_round {
+                mission_run;
+            } 3;
+        } {
+            mission_end;
+        };
+        #RETURN;
+    };
+    #LOCAL _task {$Mission[SEQ][$Mission[CURRENT]]};
+    #MATH Mission[CURRENT] {$Mission[CURRENT] + 1};
+    #UNVARIABLE {Mission[ACTIVE_TASK]};
+    #VARIABLE {Mission[STEP_STARTING]} {1};
+    Info {开始 任务 $_task};
+    task $_task;
+    #UNVARIABLE {Mission[STEP_STARTING]};
+
+    #IF {&{Task[NAME]} == 0} {
+        Error {[mission] 无法取得已启动任务名称: $_task};
+        #RETURN;
+    };
+    #IF {"$Task[NAME]" == ""} {
+        Error {[mission] 已启动任务名称为空: $_task};
+        #RETURN;
+    };
+    #VARIABLE {Mission[ACTIVE_TASK]} {$Task[NAME]};
+    #IF {"@ResumeReady{}" == "1"} {
+        resume_checkpoint_save {transition};
+    };
+};
+
+#NOP Replace a mission-owned task without losing the active sequence slot.;
+#NOP Task modules must use this instead of `task ...` when a server event selects;
+#NOP a more specific task implementation at runtime.;
+#ALIAS {mission_task_replace} {
+    #LOCAL {previous_task} {};
+    #LOCAL {mission_owned} {0};
+
+    #NOP {A task that is ending (task off, a preempt, a failed condition) must not turn itself into another one: that};
+    #NOP {would resurrect it (task 10-23-fh-task-lifecycle E3). The literal compare also holds without pkg_task.};
+    #IF {&{Task[MODULE]} && "@TaskEnding{}" == "1"} {
+        Warn {[mission] 任务正在结束，不替换: %1 %2 %3};
+        #RETURN;
+    };
+
+    #IF {&{Task[NAME]}} {
+        #LOCAL {previous_task} {$Task[NAME]};
+    };
+    #IF {&{Mission[ACTIVE_TASK]}
+        && "$Mission[ACTIVE_TASK]" == "$previous_task"} {
+        #LOCAL {mission_owned} {1};
+    };
+
+    task {%1} {%2} {%3} {%4};
+
+    #IF {!$mission_owned} {
+        #RETURN;
+    };
+    #IF {&{Mission[ACTIVE_TASK]} == 0
+        || "$Mission[ACTIVE_TASK]" != "$previous_task"} {
+        Debug {[mission] 任务替换完成，但使命活动项已改变: previous=$previous_task};
+        #RETURN;
+    };
+    #IF {&{Task[NAME]} == 0 || "$Task[NAME]" == ""} {
+        Error {[mission] 无法取得替换后的任务名称: %0};
+        #RETURN;
+    };
+
+    #VARIABLE {Mission[ACTIVE_TASK]} {$Task[NAME]};
+    Debug {[mission] 当前任务替换: $previous_task -> $Task[NAME]};
+};
+
+#NOP {A REPLACED end never advances the mission: the successor took over (mission_task_replace moves ACTIVE_TASK to};
+#NOP {it once task returns; an operator task ... detaches it, the mission waits as before).};
+#NOP {hook-leaf Events[TASK][TEARDOWN][COMPLETED] Hooks[TASK][TEARDOWN][COMPLETED][mission] 20};
+#EVENT {VARIABLE UPDATED Hooks[TASK][TEARDOWN][COMPLETED][mission]} {
+    #IF {"$Events[TASK][TEARDOWN][RESULT]" === "REPLACED"} {
+        Debug {[mission] 任务被替换，不推进使命: $Events[TASK][TEARDOWN][NAME]};
+        #RETURN;
+    };
+    #IF {&{Mission[ACTIVE_TASK]} == 0} {
+        Debug {[mission] 忽略非使命任务结束: $Events[TASK][TEARDOWN][NAME]};
+        #RETURN;
+    };
+    #IF {&{Events[TASK][TEARDOWN][NAME]} == 0} {
+        Debug {[mission] 忽略缺少任务名称的 teardown。};
+        #RETURN;
+    };
+    #IF {"$Events[TASK][TEARDOWN][NAME]" != "$Mission[ACTIVE_TASK]"} {
+        Debug {[mission] 忽略非当前任务结束: expected=$Mission[ACTIVE_TASK], actual=$Events[TASK][TEARDOWN][NAME]};
+        #RETURN;
+    };
+
+    _mission_record_end {$Events[TASK][TEARDOWN][RESULT]} {$Events[TASK][TEARDOWN][NAME]} {$Events[TASK][TEARDOWN][REASON]};
+    #UNVARIABLE {Mission[ACTIVE_TASK]};
+    Info {[mission] 任务结束，进行下一个任务。};
+    #NOP Defer briefly so teardown event propagation can finish before loading.;
+    #UNDELAY {delay_mission_next_task};
+    #DELAY {delay_mission_next_task} {
+        mission_run;
+    } {0.1};
+};

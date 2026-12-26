@@ -1,0 +1,35 @@
+#CLASS math OPEN;
+
+#FUNCTION Ceiling {
+    #LOCAL f_x {%1};
+    #LOCAL i_x {};
+    #FORMAT i_x {%d} {$f_x};
+    #IF {$f_x > $i_x} {
+        #MATH {i_x} {$i_x + 1};
+    };
+    #RETURN $i_x;
+}
+
+#FUNCTION Floor {
+    #LOCAL x {%1};
+    #FORMAT x {%d} {$x};
+    #RETURN $x;
+}
+
+#FUNCTION Max {
+    #IF {%1 < %2} {#RETURN {%2};} {#RETURN {%1};};
+};
+
+#FUNCTION Min {
+    #IF {%1 > %2} {#RETURN {%2};} {#RETURN {%1};};
+};
+
+#FUNCTION {Rnd} {#MATH {result} {1 d (%2 - %1 + 1) + %1 - 1}};
+
+#FUNCTION Math {
+    #LOCAL ret 0;
+    #MATH ret {%1};
+    #RETURN {$ret};
+};
+
+#CLASS math CLOSE;

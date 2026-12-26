@@ -1,0 +1,820 @@
+#NOP {Rollout work-intent auto-resume engine (ResumeCkpt v1, D-CTRL-005).};
+#NOP {Persists atomic per-session checkpoints under $(Config[STATE_ROOT])/resume/<session>.tin via};
+#NOP {scripts/resume_marker.sh (mode 0600, temp + mv, zero state.db writes) on work/safety transitions};
+#NOP {and drain flush. On restart, Hooks[INITIATION][COMPLETE][resume_claim] (order 7) claims a fresh};
+#NOP {checkpoint before default starters (or restores FaultHalt), and [resume_run] (order 45) restores};
+#NOP {shutdown latches and adapter extras, consumes the checkpoint once (crash-loop guard), dispatches};
+#NOP {the saved mission/plan/task, and journals EventLog kind="resume". Resident (core/core.tin).};
+
+#IF {&{Resume} == 0} {
+    #VARIABLE {Resume} {
+        {BOOT_DONE} {0}
+        {CLAIMED} {0}
+        {DISPATCHING} {0}
+        {RESTORING_PLAN} {0}
+        {TTL_DEFAULT} {900}
+        {LAST_SIG} {}
+        {POLICY_OUT} {}
+        {EXTRA_OUT} {}
+        {EXTRA_IN} {}
+        {DRAIN_SNAP} {}
+    };
+    state_keep {Resume[BOOT_DONE]};
+    state_keep {Resume[CLAIMED]};
+    state_keep {Resume[DISPATCHING]};
+    state_keep {Resume[RESTORING_PLAN]};
+    state_keep {Resume[LAST_SIG]};
+    state_keep {Resume[POLICY_OUT]};
+    state_keep {Resume[EXTRA_OUT]};
+    state_keep {Resume[EXTRA_IN]};
+    state_keep {Resume[DRAIN_SNAP]};
+};
+state_keep {ResumeCkpt};
+
+#NOP {@ResumeReady{}: 1 when pkg_resume is loaded. Callers test "@ResumeReady{}" == "1" so standalone};
+#NOP {tests without this module never emit an unknown alias.};
+#FUNCTION {ResumeReady} {
+    #RETURN {1};
+};
+
+#NOP {@ResumeClaimed{}: 1 between resume_claim (order 7) and resume_run (order 45) when a fresh};
+#NOP {checkpoint owns startup; suppresses default order-10/40 mi / plan / task starters cleanly.};
+#FUNCTION {ResumeClaimed} {
+    #IF {"$Resume[CLAIMED]" == "1"} {
+        #RETURN {1};
+    };
+    #RETURN {0};
+};
+
+#NOP {@ResumeRestoringPlan{}: 1 while resume_run is inside plan_start so plan_start applies saved};
+#NOP {plan progress flags after reading the plan file and before the first planner_eval.};
+#FUNCTION {ResumeRestoringPlan} {
+    #IF {"$Resume[RESTORING_PLAN]" == "1"} {
+        #RETURN {1};
+    };
+    #RETURN {0};
+};
+
+#NOP {@ResumeSessionId{}: safe session id (SessionEnd[TMUX], else @EventLogLogin{}), validated against};
+#NOP {^[A-Za-z0-9_.-]{1,64}$ without traversal. Empty without Config[STATE_ROOT] or a valid session id.};
+#FUNCTION {ResumeSessionId} {
+    #IF {&{Config[STATE_ROOT]} == 0 || "$Config[STATE_ROOT]" == "" || "$Config[STATE_ROOT]" == "%*'%*"} {
+        #RETURN {};
+    };
+    #LOCAL {_sid} {};
+    #IF {&{SessionEnd[TMUX]} && "$SessionEnd[TMUX]" != ""} {
+        #LOCAL {_sid} {$SessionEnd[TMUX]};
+    };
+    #ELSE {
+        #LOCAL {_login} {@EventLogLogin{}};
+        #IF {"$_login" != "" && "$_login" !== "nouser" && "$_login" != "@%*"} {
+            #LOCAL {_sid} {$_login};
+        };
+    };
+    #IF {"$_sid" == "" || "$_sid" === "." || "$_sid" === ".." || "$_sid" == "%*..%*" || "$_sid" == "-%*"} {
+        #RETURN {};
+    };
+    #IF {"$_sid" != "{^[A-Za-z0-9_.-]{1,64}$}"} {
+        #RETURN {};
+    };
+    #RETURN {$_sid};
+};
+
+#NOP {@ResumeMarkerPath{}: $(Config[STATE_ROOT])/resume/<session>.tin, or empty without a valid id.};
+#FUNCTION {ResumeMarkerPath} {
+    #LOCAL {_sid} {@ResumeSessionId{}};
+    #IF {"$_sid" == ""} {
+        #RETURN {};
+    };
+    #RETURN {$Config[STATE_ROOT]/resume/$_sid.tin};
+};
+
+#NOP {@_ResumeInitIncomplete{}: 1 when the session has not finished login/initiation (Session[READY] != 1, or};
+#NOP {GamePort[LOGIN_MODULE] is configured and Events[INITIATION][COMPLETE] != 1). Safe in standalone tests};
+#NOP {without pkg_session or a login module (returns 0).};
+#FUNCTION {_ResumeInitIncomplete} {
+    #IF {&{Session[READY]} && "$Session[READY]" != "1"} {
+        #RETURN {1};
+    };
+    #IF {&{GamePort[LOGIN_MODULE]} && "$GamePort[LOGIN_MODULE]" != ""} {
+        #IF {&{Events[INITIATION][COMPLETE]} == 0 || "$Events[INITIATION][COMPLETE]" != "1"} {
+            #RETURN {1};
+        };
+    };
+    #RETURN {0};
+};
+
+#NOP {@_ResumeSpecValid{{spec}}: 1 for a safe mi / plan / task start spec, else 0.};
+#FUNCTION {_ResumeSpecValid} {
+    #LOCAL {_sp} {%1};
+    #IF {"$_sp" == ""} {
+        #RETURN {0};
+    };
+    #IF {"$_sp" == "{^(?:mi|plan|task) (?:off|end|shutdown)(?: .*)?$}"} {
+        #RETURN {0};
+    };
+    #IF {"$_sp" == "{^(?:mi [A-Za-z0-9_]+|plan [a-z0-9_]+|task [A-Za-z0-9_]+(?: [A-Za-z0-9_]+){0,3})$}"} {
+        #RETURN {1};
+    };
+    #RETURN {0};
+};
+
+#NOP {@_ResumeSanitizeVar{name}: read variable by name and strip control/metacharacters for safe persistence.};
+#FUNCTION {_ResumeSanitizeVar} {
+    #LOCAL {_rs} {};
+    #IF {&{%1}} {
+        #LOCAL {_rs} {$%1};
+    };
+    #REPLACE {_rs} {\x7B} {};
+    #REPLACE {_rs} {\x7D} {};
+    #REPLACE {_rs} {\x23} {};
+    #REPLACE {_rs} {\x3B} {};
+    #REPLACE {_rs} {\x24} {};
+    #REPLACE {_rs} {\x40} {};
+    #REPLACE {_rs} {\x27} {};
+    #REPLACE {_rs} {\x22} {};
+    #REPLACE {_rs} {\x5C} {};
+    #REPLACE {_rs} {\x60} {};
+    #REPLACE {_rs} {\r} {};
+    #REPLACE {_rs} {\n} { };
+    #REPLACE {_rs} {\t} { };
+    #VARIABLE {_ResumeSanCtl} {0};
+    #REGEXP {$_rs} {{[\x01-\x1F\x7F]}} {
+        #VARIABLE {_ResumeSanCtl} {1};
+    };
+    #IF {$_ResumeSanCtl} {
+        #LOCAL {_rc} {0};
+        #LOCAL {_rch} {};
+        #LOOP {1} {31} {_rc} {
+            #FORMAT {_rch} {%a} {$_rc};
+            #REPLACE {_rs} {$_rch} {};
+        };
+        #FORMAT {_rch} {%a} {127};
+        #REPLACE {_rs} {$_rch} {};
+    };
+    #UNVARIABLE {_ResumeSanCtl};
+    #LOCAL {_rlen} {0};
+    #FORMAT {_rlen} {%L} {$_rs};
+    #IF {$_rlen > 200} {
+        #FORMAT {_rs} {%.200s} {$_rs};
+    };
+    #RETURN {$_rs};
+};
+
+#NOP {_resume_emit {sev} {work_kind} {spec} {status} {source} {policy} {mission_current}: journal one};
+#NOP {EventLog kind="resume" row when pkg_eventlog is loaded. Uses work_kind because EventLog reserves kind.};
+#ALIAS {_resume_emit} {
+    #IF {&{EventLog[DIR]} == 0} {
+        #RETURN;
+    };
+    #LOCAL {_sev} {%1};
+    #LOCAL {work_kind} {%2};
+    #LOCAL {spec} {%3};
+    #LOCAL {status} {%4};
+    #LOCAL {source} {%5};
+    #LOCAL {policy} {%6};
+    #LOCAL {mission_current} {%7};
+    EventLog {resume} {$_sev} {work_kind;spec;status;source;policy;mission_current};
+};
+
+#NOP {_resume_capture {source}: populate ResumeCkpt from current live Mission / Plan / Task / Preempt,};
+#NOP {MissionControl[SHUTDOWN], FaultHalt, and optional GamePort[RESUME_POLICY|RESUME_EXTRA_SAVE].};
+#ALIAS {_resume_capture} {
+    #LOCAL {_src} {transition};
+    #IF {"%1" === "drain"} {
+        #LOCAL {_src} {drain};
+    };
+    #LOCAL {_ttl} {$Resume[TTL_DEFAULT]};
+    #IF {&{Config[RESUME_TTL]} && "$Config[RESUME_TTL]" == "{^[1-9][0-9]{0,6}$}"} {
+        #LOCAL {_ttl} {$Config[RESUME_TTL]};
+    };
+    #LOCAL {_kind} {idle};
+    #LOCAL {_spec} {};
+    #LOCAL {_cur} {};
+    #LOCAL {_rep} {0};
+
+    #IF {&{Mission[NAME]} && "$Mission[NAME]" != ""} {
+        #LOCAL {_mfile} {$Mission[NAME]};
+        #IF {&{Mission[FILE]} && "$Mission[FILE]" != ""} {
+            #LOCAL {_mfile} {$Mission[FILE]};
+        };
+        #LOCAL {_kind} {mission};
+        #LOCAL {_spec} {mi $_mfile};
+        #LOCAL {_c} {1};
+        #IF {&{Mission[CURRENT]} && "$Mission[CURRENT]" == "{^[0-9]+$}"} {
+            #LOCAL {_c} {$Mission[CURRENT]};
+        };
+        #NOP {mission_run increments Mission[CURRENT] before launching step k, so while ACTIVE_TASK is live};
+        #NOP {the active step is CURRENT - 1; after teardown it is CURRENT.};
+        #IF {&{Mission[ACTIVE_TASK]} && "$Mission[ACTIVE_TASK]" != "" && $_c > 1} {
+            #MATH {_c} {$_c - 1};
+        };
+        #IF {&{Mission[N]} && "$Mission[N]" == "{^[1-9][0-9]*$}" && $_c > $Mission[N]} {
+            #IF {&{Mission[REPEAT]} && "$Mission[REPEAT]" == "1"} {
+                #LOCAL {_c} {1};
+            } {
+                #LOCAL {_c} {$Mission[N]};
+            };
+        };
+        #IF {$_c < 1} {
+            #LOCAL {_c} {1};
+        };
+        #LOCAL {_cur} {$_c};
+        #IF {&{Mission[REPEAT]} && "$Mission[REPEAT]" == "1"} {
+            #LOCAL {_rep} {1};
+        };
+    };
+    #ELSEIF {&{Plan[NAME]} && "$Plan[NAME]" != ""} {
+        #LOCAL {_kind} {plan};
+        #LOCAL {_spec} {plan $Plan[NAME]};
+    };
+    #ELSEIF {&{Task[MODULE]} && &{Task[SPEC]} && "$Task[SPEC]" != "" && "@TaskEnding{}" != "1"} {
+        #LOCAL {_kind} {task};
+        #LOCAL {_spec} {task $Task[SPEC]};
+    };
+    #ELSEIF {&{Preempt[OWNER]} && "$Preempt[OWNER]" != "" && &{Preempt[RESUME]} && "$Preempt[RESUME]" != ""} {
+        #IF {"$Preempt[RESUME]" == "mi %+"} {
+            #LOCAL {_kind} {mission};
+            #LOCAL {_spec} {$Preempt[RESUME]};
+        };
+        #ELSEIF {"$Preempt[RESUME]" == "plan %+"} {
+            #LOCAL {_kind} {plan};
+            #LOCAL {_spec} {$Preempt[RESUME]};
+        };
+        #ELSEIF {"$Preempt[RESUME]" == "task %+"} {
+            #LOCAL {_kind} {task};
+            #LOCAL {_spec} {$Preempt[RESUME]};
+        };
+    };
+
+    #IF {"$_kind" != "idle" && @_ResumeSpecValid{{$_spec}} == 0} {
+        #LOCAL {_kind} {idle};
+        #LOCAL {_spec} {};
+        #LOCAL {_cur} {};
+        #LOCAL {_rep} {0};
+    };
+
+    #LOCAL {_sd_raw} {};
+    #LOCAL {_sd_tbl} {};
+    #IF {&{MissionControl[SHUTDOWN]}} {
+        #LOCAL {_sk} {};
+        #FOREACH {*MissionControl[SHUTDOWN][%*]} {_sk} {
+            #IF {"$_sk" == "{^[A-Z0-9_]{1,32}$}" && "$MissionControl[SHUTDOWN][$_sk]" == "1"} {
+                #LOCAL {_sd_tbl[$_sk]} {1};
+                #IF {"$_sd_raw" == ""} {
+                    #LOCAL {_sd_raw} {$_sk=1};
+                } {
+                    #LOCAL {_sd_raw} {$_sd_raw,$_sk=1};
+                };
+            };
+        };
+    };
+
+    #LOCAL {_fc} {};
+    #LOCAL {_fr} {};
+    #LOCAL {_fw} {};
+    #LOCAL {_fa} {};
+    #LOCAL {_fb} {};
+    #LOCAL {_fh_tbl} {};
+    #IF {"@FaultHalted{}" == "1"} {
+        #IF {&{FaultHalt[CODE]} && "$FaultHalt[CODE]" == "{^[A-Z0-9_]{1,64}$}"} {
+            #LOCAL {_fc} {$FaultHalt[CODE]};
+        };
+        #IF {"$_fc" != ""} {
+            #LOCAL {_fr} {@_ResumeSanitizeVar{FaultHalt[REASON]}};
+            #IF {&{FaultHalt[WORK]} && @_ResumeSpecValid{{$FaultHalt[WORK]}}} {
+                #LOCAL {_fw} {$FaultHalt[WORK]};
+            };
+            #IF {&{FaultHalt[AT]} && "$FaultHalt[AT]" == "{^[0-9]{1,12}$}"} {
+                #LOCAL {_fa} {$FaultHalt[AT]};
+            };
+            #IF {"@FaultBlocked{}" == "1"} {
+                #LOCAL {_fb} {1};
+            } {
+                #LOCAL {_fb} {0};
+            };
+            #LOCAL {_fh_tbl} {{CODE}{$_fc}{REASON}{$_fr}{WORK}{$_fw}{AT}{$_fa}{BLOCK}{$_fb}};
+        };
+    };
+
+    #LOCAL {_pol} {ok};
+    #IF {&{GamePort[RESUME_POLICY]} && "$GamePort[RESUME_POLICY]" != ""} {
+        #VARIABLE {Resume[POLICY_OUT]} {ok};
+        #LOCAL {_ph} {$GamePort[RESUME_POLICY]};
+        $_ph;
+        #IF {"$Resume[POLICY_OUT]" === "halt_aftermath" || "$Resume[POLICY_OUT]" === "halt_manual"} {
+            #LOCAL {_pol} {$Resume[POLICY_OUT]};
+        };
+    };
+
+    #LOCAL {_ex_raw} {};
+    #IF {&{GamePort[RESUME_EXTRA_SAVE]} && "$GamePort[RESUME_EXTRA_SAVE]" != ""} {
+        #VARIABLE {Resume[EXTRA_OUT]} {};
+        #LOCAL {_eh} {$GamePort[RESUME_EXTRA_SAVE]};
+        $_eh;
+        #IF {"$Resume[EXTRA_OUT]" == "{^[A-Za-z0-9_=:.,/|-]*$}" && "$Resume[EXTRA_OUT]" != "%*'%*"} {
+            #LOCAL {_ex_raw} {$Resume[EXTRA_OUT]};
+        };
+    };
+
+    #VARIABLE {ResumeCkpt} {
+        {VER} {1}
+        {SAVED_AT} {@Epoch{}}
+        {TTL} {$_ttl}
+        {SOURCE} {$_src}
+        {KIND} {$_kind}
+        {SPEC} {$_spec}
+        {MISSION_CURRENT} {$_cur}
+        {MISSION_REPEAT} {$_rep}
+        {SHUTDOWN} {$_sd_tbl}
+        {SHUTDOWN_RAW} {$_sd_raw}
+        {FAULT_HALT} {$_fh_tbl}
+        {FAULT_CODE} {$_fc}
+        {FAULT_REASON} {$_fr}
+        {FAULT_WORK} {$_fw}
+        {FAULT_AT} {$_fa}
+        {FAULT_BLOCK} {$_fb}
+        {POLICY} {$_pol}
+        {EXTRA} {}
+        {EXTRA_RAW} {$_ex_raw}
+    };
+};
+
+#NOP {_resume_persist {source} {force}: write ResumeCkpt to disk via scripts/resume_marker.sh.};
+#NOP {force=0 skips initial idle checkpoints and deduplicates unchanged transition signatures.};
+#ALIAS {_resume_persist} {
+    #LOCAL {_src} {%1};
+    #LOCAL {_force} {%2};
+    #LOCAL {_sid} {@ResumeSessionId{}};
+    #IF {"$_sid" == ""} {
+        #RETURN;
+    };
+    #IF {"$_src" === "drain" && "$ResumeCkpt[KIND]" === "idle" && "$ResumeCkpt[FAULT_CODE]" === ""
+        && "$ResumeCkpt[SHUTDOWN_RAW]" === "" && "$ResumeCkpt[POLICY]" === "ok"
+        && @_ResumeInitIncomplete{} == 1} {
+        resume_checkpoint_clear;
+        #VARIABLE {Resume[LAST_SIG]} {};
+        Info {[resume] 登录或初始化未完成，drain 跳过并清理 idle 检查点，重启后按默认入口启动。};
+        #RETURN;
+    };
+    #LOCAL {_sig_in} {$ResumeCkpt[KIND]|$ResumeCkpt[SPEC]|$ResumeCkpt[MISSION_CURRENT]|$ResumeCkpt[MISSION_REPEAT]|$ResumeCkpt[SHUTDOWN_RAW]|$ResumeCkpt[FAULT_CODE]|$ResumeCkpt[FAULT_REASON]|$ResumeCkpt[FAULT_WORK]|$ResumeCkpt[FAULT_AT]|$ResumeCkpt[FAULT_BLOCK]|$ResumeCkpt[POLICY]|$ResumeCkpt[EXTRA_RAW]};
+    #LOCAL {_sig} {};
+    #FORMAT {_sig} {%H} {$_sig_in};
+    #IF {"$_force" != "1"} {
+        #IF {"$Resume[LAST_SIG]" === "" && "$ResumeCkpt[KIND]" === "idle" && "$ResumeCkpt[SHUTDOWN_RAW]" === ""
+            && "$ResumeCkpt[FAULT_CODE]" === "" && "$ResumeCkpt[POLICY]" === "ok" && "$ResumeCkpt[EXTRA_RAW]" === ""} {
+            #RETURN;
+        };
+        #IF {"$_sig" === "$Resume[LAST_SIG]"} {
+            #RETURN;
+        };
+    };
+    #VARIABLE {Resume[LAST_SIG]} {$_sig};
+    #SYSTEM {bash ./scripts/resume_marker.sh write --root '$Config[STATE_ROOT]' '$_sid' 'VER=1' 'SAVED_AT=$ResumeCkpt[SAVED_AT]' 'TTL=$ResumeCkpt[TTL]' 'SOURCE=$_src' 'KIND=$ResumeCkpt[KIND]' 'SPEC=$ResumeCkpt[SPEC]' 'MISSION_CURRENT=$ResumeCkpt[MISSION_CURRENT]' 'MISSION_REPEAT=$ResumeCkpt[MISSION_REPEAT]' 'SHUTDOWN=$ResumeCkpt[SHUTDOWN_RAW]' 'FAULT_CODE=$ResumeCkpt[FAULT_CODE]' 'FAULT_REASON=$ResumeCkpt[FAULT_REASON]' 'FAULT_WORK=$ResumeCkpt[FAULT_WORK]' 'FAULT_AT=$ResumeCkpt[FAULT_AT]' 'FAULT_BLOCK=$ResumeCkpt[FAULT_BLOCK]' 'POLICY=$ResumeCkpt[POLICY]' 'EXTRA=$ResumeCkpt[EXTRA_RAW]'};
+    Debug {[resume] 已保存检查点（$_src：$ResumeCkpt[KIND] $ResumeCkpt[SPEC]）。};
+};
+
+#NOP {resume_checkpoint_save [transition|drain]: public save hook called on state transitions and drain.};
+#ALIAS {resume_checkpoint_save} {
+    #IF {@ReloadActive{}} {
+        #RETURN;
+    };
+    #LOCAL {_src} {transition};
+    #IF {"%1" === "drain"} {
+        #LOCAL {_src} {drain};
+    };
+    #IF {"$_src" !== "drain" && ("$Resume[CLAIMED]" == "1" || "$Resume[DISPATCHING]" == "1")} {
+        #RETURN;
+    };
+    #IF {"$_src" !== "drain" && "@DrainLatched{}" == "1" && "@FaultHalted{}" != "1"} {
+        #RETURN;
+    };
+    #IF {"@ResumeSessionId{}" == ""} {
+        #RETURN;
+    };
+    _resume_capture {$_src};
+    #LOCAL {_force} {0};
+    #IF {"$_src" === "drain"} {
+        #LOCAL {_force} {1};
+    };
+    _resume_persist {$_src} {$_force};
+};
+
+#NOP {resume_checkpoint_clear: remove the on-disk checkpoint file for this session.};
+#ALIAS {resume_checkpoint_clear} {
+    #LOCAL {_sid} {@ResumeSessionId{}};
+    #IF {"$_sid" == ""} {
+        #RETURN;
+    };
+    #SYSTEM {bash ./scripts/resume_marker.sh clear --root '$Config[STATE_ROOT]' '$_sid'};
+};
+
+#NOP {resume_drain_capture: called by pkg_drain right before task_preempt unloads Mission/Plan/Task.};
+#ALIAS {resume_drain_capture} {
+    #IF {@ReloadActive{} || "@ResumeSessionId{}" == ""} {
+        #RETURN;
+    };
+    _resume_capture {drain};
+    #IF {"$ResumeCkpt[KIND]" === "idle" && "$ResumeCkpt[FAULT_CODE]" === ""
+        && "$ResumeCkpt[SHUTDOWN_RAW]" === "" && "$ResumeCkpt[POLICY]" === "ok"
+        && @_ResumeInitIncomplete{} == 1} {
+        #VARIABLE {Resume[DRAIN_SNAP]} {};
+        _resume_persist {drain} {1};
+        #RETURN;
+    };
+    #VARIABLE {Resume[DRAIN_SNAP]} {$ResumeCkpt};
+    _resume_persist {drain} {1};
+};
+
+#NOP {resume_drain_flush: called by pkg_drain right before writing READY marker.};
+#ALIAS {resume_drain_flush} {
+    #IF {@ReloadActive{} || "@ResumeSessionId{}" == ""} {
+        #RETURN;
+    };
+    #IF {"@DrainLatched{}" == "1" && &{Resume[DRAIN_SNAP][VER]}} {
+        #VARIABLE {ResumeCkpt} {$Resume[DRAIN_SNAP]};
+        #VARIABLE {ResumeCkpt[SAVED_AT]} {@Epoch{}};
+        #VARIABLE {ResumeCkpt[SOURCE]} {drain};
+        #IF {"@FaultHalted{}" == "1" && "$ResumeCkpt[FAULT_CODE]" === ""} {
+            #IF {&{FaultHalt[CODE]} && "$FaultHalt[CODE]" == "{^[A-Z0-9_]{1,64}$}"} {
+                #VARIABLE {ResumeCkpt[FAULT_CODE]} {$FaultHalt[CODE]};
+                #VARIABLE {ResumeCkpt[FAULT_REASON]} {@_ResumeSanitizeVar{FaultHalt[REASON]}};
+                #IF {&{FaultHalt[AT]} && "$FaultHalt[AT]" == "{^[0-9]{1,12}$}"} {
+                    #VARIABLE {ResumeCkpt[FAULT_AT]} {$FaultHalt[AT]};
+                } {
+                    #VARIABLE {ResumeCkpt[FAULT_AT]} {};
+                };
+                #IF {"@FaultBlocked{}" == "1"} {
+                    #VARIABLE {ResumeCkpt[FAULT_BLOCK]} {1};
+                } {
+                    #VARIABLE {ResumeCkpt[FAULT_BLOCK]} {0};
+                };
+            };
+        };
+        _resume_persist {drain} {1};
+        #RETURN;
+    };
+    resume_checkpoint_save {drain};
+};
+
+#NOP {resume_drain_release: clear stashed pre-drain snapshot when drain off / expire resumes work.};
+#ALIAS {resume_drain_release} {
+    #VARIABLE {Resume[DRAIN_SNAP]} {};
+};
+
+#NOP {_resume_apply_plan_extra: called by plan_start after class_read {plan_module} and before planner_eval.};
+#ALIAS {_resume_apply_plan_extra} {
+    #IF {"$Resume[RESTORING_PLAN]" != "1"} {
+        #RETURN;
+    };
+    #IF {&{GamePort[RESUME_EXTRA_LOAD]} && "$GamePort[RESUME_EXTRA_LOAD]" != ""} {
+        #LOCAL {_rl} {$GamePort[RESUME_EXTRA_LOAD]};
+        $_rl {plan};
+    };
+};
+
+#NOP {_resume_restore_shutdown: apply saved MissionControl[SHUTDOWN] latches.};
+#ALIAS {_resume_restore_shutdown} {
+    #IF {&{ResumeCkpt[SHUTDOWN]} == 0} {
+        #RETURN;
+    };
+    #LOCAL {_sk} {};
+    #FOREACH {*ResumeCkpt[SHUTDOWN][%*]} {_sk} {
+        #IF {"$_sk" == "{^[A-Z0-9_]{1,32}$}" && "$ResumeCkpt[SHUTDOWN][$_sk]" == "1"} {
+            #VARIABLE {MissionControl[SHUTDOWN][$_sk]} {1};
+        };
+    };
+};
+
+#NOP {_resume_restore_halt {code} {reason} {work} {at} {block}: restore FaultHalt in s1 and gts.};
+#ALIAS {_resume_restore_halt} {
+    #LOCAL {_c} {%1};
+    #LOCAL {_r} {%2};
+    #LOCAL {_w} {%3};
+    #LOCAL {_a} {%4};
+    #LOCAL {_b} {%5};
+    #IF {"$_r" == ""} {
+        #LOCAL {_r} {$_c};
+    };
+    #IF {"$_b" != "1"} {
+        #LOCAL {_b} {0};
+    };
+    #VARIABLE {Resume[DISPATCHING]} {1};
+    #IF {"@FaultHalted{}" == "0" || "@FaultHalted{}" == "1"} {
+        fault_mark {$_c} {$_r} {$_b};
+    } {
+        #VARIABLE {FaultHalt} {{CODE}{$_c}{REASON}{$_r}{WORK}{$_w}{AT}{$_a}{BLOCK}{$_b}};
+    };
+    #IF {"$_w" != ""} {
+        #VARIABLE {FaultHalt[WORK]} {$_w};
+        #{gts} {#VARIABLE {FaultHalt[WORK]} {$_w}};
+    };
+    #IF {"$_a" == "{^[0-9]{1,12}$}"} {
+        #VARIABLE {FaultHalt[AT]} {$_a};
+        #{gts} {#VARIABLE {FaultHalt[AT]} {$_a}};
+    };
+    #VARIABLE {Resume[DISPATCHING]} {0};
+};
+
+#NOP {hook-leaf Events[INITIATION][COMPLETE] Hooks[INITIATION][COMPLETE][resume_claim] 7 after:fault_block? before:Hooks[INITIATION][COMPLETE] -- claim a fresh checkpoint after durable fault blocks and before default boot starters};
+#EVENT {VARIABLE UPDATED Hooks[INITIATION][COMPLETE][resume_claim]} {
+    _resume_claim;
+};
+
+#ALIAS {_resume_claim} {
+    #VARIABLE {Resume[CLAIMED]} {0};
+    #VARIABLE {Resume[RESTORING_PLAN]} {0};
+    #IF {&{Config[INTERACTIVE_MODE]} && "$Config[INTERACTIVE_MODE]" == "1"} {
+        #RETURN;
+    };
+    #NOP {Only run on the first INITIATION COMPLETE of a fresh tt++ process: in-process reconnects belong to pkg_fault.};
+    #IF {"$Resume[BOOT_DONE]" == "1"} {
+        #RETURN;
+    };
+    #VARIABLE {Resume[BOOT_DONE]} {1};
+    #{gts} {#VARIABLE {Resume[BOOT_DONE]} {1}};
+    #NOP {If work was already started before initiation finished (e.g. operator typed a task), never replace it.};
+    #IF {&{Task[MODULE]} || &{Mission[NAME]} || &{Plan[NAME]}} {
+        #RETURN;
+    };
+    #UNVARIABLE {ResumeCkpt};
+    #LOCAL {_path} {@ResumeMarkerPath{}};
+    #LOCAL {_sid} {@ResumeSessionId{}};
+    #IF {"$_path" == "" || "$_sid" == ""} {
+        #RETURN;
+    };
+    #NOP {Durable fault block (order 5) wins over everything: drop any pending checkpoint.};
+    #IF {"@FaultBlocked{}" == "1"} {
+        #SCRIPT {_res_chk} {test -f '$_path' && echo 1 || echo 0};
+        #LOCAL {_has} {$_res_chk[1]};
+        #UNVARIABLE {_res_chk};
+        #IF {"$_has" == "1"} {
+            resume_checkpoint_clear;
+            Info {[resume] 持久封锁生效（$FaultHalt[CODE]），丢弃恢复检查点。};
+            _resume_emit {INFO} {} {} {skipped} {} {ok} {};
+        };
+        #RETURN;
+    };
+
+    #LOCAL {_now} {@Epoch{}};
+    #SCRIPT {_res_sh} {test -f '$_path' && bash ./scripts/resume_marker.sh read --root '$Config[STATE_ROOT]' '$_sid' --now '$_now' --with-expired; echo __end__};
+    #IF {&{_res_sh[1]} == 0 || "$_res_sh[1]" === "__end__"} {
+        #UNVARIABLE {_res_sh};
+        #RETURN;
+    };
+
+    #VARIABLE {_ResumeParse} {{EXPIRED}{0}{INVALID}{0}{AGE}{}};
+    #LOCAL {_line} {};
+    #FOREACH {$_res_sh[%*]} {_line} {
+        #IF {"$_line" === "__end__"} {
+            #BREAK;
+        };
+        #REGEXP {$_line} {{^([A-Z0-9_]+)=(.*)$}} {
+            #VARIABLE {_ResumeParse[&2]} {&3};
+        };
+    };
+    #UNVARIABLE {_res_sh};
+
+    #IF {"$_ResumeParse[EXPIRED]" == "1"} {
+        #LOCAL {_ek} {$_ResumeParse[KIND]};
+        #LOCAL {_es} {$_ResumeParse[SPEC]};
+        #LOCAL {_esrc} {$_ResumeParse[SOURCE]};
+        #LOCAL {_epol} {$_ResumeParse[POLICY]};
+        #LOCAL {_eage} {$_ResumeParse[AGE]};
+        #UNVARIABLE {_ResumeParse};
+        resume_checkpoint_clear;
+        Info {[resume] 恢复检查点已过期（$_eage 秒，原工作：$_es），按默认启动。};
+        _resume_emit {INFO} {$_ek} {$_es} {expired} {$_esrc} {$_epol} {};
+        #RETURN;
+    };
+    #IF {"$_ResumeParse[INVALID]" == "1" || "$_ResumeParse[VER]" !== "1"} {
+        #UNVARIABLE {_ResumeParse};
+        resume_checkpoint_clear;
+        Warn {[resume] 恢复检查点无效或已损坏，已清理并按默认启动。};
+        _resume_emit {WARN} {} {} {skipped} {} {} {};
+        #RETURN;
+    };
+
+    #LOCAL {_sd_tbl} {};
+    #IF {"$_ResumeParse[SHUTDOWN]" != ""} {
+        #LOCAL {_sd_list} {$_ResumeParse[SHUTDOWN]};
+        #LIST {_sd_list} {EXPLODE} {,};
+        #LOCAL {_sd_it} {};
+        #FOREACH {$_sd_list[%*]} {_sd_it} {
+            #VARIABLE {_ResumeKV} {{K}{}{V}{}};
+            #REGEXP {$_sd_it} {{^([A-Z0-9_]+)=([01])$}} {
+                #VARIABLE {_ResumeKV[K]} {&2};
+                #VARIABLE {_ResumeKV[V]} {&3};
+            };
+            #IF {"$_ResumeKV[K]" != ""} {
+                #LOCAL {_sd_tbl[$_ResumeKV[K]]} {$_ResumeKV[V]};
+            };
+            #UNVARIABLE {_ResumeKV};
+        };
+    };
+
+    #LOCAL {_ex_tbl} {};
+    #IF {"$_ResumeParse[EXTRA]" != ""} {
+        #LOCAL {_ex_list} {$_ResumeParse[EXTRA]};
+        #LIST {_ex_list} {EXPLODE} {|};
+        #LOCAL {_ex_it} {};
+        #FOREACH {$_ex_list[%*]} {_ex_it} {
+            #VARIABLE {_ResumeKV} {{K}{}{V}{}};
+            #REGEXP {$_ex_it} {{^([A-Z0-9_]+)=(.*)$}} {
+                #VARIABLE {_ResumeKV[K]} {&2};
+                #VARIABLE {_ResumeKV[V]} {&3};
+            };
+            #IF {"$_ResumeKV[K]" != ""} {
+                #LOCAL {_ex_tbl[$_ResumeKV[K]]} {$_ResumeKV[V]};
+            };
+            #UNVARIABLE {_ResumeKV};
+        };
+    };
+
+    #LOCAL {_fh_tbl} {};
+    #IF {"$_ResumeParse[FAULT_CODE]" != ""} {
+        #LOCAL {_fh_tbl} {
+            {CODE} {$_ResumeParse[FAULT_CODE]}
+            {REASON} {$_ResumeParse[FAULT_REASON]}
+            {WORK} {$_ResumeParse[FAULT_WORK]}
+            {AT} {$_ResumeParse[FAULT_AT]}
+            {BLOCK} {$_ResumeParse[FAULT_BLOCK]}
+        };
+    };
+
+    #VARIABLE {ResumeCkpt} {
+        {VER} {$_ResumeParse[VER]}
+        {SAVED_AT} {$_ResumeParse[SAVED_AT]}
+        {TTL} {$_ResumeParse[TTL]}
+        {SOURCE} {$_ResumeParse[SOURCE]}
+        {KIND} {$_ResumeParse[KIND]}
+        {SPEC} {$_ResumeParse[SPEC]}
+        {MISSION_CURRENT} {$_ResumeParse[MISSION_CURRENT]}
+        {MISSION_REPEAT} {$_ResumeParse[MISSION_REPEAT]}
+        {SHUTDOWN} {$_sd_tbl}
+        {SHUTDOWN_RAW} {$_ResumeParse[SHUTDOWN]}
+        {FAULT_HALT} {$_fh_tbl}
+        {FAULT_CODE} {$_ResumeParse[FAULT_CODE]}
+        {FAULT_REASON} {$_ResumeParse[FAULT_REASON]}
+        {FAULT_WORK} {$_ResumeParse[FAULT_WORK]}
+        {FAULT_AT} {$_ResumeParse[FAULT_AT]}
+        {FAULT_BLOCK} {$_ResumeParse[FAULT_BLOCK]}
+        {POLICY} {$_ResumeParse[POLICY]}
+        {EXTRA} {$_ex_tbl}
+        {EXTRA_RAW} {$_ResumeParse[EXTRA]}
+    };
+    #UNVARIABLE {_ResumeParse};
+
+    #NOP {Safety halt preservation: active FaultHalt or halt_* policy restores FaultHalt right here at order 7,};
+    #NOP {blocking default starters (10/40) and preventing resume_run (45) from auto-dispatching.};
+    #IF {"$ResumeCkpt[FAULT_CODE]" != "" || "$ResumeCkpt[POLICY]" === "halt_aftermath" || "$ResumeCkpt[POLICY]" === "halt_manual"} {
+        _resume_restore_shutdown;
+        #IF {"$ResumeCkpt[FAULT_CODE]" != ""} {
+            _resume_restore_halt {$ResumeCkpt[FAULT_CODE]} {$ResumeCkpt[FAULT_REASON]} {$ResumeCkpt[FAULT_WORK]} {$ResumeCkpt[FAULT_AT]} {$ResumeCkpt[FAULT_BLOCK]};
+        };
+        #ELSEIF {"$ResumeCkpt[POLICY]" === "halt_aftermath"} {
+            #LOCAL {_acode} {RESUME_AFTERMATH};
+            #IF {&{GamePort[RESUME_AFTERMATH_CODE]} && "$GamePort[RESUME_AFTERMATH_CODE]" != ""} {
+                #LOCAL {_acode} {$GamePort[RESUME_AFTERMATH_CODE]};
+            };
+            _resume_restore_halt {$_acode} {重启时善后未完成，安全停机} {$ResumeCkpt[SPEC]} {@Epoch{}} {0};
+        };
+        #ELSE {
+            #LOCAL {_mcode} {RESUME_MANUAL};
+            #IF {&{GamePort[RESUME_MANUAL_CODE]} && "$GamePort[RESUME_MANUAL_CODE]" != ""} {
+                #LOCAL {_mcode} {$GamePort[RESUME_MANUAL_CODE]};
+            };
+            _resume_restore_halt {$_mcode} {不可自动重放任务（$ResumeCkpt[SPEC]），安全停机等待人工确认} {$ResumeCkpt[SPEC]} {@Epoch{}} {0};
+        };
+        resume_checkpoint_clear;
+        Warn {[resume] 已恢复安全停机状态（$FaultHalt[CODE]），不自动启动工作。};
+        _resume_emit {WARN} {$ResumeCkpt[KIND]} {$ResumeCkpt[SPEC]} {halted} {$ResumeCkpt[SOURCE]} {$ResumeCkpt[POLICY]} {$ResumeCkpt[MISSION_CURRENT]};
+        #RETURN;
+    };
+
+    #VARIABLE {Resume[CLAIMED]} {1};
+    Info {[resume] 接管启动流程（$ResumeCkpt[SOURCE]，$ResumeCkpt[KIND]：$ResumeCkpt[SPEC]）。};
+};
+
+#NOP {hook-leaf Events[INITIATION][COMPLETE] Hooks[INITIATION][COMPLETE][resume_run] 45 after:startup before:fault -- execute claimed checkpoint after startup and before fault reconnect};
+#EVENT {VARIABLE UPDATED Hooks[INITIATION][COMPLETE][resume_run]} {
+    _resume_run;
+};
+
+#ALIAS {_resume_run} {
+    #IF {&{Config[INTERACTIVE_MODE]} && "$Config[INTERACTIVE_MODE]" == "1"} {
+        #VARIABLE {Resume[CLAIMED]} {0};
+        #RETURN;
+    };
+    #IF {"$Resume[CLAIMED]" != "1"} {
+        #RETURN;
+    };
+    #VARIABLE {Resume[CLAIMED]} {0};
+    #LOCAL {_wk} {$ResumeCkpt[KIND]};
+    #LOCAL {_sp} {$ResumeCkpt[SPEC]};
+    #LOCAL {_cur} {$ResumeCkpt[MISSION_CURRENT]};
+    #LOCAL {_rep} {$ResumeCkpt[MISSION_REPEAT]};
+    #LOCAL {_src} {$ResumeCkpt[SOURCE]};
+    #LOCAL {_pol} {$ResumeCkpt[POLICY]};
+
+    #NOP {Consume-once loop guard: remove checkpoint before dispatching so an immediate crash never loops.};
+    resume_checkpoint_clear;
+
+    #IF {"@FaultHalted{}" == "1" || "@DrainLatched{}" == "1"} {
+        Warn {[resume] 当前停机或排空中，放弃恢复：$_sp};
+        _resume_emit {WARN} {$_wk} {$_sp} {skipped} {$_src} {$_pol} {$_cur};
+        #RETURN;
+    };
+
+    #IF {&{FaultResume[SPEC]}} {
+        #UNVARIABLE {FaultResume};
+        #{gts} {#UNVARIABLE {FaultResume}};
+    };
+
+    _resume_restore_shutdown;
+
+    #VARIABLE {Resume[EXTRA_IN]} {$ResumeCkpt[EXTRA]};
+    #IF {&{GamePort[RESUME_EXTRA_LOAD]} && "$GamePort[RESUME_EXTRA_LOAD]" != ""} {
+        #LOCAL {_rl} {$GamePort[RESUME_EXTRA_LOAD]};
+        $_rl {pre};
+    };
+
+    #LOCAL {_st} {ok};
+    #IF {"$_wk" !== "idle" && @_ResumeSpecValid{{$_sp}} == 0} {
+        Warn {[resume] 恢复指令校验未通过，放弃派发：$_sp};
+        #VARIABLE {Resume[LAST_SIG]} {};
+        _resume_emit {WARN} {$_wk} {} {skipped} {$_src} {$_pol} {$_cur};
+        #RETURN;
+    };
+    #VARIABLE {Resume[DISPATCHING]} {1};
+    #SWITCH {"$_wk"} {
+        #CASE {"mission"} {
+            #LOCAL {_mname} {$_sp};
+            #REPLACE {_mname} {^mi } {};
+            #LOCAL {_skey} {};
+            #FORMAT {_skey} {%u} {$_mname};
+            #IF {&{MissionControl[SHUTDOWN][$_skey]} && "$MissionControl[SHUTDOWN][$_skey]" == "1"} {
+                Info {[resume] $_mname shutdown 已锁定，不恢复启动。};
+                #LOCAL {_st} {skipped};
+            } {
+                mission_load {$_mname};
+                #IF {&{Mission[NAME]} && "$Mission[NAME]" != ""} {
+                    #IF {"$_cur" == "{^[1-9][0-9]*$}"} {
+                        #IF {&{Mission[N]} && $_cur <= $Mission[N]} {
+                            #VARIABLE {Mission[CURRENT]} {$_cur};
+                        };
+                        #ELSEIF {&{Mission[N]} && $Mission[N] > 0} {
+                            #VARIABLE {Mission[CURRENT]} {$Mission[N]};
+                        };
+                    };
+                    #IF {"$_rep" === "0" || "$_rep" === "1"} {
+                        #VARIABLE {Mission[REPEAT]} {$_rep};
+                    };
+                    mission_run;
+                } {
+                    #LOCAL {_st} {skipped};
+                };
+            };
+        };
+        #CASE {"plan"} {
+            #LOCAL {_pname} {$_sp};
+            #REPLACE {_pname} {^plan } {};
+            #VARIABLE {Resume[RESTORING_PLAN]} {1};
+            plan_start {$_pname};
+            #VARIABLE {Resume[RESTORING_PLAN]} {0};
+            #IF {&{Plan[NAME]} == 0 || "$Plan[NAME]" !== "$_pname"} {
+                #LOCAL {_st} {skipped};
+            };
+        };
+        #CASE {"task"} {
+            $_sp;
+            #IF {&{Task[MODULE]} == 0} {
+                #LOCAL {_st} {skipped};
+            };
+        };
+        #CASE {"idle"} {
+            Info {[resume] 重启前为空闲状态，保持待机。};
+        };
+        #DEFAULT {
+            #LOCAL {_st} {skipped};
+        };
+    };
+    #VARIABLE {Resume[DISPATCHING]} {0};
+    #VARIABLE {Resume[LAST_SIG]} {};
+
+    _resume_emit {INFO} {$_wk} {$_sp} {$_st} {$_src} {$_pol} {$_cur};
+    #IF {"$_st" === "ok" && "$_wk" !== "idle"} {
+        Info {[resume] 已自动恢复：$_wk（$_sp）。};
+    };
+};
+
+#NOP {Continuous transition save after task teardown (after [mission], [plan], [preempt] updated state).};
+#NOP {Skip REPLACED, PREEMPTED, DEAD, DISCONNECTED so transient stops do not wipe work intent to idle.};
+#NOP {hook-leaf Events[TASK][TEARDOWN][COMPLETED] Hooks[TASK][TEARDOWN][COMPLETED][resume] 59 after:preempt -- persist updated mission/plan/task state after teardown subscribers};
+#EVENT {VARIABLE UPDATED Hooks[TASK][TEARDOWN][COMPLETED][resume]} {
+    #LOCAL {_res} {$Events[TASK][TEARDOWN][RESULT]};
+    #IF {"$_res" === "REPLACED" || "$_res" === "PREEMPTED" || "$_res" === "DEAD" || "$_res" === "DISCONNECTED"} {
+        #RETURN;
+    };
+    resume_checkpoint_save {transition};
+};

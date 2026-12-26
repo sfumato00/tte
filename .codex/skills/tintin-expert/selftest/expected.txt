@@ -1,0 +1,69 @@
+11: [ERROR R021] #SHOWME -- log through Info / Warn / Error / Debug (pkg/pkg_print.tin)
+15: [ERROR R001] lowercase command #format -- write #FORMAT
+16: [ERROR R001] lowercase command #continue -- write #CONTINUE
+19: [ERROR R001] lowercase command #showme -- write #SHOWME
+19: [ERROR R021] #SHOWME -- log through Info / Warn / Error / Debug (pkg/pkg_print.tin)
+22: [ERROR R002] #NOP ends at the first ';' -- 'then parse.;' would run as a command
+29: [ERROR R003] doubled & or $ in a shell body -- tt++ passes these through verbatim, write 2>&1 / $?
+30: [ERROR R003] doubled & or $ in a shell body -- tt++ passes these through verbatim, write 2>&1 / $?
+37: [ERROR R005] #CLASS READ target not found: does/not/exist.tin
+37: [ERROR R023] raw #CLASS READ -- use class_read {C} {F} (pkg/pkg_reload.tin)
+38: [ERROR R005] #CLASS READ target not found: does/not/exist_wrapper.tin
+43: [WARN R007] #ACTION writes Char[State] directly -- go through Events[...] then Hooks[...]
+46: [WARN R008] EVENTS[...] -- the repo namespace is Events[...] and tt++ vars are case sensitive
+49: [ERROR R009] single '=' in a condition -- tt++ compares with ==
+50: [ERROR R009] single '=' in a condition -- tt++ compares with ==
+61: [WARN R010] #VAR -- the repo spells this #VARIABLE
+62: [WARN R010] #UNVAR -- the repo spells this #UNVARIABLE
+79: [ERROR R011] doubled backslash before a hex escape in #REPLACE -- write \x7B, \\x7B matches nothing
+85: [ERROR R012] #LOCAL result -- a #RETURN in any @function called here overwrites it, pick another name
+86: [ERROR R012] #LOCAL result -- a #RETURN in any @function called here overwrites it, pick another name
+101: [WARN R015] #DELAY body writes Task[STATE] -- the task may have ended when it fires; guard it or let the framework own the timer
+103: [WARN R015] #DELAY body writes Task[STATE] -- the task may have ended when it fires; guard it or let the framework own the timer
+116: [WARN R016] Char[State] written outside the event bus -- publish Events[...] and let the hook handler write it
+120: [WARN R007] #ACTION writes Char[State] directly -- go through Events[...] then Hooks[...]
+143: [ERROR R020] #VARIABLE writes Vitals outside the ledger -- use vitals_spend / vitals_gain / vitals_set (pkg/pkg_vitals_ledger.tin)
+143: [ERROR R025] runtime key Vitals[内力] under load-time root Vitals (.codex/skills/tintin-expert/selftest/models/cases.tin) is lost on a reload -- state_keep {Vitals[内力]} (or state_init) where Vitals is set up
+144: [ERROR R020] #MATH writes Vitals outside the ledger -- use vitals_spend / vitals_gain / vitals_set (pkg/pkg_vitals_ledger.tin)
+144: [ERROR R025] runtime key Vitals[气血] under load-time root Vitals (.codex/skills/tintin-expert/selftest/models/cases.tin) is lost on a reload -- state_keep {Vitals[气血]} (or state_init) where Vitals is set up
+145: [ERROR R020] #UNVARIABLE writes Vitals outside the ledger -- use vitals_spend / vitals_gain / vitals_set (pkg/pkg_vitals_ledger.tin)
+159: [ERROR R021] #ECHO -- log through Info / Warn / Error / Debug (pkg/pkg_print.tin)
+160: [ERROR R021] #SHOW -- log through Info / Warn / Error / Debug (pkg/pkg_print.tin)
+171: [ERROR R022] #SPLIT -- screen regions belong to the display channel pkg/pkg_ui.tin
+172: [ERROR R022] #DRAW -- screen regions belong to the display channel pkg/pkg_ui.tin
+183: [ERROR R023] raw #CLASS READ -- use class_read {C} {F} (pkg/pkg_reload.tin)
+184: [ERROR R023] raw #CLASS KILL -- use class_kill {C} (pkg/pkg_reload.tin)
+185: [ERROR R023] raw #CLASS KILL -- use class_kill {C} (pkg/pkg_reload.tin)
+186: [ERROR R023] raw #CLASS READ -- use class_read {C} {F} (pkg/pkg_reload.tin)
+202: [ERROR R024] runtime #CLASS st_mod ASSIGN -- a reload KILLs st_mod; use st_mod_rt (class_kill st_mod kills it too)
+204: [ERROR R024] runtime #CLASS st_mod ASSIGN -- a reload KILLs st_mod; use st_mod_rt (class_kill st_mod kills it too)
+207: [ERROR R024] runtime #CLASS st_mod OPEN -- a reload KILLs st_mod; use st_mod_rt (class_kill st_mod kills it too)
+209: [ERROR R024] runtime #CLASS st_mod ASSIGN -- a reload KILLs st_mod; use st_mod_rt (class_kill st_mod kills it too)
+models/cases.tin:5: [ERROR R025] Vitals is written in a definition body: a reload would reset it -- state_init {path} {default}
+pkg/hooks/cases.tin:17: [ERROR R019] fan-out #EVENT Exception[ST][BARE] without a hook-fanout marker above it -- add #NOP {hook-fanout Exception[ST][BARE] <value>}, declare leaves with hook-leaf, run e2e/tte hooks
+pkg/hooks/cases.tin:23: [ERROR R019] fan-out #EVENT Events[ST][WRONG]: the hook-fanout marker above names Events[ST][OTHER] -- name the #EVENT directly below it
+pkg/pkg_state_cases.tin:8: [ERROR R025] StLive is written in a definition body: a reload would reset it -- state_init {path} {default}
+pkg/pkg_state_cases.tin:17: [ERROR R025] StSeq is written in a definition body: a reload would reset it -- declare the list with state_init / state_keep
+pkg/pkg_state_cases.tin:29: [ERROR R025] StW is written in a definition body: a reload would reset it -- state_init {path} {default}
+pkg/pkg_state_cases.tin:36: [ERROR R025] StIf is written in a definition body: a reload would reset it -- state_init {path} {default}
+pkg/pkg_state_cases.tin:40: [ERROR R025] StCb is written in a definition body: a reload would reset it -- state_init {path} {default}
+pkg/pkg_state_cases.tin:52: [ERROR R025] runtime key StTab[B] under load-time root StTab (.codex/skills/tintin-expert/selftest/pkg/pkg_state_cases.tin) is lost on a reload -- state_keep {StTab[B]} (or state_init) where StTab is set up
+pkg/pkg_state_cases.tin:54: [ERROR R025] runtime key StRoot[D] under load-time root StRoot (.codex/skills/tintin-expert/selftest/pkg/pkg_state_cases.tin) is lost on a reload -- state_keep {StRoot[D]} (or state_init) where StRoot is set up
+pkg/pkg_state_cases.tin:62: [ERROR R025] $$ in a state_init default: alias arguments are substituted once more, so it becomes the value, not a literal $ -- keep it a #VARIABLE or build the text at runtime
+pkg/pkg_state_cases.tin:77: [ERROR R025] constant StWhole[CONST] sits under declared state StWhole (.codex/skills/tintin-expert/selftest/pkg/pkg_state_cases.tin:76): a reload puts the live value back over it -- declare the runtime keys, not the table
+pkg/pkg_ui.tin:12: [ERROR R021] #ECHO -- log through Info / Warn / Error / Debug (pkg/pkg_print.tin)
+pkg/pkg_ui.tin:13: [ERROR R021] #SHOWME -- log through Info / Warn / Error / Debug (pkg/pkg_print.tin)
+pkg/pkg_vitals_ledger.tin:6: [ERROR R025] runtime key Vitals[*] under load-time root Vitals (.codex/skills/tintin-expert/selftest/models/cases.tin) is lost on a reload -- state_keep {Vitals[*]} (or state_init) where Vitals is set up
+pkg/preempter/cases.tin:14: [ERROR R018] a preempter reads Task[CONTEXT] -- private state of another module; ask @TaskPreemptRefusal{} (the module declares @TaskPreemptBlocker{})
+pkg/preempter/cases.tin:15: [ERROR R018] a preempter reads MODULE_CONTEXT -- private state of another module; ask @TaskPreemptRefusal{} (the module declares @TaskPreemptBlocker{})
+pkg/preempter/cases.tin:16: [ERROR R018] a preempter reads Callback[ -- private state of another module; ask @TaskPreemptRefusal{} (the module declares @TaskPreemptBlocker{})
+pkg/preempter/cases.tin:17: [ERROR R018] a preempter reads Travel[ -- private state of another module; ask @TaskPreemptRefusal{} (the module declares @TaskPreemptBlocker{})
+tasks/cases.tin:6: [WARN R013] bare callback in a task module -- use task_travel {room} {on_arrive} [{on_fail}]
+tasks/cases.tin:7: [WARN R013] bare go in a task module -- use task_travel {room} {on_arrive} [{on_fail}]
+tasks/cases.tin:8: [WARN R013] bare go in a task module -- use task_travel {room} {on_arrive} [{on_fail}]
+tasks/cases.tin:20: [WARN R014] runtime #DELAY outside #CLASS ... ASSIGN -- it outlives the task; wrap it in #CLASS {task_module_rt} {ASSIGN} {...}
+tasks/cases.tin:23: [WARN R014] runtime #TICKER outside #CLASS ... ASSIGN -- it outlives the task; wrap it in #CLASS {task_module_rt} {ASSIGN} {...}
+tasks/cases.tin:43: [WARN R013] bare go in a task module -- use task_travel {room} {on_arrive} [{on_fail}]
+tasks/cases.tin:48: [WARN R014] runtime #DELAY outside #CLASS ... ASSIGN -- it outlives the task; wrap it in #CLASS {task_module_rt} {ASSIGN} {...}
+
+52 error(s), 15 warning(s) across 11 file(s)

@@ -1,0 +1,4 @@
+#NOP {Entry point of the public tree: the engine with the toy-town demo world (demo/main.tin, demo/overlay.tin).};
+#NOP {A game adapter brings its own entry (config, core, connect and a conn alias, as demo/main.tin does) and its};
+#NOP {overlay (Config[OVERLAY], config.tin); the e2e harness can also pick one per scenario ([meta] main / overlay).};
+#READ {./demo/main.tin};

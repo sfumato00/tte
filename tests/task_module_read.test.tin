@@ -1,0 +1,44 @@
+#NOP {Task files nest with #READ, never #CLASS task_module READ (task 10-19-task-base-read-leak). A nested READ};
+#NOP {tte-full-clone: runs find traversal over subdirectories without following top-level symlinks};
+#NOP {into the class being read closes the outer READ, so every name defined after it lands outside task_module};
+#NOP {and outlives the teardown KILL (tests/class_ownership.test.tin ii; #READ keeps the class open, case v).};
+#NOP {(1) guard: no load-time #CLASS task_module READ in tasks/.};
+#NOP {(2) every file under tasks/, read into task_module the way _task_load reads it (task_base first), leaves};
+#NOP {    none of its #ALIAS / #FUNCTION / #TICKER / #EVENT names outside any class after KILL task_module.};
+
+#CLASS {test_kit} {READ} {./tests/lib/kit.tin};
+TestBegin {TASK_MODULE_READ};
+TestStubLog {silent};
+TestStubLoadm;
+TestStubCE;
+
+#SCRIPT {Test[guard]} {bash ./tests/fixtures/task_module_read/guard.sh};
+Expect {$Test[guard][1]|&{Test[guard][2]}} {none|0} {(1) no #CLASS task_module READ at line start in tasks/};
+
+#SCRIPT {Test[files]} {bash ./tests/fixtures/task_module_read/files.sh};
+#VARIABLE {Test[count]} {0};
+#LOOP {1} {&Test[files][]} {i} {
+    class_kill {task_module};
+    #CLASS {task_module} {READ} {./tasks/abstract/task_base.tin};
+    #CLASS {task_module} {READ} {$Test[files][$i]};
+    class_kill {task_module};
+    #MATH {Test[count]} {$Test[count] + 1};
+};
+#VARIABLE {TaskWake[OFF]} {1};
+#NOP {2 files in the public tree (task_base, task_demo); a smaller count means the list or the loop broke.};
+#IF {$Test[count] < 2} {
+    Fail {(2) read only $Test[count] task files};
+};
+
+#SYSTEM {mkdir -p ./.state/test/task_module_read};
+#WRITE {./.state/test/task_module_read/noclass.tin};
+#SCRIPT {Test[leaks]} {bash ./tests/fixtures/task_module_read/noclass_leaks.sh ./.state/test/task_module_read/noclass.tin $(bash ./tests/fixtures/task_module_read/files.sh)};
+Expect {$Test[leaks][1]|&{Test[leaks][2]}} {none|0} {(2) no task file leaves a name outside task_module};
+#NOP {Positive control: this test's own unclassed alias is found by the same scan.};
+#ALIAS {_task_module_read_control} {#NOP};
+#WRITE {./.state/test/task_module_read/noclass.tin};
+#SCRIPT {Test[control]} {bash ./tests/fixtures/task_module_read/noclass_leaks.sh ./.state/test/task_module_read/noclass.tin ./tests/task_module_read.test.tin};
+Expect {$Test[control][1]} {./tests/task_module_read.test.tin:ALIAS:_task_module_read_control} {control: the scan finds unclassed names};
+
+TestEnd;
+#END {\};

@@ -1,0 +1,63 @@
+detect prompt copy
+
+With CHARSET GBK1TOUTF8 (any ALL_TOUTF8 charset), detect_prompt()
+converted the held newline-less tail to UTF-8 in place. The tail is
+converted again when it is processed (process_more_output / readmud), so
+any #PROMPT made every held GBK tail come out garbled.
+
+detect_prompt() now converts into a local buffer and matches the copy,
+leaving the tail alone. This is upstream 2.02.62's detect_prompt
+(f640973, src/parse.c), placed in 2.02.61's net.c.
+
+Marker "TTV3-PATCH detect-prompt-copy 1".
+
+---
+ src/net.c | 21 +++++++++++++++------
+ 1 file changed, 15 insertions(+), 6 deletions(-)
+
+diff --git a/src/net.c b/src/net.c
+index 8db777c..4f45634 100644
+--- a/src/net.c
++++ b/src/net.c
+@@ -409,26 +409,35 @@ int read_buffer_mud(struct session *ses)
+ 	return TRUE;
+ }
+ 
++// ttv3 patch: identifies the build whose detect_prompt leaves the held tail unconverted.
++
++__attribute__((used)) static const char ttv3_patch_marker_prompt[] = "TTV3-PATCH detect-prompt-copy 1";
++
++// Convert a copy, as upstream 2.02.62 (src/parse.c detect_prompt) does: the tail is converted
++// once, by process_more_output / readmud, whether or not it matches.
++
+ int detect_prompt(struct session *ses, char *original)
+ {
+-	char strip[BUFFER_SIZE];
++	char raw[BUFFER_SIZE], strip[BUFFER_SIZE];
+ 	struct listroot *root = ses->list[LIST_PROMPT];
+ 	struct listnode *node;
+ 
+ 	if (HAS_BIT(ses->charset, CHARSET_FLAG_ALL_TOUTF8))
+ 	{
+-		all_to_utf8(ses, original, strip);
+-
+-		strcpy(original, strip);
++		all_to_utf8(ses, original, raw);
++	}
++	else
++	{
++		strcpy(raw, original);
+ 	}
+ 
+-	strip_vt102_codes(original, strip);
++	strip_vt102_codes(raw, strip);
+ 
+ 	for (root->update = 0 ; root->update < root->used ; root->update++)
+ 	{
+ 		node = root->list[root->update];
+ 
+-		if (check_one_regexp(ses, node, strip, original, 0))
++		if (check_one_regexp(ses, node, strip, raw, 0))
+ 		{
+ 			return TRUE;
+ 		}

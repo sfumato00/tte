@@ -1,0 +1,32 @@
+#NOP {Startup settings from the untracked ./state.conf (see state.conf.example), READ once by core/core.tin with};
+#NOP {#READ (no class of its own). Separate so tests/state_conf.test.tin runs the real read against its own state.conf.};
+
+#NOP ── state root ───────────────────────────────────────────────────────────;
+#NOP All mutable runtime state lives under ONE root: the #CLASS WRITE state files;
+#NOP and state.db both. The root is deployment-specific and NOT tracked by git --;
+#NOP set TTV3_STATE_ROOT in ./state.conf (see state.conf.example).;
+#NOP /dev/shm is a RAM-backed tmpfs on Linux and the right choice there, but it;
+#NOP has no special meaning on macOS, hence the portable in-repo default.;
+#NOP The shell guarantees non-empty output so $_state_root[1] is always usable.;
+#NOP printf ends with \n: #SCRIPT captures whole LINES, and a trailing partial;
+#NOP line risks an empty capture, which would silently mask a /dev/shm override.;
+#NOP {Line 2: TTV3_UI, the session UI switch (pkg/pkg_ui.tin, task 12-02-ui-hud-engine): 0 = off, unset or anything};
+#NOP {else = on (default on since task 12-09-ui-rollout-close; before it only 1 was on). An explicit TTV3_UI env var};
+#NOP {takes precedence over state.conf; otherwise when TTV3_UI=0 and TTV3_SESSION matches an entry in TTV3_UI_SESSIONS};
+#NOP {(space-, comma-, or colon-separated), TTV3_UI resolves to 1 for that session only.};
+#NOP {A Config[UI] set before this file (a scenario's params) is kept. Plain $TTV3_UI, never the shell's};
+#NOP {${TTV3_UI:-0}: tt++ reads ${...} as one of its own variables and substitutes it (empty) before the shell runs,};
+#NOP {so the switch was never seen (wsl, 2026-12-02; tests/state_conf.test.tin).};
+#NOP {An explicit TTV3_STATE_ROOT env var takes precedence over ./state.conf, just like TTV3_UI.};
+#SCRIPT {_state_root} {_sr="$TTV3_STATE_ROOT"; _ui="$TTV3_UI"; if [ -f ./state.conf ]; then . ./state.conf 2>/dev/null; fi; if [ -n "$_sr" ]; then TTV3_STATE_ROOT="$_sr"; fi; if [ -z "$TTV3_STATE_ROOT" ]; then TTV3_STATE_ROOT=./.state; fi; if [ -n "$_ui" ]; then TTV3_UI="$_ui"; elif [ "$TTV3_UI" = "0" ] && [ -n "$TTV3_SESSION" ] && [ -n "$TTV3_UI_SESSIONS" ]; then case " $(printf '%s' "$TTV3_UI_SESSIONS" | tr ',:' '  ') " in *" $TTV3_SESSION "*) TTV3_UI=1 ;; esac; fi; printf '%s\n%s\n' "$TTV3_STATE_ROOT" "$TTV3_UI"};
+#VARIABLE Config[STATE_ROOT] {$_state_root[1]};
+#IF {"$Config[STATE_ROOT]" == ""} {
+    #VARIABLE Config[STATE_ROOT] {./.state};
+};
+#IF {&{Config[UI]} == 0} {
+    state_init {Config[UI]} {1};
+    #IF {"$_state_root[2]" == "0"} {
+        state_init {Config[UI]} {0};
+    };
+};
+#UNVARIABLE _state_root;

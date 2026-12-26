@@ -1,0 +1,526 @@
+#NOP {Death and revive (task 10-24-scripted-death-claim, child of 10-21-framework-hardening): one declaration for a};
+#NOP {planned death and one revive walk (the underworld route, its timer and one resend) for every owner. Contract:};
+#NOP {docs/task-workflow.md "Faults" ("Death and revive"). Resident (core/core.tin between preempt and fault,};
+#NOP {TASK_KEEP_CLASSES): a declaration and a walk outlive every task load.};
+#NOP {death_expect {owner} {ttl} [{context}]: the next death within ttl seconds is planned. It is not a claim: the fault};
+#NOP {package still ends the work and revives (unless an owner's dead leaf calls fault_claim_death), but a planned death};
+#NOP {never counts toward its repeat-death window (user Q3 a). It also feeds mortem (incident_expect_death) when the};
+#NOP {incident policy planned_<owner>_death exists (registered by the overlay/adapter), so the incident class stays the owner's.};
+#NOP {Death: EXPECT {OWNER}{UNTIL} the live declaration (consumed by the next death); PLANNED the owner of the current};
+#NOP {death's declaration, '' = unplanned (written by the [death] dead leaf, read by @DeathPlanned{}); WALK {OWNER}{CB}};
+#NOP {{T}{RESENT}{STOP} the running revive walk (OWNER '' = none), {PHASE} WAIT_ROOM / WAIT_SCAN / LOOK / TRAVEL / STOP / STUCK, {TOKEN}};
+#NOP {its callback's token, {SEQ} its D<seq> owner tag, {REPLANS} on_fail re-plans this try (task};
+#NOP {10-09-throttle-death-walk-resume §2). s1 only (E15); delay_death_walk in class death_rt, DeathWalkSeq in class death.};
+
+#IF {&{Death} == 0} {
+    state_init {Death} {
+        {EXPECT} {{OWNER} {} {UNTIL} {0}} {PLANNED} {}
+        {WALK} {{OWNER} {} {CB} {} {T} {0} {RESENT} {0} {STOP} {} {PHASE} {} {TOKEN} {0} {SEQ} {0} {REPLANS} {0}}
+    };
+};
+#IF {&{DeathWalkSeq} == 0} {
+    state_init {DeathWalkSeq} {0};
+};
+#NOP {The walk's rooms are game ports (task 10-09-oss-c1-decouple S10e, docs/task-workflow.md "Busy probe port"), set by the};
+#NOP {overlay: GamePort[DEATH_ROOMS] the death-world map nodes a walk is planned from (E5), GamePort[DEATH_HOME] the walk's};
+#NOP {target (the revival room; not a node: the walk ends at the revival line, before that room's title, F6) and};
+#NOP {GamePort[DEATH_STOP] the room a pending stop is queued at.};
+
+#ALIAS {death_expect} {
+    #LOCAL {owner} {%1};
+    #LOCAL {ttl} {%2};
+    #LOCAL {context} {%3};
+    #IF {"$owner" != "{^[a-z_]+$}"} {
+        Warn {[death] death_expect: 非法的 owner「$owner」，忽略。};
+        #RETURN;
+    };
+    #IF {"$ttl" != "{^[0-9]+$}"} {
+        #LOCAL {ttl} {120};
+    };
+    #IF {$ttl < 1 || $ttl > 600} {
+        #LOCAL {ttl} {120};
+    };
+    #LOCAL {until} {0};
+    #MATH {until} {@Epoch{} + $ttl};
+    #VARIABLE {Death[EXPECT]} {{OWNER} {$owner} {UNTIL} {$until}};
+    #LOCAL {cause} {};
+    #FORMAT {cause} {planned_%s_death} {$owner};
+    #IF {&{Incident[Policy][$cause]} > 0} {
+        incident_expect_death {$cause} {$ttl} {$context};
+    };
+};
+
+#NOP {@DeathPlanned{}: the owner of the current death's declaration, '' when unplanned. Pure.};
+#FUNCTION {DeathPlanned} {
+    #RETURN {$Death[PLANNED]};
+};
+
+#NOP {@DeathInProgress{}: 1 while the character is dead or a revive walk runs (E14: also the CLEAN gap and a halted};
+#NOP {ghost). Pure; scripts check it in their tick (no try_quit as a ghost).};
+#FUNCTION {DeathInProgress} {
+    #IF {"$Char[State][dead]" == "1" || "$Death[WALK][OWNER]" !== ""} {
+        #RETURN {1};
+    };
+    #RETURN {0};
+};
+
+#NOP {Second to last leaf of the dead fan-out (pkg/event_bus/event_bus_states.tin), right before [fault], which reads};
+#NOP {@DeathPlanned{}: the live declaration (UNTIL not passed) names the owner, any other death is unplanned. The};
+#NOP {declaration is consumed, so the same death line seen twice is planned once.};
+#EVENT {VARIABLE UPDATED Hooks[state_updated][dead][death]} {
+    #LOCAL {owner} {};
+    #IF {"$Death[EXPECT][OWNER]" != "" && $Death[EXPECT][UNTIL] >= @Epoch{}} {
+        #LOCAL {owner} {$Death[EXPECT][OWNER]};
+    };
+    #VARIABLE {Death[PLANNED]} {$owner};
+    #VARIABLE {Death[EXPECT]} {{OWNER} {} {UNTIL} {0}};
+};
+
+#NOP {==== The revive walk (stage 2, task 10-09-throttle-death-walk-resume): a MAP walk through callback, one at a time ====};
+#NOP {The route lives in the game's MAP only (E1 E2): from a death-world node (GamePort[DEATH_ROOMS]) to the revival room};
+#NOP {(GamePort[DEATH_HOME]), the stop room (GamePort[DEATH_STOP]) on the way. Travel sends one edge per room scan, so every};
+#NOP {plan starts from the room the character stands in. The first plan queues the busy probe (its answer carries the prompt};
+#NOP {that publishes the death room's scan, F2) and walks home, or to the stop room. Every later plan (timer resend, on_fail,};
+#NOP {a cleared stop at a reopen, operator revive) drops the stop and walks home from an underworld node only (E6).};
+
+#NOP {@_DeathAliasDefined{name}: 1 when name is a defined alias (the exact lookup of _command_alias_defined,};
+#NOP {pkg/pkg_command_engine.tin): an undefined callback must never reach the MUD as text (E16).};
+#FUNCTION {_DeathAliasDefined} {
+    #IF {"%1" != "{^[A-Za-z0-9_]+$}"} {
+        #RETURN {0};
+    };
+    #LOCAL {lines} {};
+    #LINE QUIET {#LINE CAPTURE {lines} {#ALIAS {%1}}};
+    #IF {&{lines[]} > 0} {
+        #RETURN {1};
+    };
+    #RETURN {0};
+};
+
+#NOP {@_DeathWalkNode{}: Env[room_id] when it is a death-world node (GamePort[DEATH_ROOMS]), else '' (E5; no port: ''). Pure.};
+#FUNCTION {_DeathWalkNode} {
+    #LOCAL {here} {$Env[room_id]};
+    #IF {"$here" === "" || &{GamePort[DEATH_ROOMS]} == 0} {
+        #RETURN {};
+    };
+    #LOCAL {r} {};
+    #FOREACH {$GamePort[DEATH_ROOMS][%*]} {r} {
+        #IF {"$r" === "$here"} {
+            #RETURN {$here};
+        };
+    };
+    #RETURN {};
+};
+
+#NOP {@_DeathScanInFlight{}: 1 while a room scan is in flight (the overlay's scan class GamePort[SCAN_CLASS] loaded, killed};
+#NOP {on publish; no port: 0; the same test as pkg/pkg_callback.tin _callback_scan_in_flight). An arm then would wait for};
+#NOP {the publish and re-arm under a new token.};
+#FUNCTION {_DeathScanInFlight} {
+    #IF {&{GamePort[SCAN_CLASS]} == 0 || "$GamePort[SCAN_CLASS]" == ""} {
+        #RETURN {0};
+    };
+    #INFO {CLASSES} {SAVE};
+    #LOCAL {i} {};
+    #FOREACH {*info[CLASSES][]} {i} {
+        #IF {"$info[CLASSES][$i][arg1]" == "$GamePort[SCAN_CLASS]"} {
+            #RETURN {1};
+        };
+    };
+    #RETURN {0};
+};
+
+#NOP {_death_walk_queue {entry}: CE one entry owned D<seq> (E7): the reopen leaf finds it in the close's OWNERS, every};
+#NOP {re-plan, cancel and end withdraws it. The caller's OwnCtx comes back after.};
+#ALIAS {_death_walk_queue} {
+    #LOCAL {own_prev} {};
+    #IF {&{OwnCtx}} {
+        #LOCAL {own_prev} {$OwnCtx};
+    };
+    #VARIABLE {OwnCtx} {D$Death[WALK][SEQ]};
+    CE {%1};
+    #VARIABLE {OwnCtx} {$own_prev};
+};
+
+#NOP {_death_walk_go: arm the walk's callback from the current room: to GamePort[DEATH_STOP] while a stop is pending, else};
+#NOP {to GamePort[DEATH_HOME]; no such port: no arm, STUCK and one Warn (the timer decides). Owner '' with OwnCtx cleared (E3): no task teardown cancels it, no Travel[GEN]; the moves are W<walk>. TOKEN};
+#NOP {= the arm's token (@CallbackLastArm{}, E14), kept only while the walk is still this one in TRAVEL (an arrival};
+#NOP {inside the arm already moved it on). A refused arm (a foreign walk or callback, E15) leaves TOKEN 0: the timer.};
+#NOP {A room scan in flight: no arm yet (WAIT_SCAN); the [death] scan leaf arms at its publish. The callback's own scan};
+#NOP {wait would re-arm at the publish under a new token, so the walk would no longer know its callback (E14).};
+#ALIAS {_death_walk_go} {
+    #IF {@_DeathScanInFlight{}} {
+        #VARIABLE {Death[WALK][PHASE]} {WAIT_SCAN};
+        #VARIABLE {Death[WALK][TOKEN]} {0};
+        #RETURN;
+    };
+    #LOCAL {port} {DEATH_HOME};
+    #IF {"$Death[WALK][STOP]" !== ""} {
+        #LOCAL {port} {DEATH_STOP};
+    };
+    #LOCAL {target} {};
+    #IF {&{GamePort[$port]}} {
+        #LOCAL {target} {$GamePort[$port]};
+    };
+    #IF {"$target" === ""} {
+        #VARIABLE {Death[WALK][PHASE]} {STUCK};
+        #VARIABLE {Death[WALK][TOKEN]} {0};
+        Warn {[death] 未设置 GamePort[$port]：$Death[WALK][OWNER] 的复活行走没有目标，等计时器。};
+        #RETURN;
+    };
+    #LOCAL {seq} {$Death[WALK][SEQ]};
+    #VARIABLE {Death[WALK][PHASE]} {TRAVEL};
+    #VARIABLE {Death[WALK][TOKEN]} {0};
+    #LOCAL {own_prev} {};
+    #IF {&{OwnCtx}} {
+        #LOCAL {own_prev} {$OwnCtx};
+    };
+    #VARIABLE {OwnCtx} {};
+    callback {$target} {_death_walk_arrived} {_death_walk_travel_fail};
+    #LOCAL {tok} {@CallbackLastArm{}};
+    #VARIABLE {OwnCtx} {$own_prev};
+    #IF {"$Death[WALK][SEQ]" === "$seq" && "$Death[WALK][PHASE]" === "TRAVEL"} {
+        #VARIABLE {Death[WALK][TOKEN]} {$tok};
+    };
+};
+
+#NOP {_death_walk_plan {why}: FIRST | RESEND | FAIL | REOPEN | RESUME | OPERATOR (E4 E6). Every plan but FIRST drops the};
+#NOP {stop and withdraws the walk's D<seq> entries (a stop still queued never goes out after a re-plan). While no};
+#NOP {underworld room was seen yet (FIRST, or WAIT_ROOM): queue the busy probe, then walk now when Env is an underworld node,};
+#NOP {else WAIT_ROOM (the [death] scan leaf walks at the first published underworld scan; from the dead leaves Env is};
+#NOP {still the death room, F1). Otherwise walk home from an underworld node, or one Warn and nothing (STUCK).};
+#ALIAS {_death_walk_plan} {
+    #LOCAL {why} {%1};
+    #IF {"$Death[WALK][OWNER]" === ""} {
+        #RETURN;
+    };
+    #IF {"$why" !== "FIRST"} {
+        #VARIABLE {Death[WALK][STOP]} {};
+        _command_withdraw {D$Death[WALK][SEQ]};
+        #NOP {A pending look went with the withdraw (or a close's queue clear): this plan may look again.};
+        #IF {"$Death[WALK][PHASE]" === "LOOK"} {
+            #VARIABLE {Death[WALK][PHASE]} {STUCK};
+        };
+    };
+    #IF {"$why" === "FIRST" || "$Death[WALK][PHASE]" === "WAIT_ROOM"} {
+        #IF {&{GamePort[BUSY_PROBE]} && "$GamePort[BUSY_PROBE]" != ""} {
+            _death_walk_queue {$GamePort[BUSY_PROBE]};
+        };
+        #IF {"@_DeathWalkNode{}" === ""} {
+            #VARIABLE {Death[WALK][PHASE]} {WAIT_ROOM};
+            #RETURN;
+        };
+        _death_walk_go;
+        #RETURN;
+    };
+    #IF {"@_DeathWalkNode{}" === ""} {
+        _death_walk_relook_or_stuck;
+        #RETURN;
+    };
+    _death_walk_go;
+};
+
+#NOP {_death_walk_relook_or_stuck: the room is no underworld node. A title can arrive cut (its head bytes lost, task};
+#NOP {12-12-revive-timeout-halt handoff; the scan still completes on the exits line), so before STUCK look once (LOOK,};
+#NOP {GamePort[ROOM_LOOK], owned D<seq>): the [death] scan leaf walks from what it shows, or goes STUCK. No port, or the};
+#NOP {look of this plan already answered (PHASE LOOK): STUCK at once, one Warn; the timer decides (task};
+#NOP {12-11-travel-zero-stuck M3, like the walk's unknown-room look of M2).};
+#ALIAS {_death_walk_relook_or_stuck} {
+    #IF {"$Death[WALK][PHASE]" !== "LOOK" && &{GamePort[ROOM_LOOK]} && "$GamePort[ROOM_LOOK]" != ""} {
+        #VARIABLE {Death[WALK][PHASE]} {LOOK};
+        #VARIABLE {Death[WALK][TOKEN]} {0};
+        Info {[death] $Death[WALK][OWNER] 的复活行走看不出「$Env[room_id]」是阴间哪里，再看一次。};
+        _death_walk_queue {$GamePort[ROOM_LOOK]};
+        #RETURN;
+    };
+    #VARIABLE {Death[WALK][PHASE]} {STUCK};
+    Warn {[death] $Death[WALK][OWNER] 的复活行走无法从「$Env[room_id]」重新规划，等待。};
+};
+
+#NOP {callback on_arrive (E8): verified arrival at the stop room with a stop pending: PHASE STOP, the stop entry queued under};
+#NOP {D<seq> (it calls death_walk_resume once its work went out). At the home room with no revival line seen: nothing more};
+#NOP {to walk (STUCK, the timer decides).};
+#ALIAS {_death_walk_arrived} {
+    #IF {"$Death[WALK][OWNER]" === ""} {
+        #RETURN;
+    };
+    #VARIABLE {Death[WALK][TOKEN]} {0};
+    #IF {"$Death[WALK][STOP]" === ""} {
+        #VARIABLE {Death[WALK][PHASE]} {STUCK};
+        Debug {[death] $Death[WALK][OWNER] 的复活行走已到达 $Env[room_id]，未见复活。};
+        #RETURN;
+    };
+    #VARIABLE {Death[WALK][PHASE]} {STOP};
+    _death_walk_queue {$Death[WALK][STOP]};
+};
+
+#NOP {callback on_fail (E6 E18): the walk ended elsewhere (a throttle cleared or refused a move: [travel] at the reopen or};
+#NOP {its 60 s timeout, a LOST): re-plan from the current room, at most 3 times per try; the 4th: one Warn, the timer.};
+#ALIAS {_death_walk_travel_fail} {
+    #IF {"$Death[WALK][OWNER]" === ""} {
+        #RETURN;
+    };
+    #VARIABLE {Death[WALK][TOKEN]} {0};
+    #MATH {Death[WALK][REPLANS]} {$Death[WALK][REPLANS] + 1};
+    #IF {$Death[WALK][REPLANS] > 3} {
+        #VARIABLE {Death[WALK][PHASE]} {STUCK};
+        Warn {[death] $Death[WALK][OWNER] 的复活行走 3 次重新规划仍未到达，等待超时重发。};
+        #RETURN;
+    };
+    _death_walk_plan {FAIL};
+};
+
+#NOP {_death_walk_drop (E14): the walk's own callback (token match, public API) and, behind it, its travel (travel_unload:};
+#NOP {silent, no STOPPED wakes a task or traverse); a foreign walk is never touched. Then every D<seq> entry still queued.};
+#ALIAS {_death_walk_drop} {
+    #LOCAL {tok} {$Death[WALK][TOKEN]};
+    #IF {"$tok" != "" && "$tok" != "0" && "@CallbackToken{}" == "$tok"} {
+        callback_cancel;
+        #IF {"$Travel[started]" == "1"} {
+            travel_unload;
+        };
+    };
+    #VARIABLE {Death[WALK][TOKEN]} {0};
+    #IF {"$Death[WALK][SEQ]" != "" && "$Death[WALK][SEQ]" != "0"} {
+        _command_withdraw {D$Death[WALK][SEQ]};
+    };
+};
+
+#ALIAS {_death_walk_clear} {
+    #VARIABLE {Death[WALK]} {{OWNER} {} {CB} {} {T} {0} {RESENT} {0} {STOP} {} {PHASE} {} {TOKEN} {0} {SEQ} {0} {REPLANS} {0}};
+};
+
+#ALIAS {_death_walk_arm} {
+    #CLASS {death_rt} {ASSIGN} {
+        #LINE QUIET {#UNDELAY {delay_death_walk}};
+        #DELAY {delay_death_walk} {_death_walk_timeout} {$Death[WALK][T]};
+    };
+};
+
+#NOP {death_walk {owner} {on_result} {timeout} [{stop}] (stage-1 design §2.1, stage-2 §2.1): start the revive walk. on_result};
+#NOP {(an alias or empty) is called as <on_result> {REVIVED} or {FAILED} after the walk is cleared. timeout seconds per};
+#NOP {try, 0 = no timer and no resend. stop: one CE entry without ;, queued at the stop room after a verified arrival, only in};
+#NOP {the first plan; it calls death_walk_resume once its own work went out. A stop goes with any timeout (E11): a resend};
+#NOP {re-plans home without it, so it never goes out twice. Refused (Warn, no walk) when the character is not dead and not};
+#NOP {in an underworld node (E16: a ghost after a restart has the dead flag 0). A walk already running for the same owner:};
+#NOP {nothing (Debug). One of another owner is stale (every walk starts after a new death): cancelled with its timer and};
+#NOP {no callback, one Warn, then this walk starts (check N1).};
+#ALIAS {death_walk} {
+    #LOCAL {owner} {%1};
+    #LOCAL {cb} {%2};
+    #LOCAL {t} {%3};
+    #LOCAL {stop} {%4};
+    #IF {"$owner" != "{^[a-z_]+$}"} {
+        Warn {[death] death_walk: 非法的 owner「$owner」，不行走。};
+        #RETURN;
+    };
+    #IF {"$Death[WALK][OWNER]" === "$owner"} {
+        Debug {[death] $owner 的复活行走已在进行，不重复发送。};
+        #RETURN;
+    };
+    #IF {"$t" != "{^[0-9]+$}"} {
+        Warn {[death] death_walk: 非法的 timeout「$t」，按 0 处理。};
+        #LOCAL {t} {0};
+    };
+    #IF {"$Char[State][dead]" != "1" && "@_DeathWalkNode{}" === ""} {
+        Warn {[death] $owner 的复活行走未开始：角色未死亡，也不在阴间（$Env[room_id]）。};
+        #RETURN;
+    };
+    #IF {"$Death[WALK][OWNER]" !== ""} {
+        #LOCAL {stale} {$Death[WALK][OWNER]};
+        Warn {[death] $stale 的复活行走已过期（新的死亡由 $owner 处理），取消。};
+        death_walk_cancel {$stale};
+    };
+    #MATH {DeathWalkSeq} {$DeathWalkSeq + 1};
+    #VARIABLE {Death[WALK]} {{OWNER} {$owner} {CB} {$cb} {T} {$t} {RESENT} {0} {STOP} {$stop} {PHASE} {} {TOKEN} {0} {SEQ} {$DeathWalkSeq} {REPLANS} {0}};
+    _death_walk_plan {FIRST};
+    #IF {$t > 0} {
+        _death_walk_arm;
+    };
+};
+
+#NOP {delay_death_walk body (E12): the first expiry Warns (text pinned by FD-D8), drops the walk's own callback, travel and};
+#NOP {D<seq> entries and re-plans from the current room without the stop (WAIT_ROOM: the probe again), re-armed; the};
+#NOP {second ends FAILED.};
+#ALIAS {_death_walk_timeout} {
+    #IF {"$Death[WALK][OWNER]" === ""} {
+        #RETURN;
+    };
+    #IF {"$Death[WALK][RESENT]" != "1"} {
+        #VARIABLE {Death[WALK][RESENT]} {1};
+        #VARIABLE {Death[WALK][REPLANS]} {0};
+        Warn {[$Death[WALK][OWNER]] $Death[WALK][T] 秒未复活，再发一次 revive。};
+        _death_walk_drop;
+        _death_walk_plan {RESEND};
+        _death_walk_arm;
+        #RETURN;
+    };
+    _death_walk_end {FAILED};
+};
+
+#NOP {_death_walk_end {REVIVED|FAILED} (E13): drop the walk's own callback, travel and D<seq> entries, clear the walk and};
+#NOP {its timer, then call the owner's on_result (E16: only a defined alias; an undefined one is a Warn). FAILED with an};
+#NOP {undefined on_result (its module class unloaded, e.g. a task after task off) also halts: fault_halt {REVIVE_TIMEOUT}, once,};
+#NOP {where pkg_fault is loaded (revive-timeout halt, user (b)). REVIVED: the Warn only. Empty on_result: nothing.};
+#ALIAS {_death_walk_end} {
+    _death_walk_drop;
+    #LINE QUIET {#UNDELAY {delay_death_walk}};
+    #LOCAL {owner} {$Death[WALK][OWNER]};
+    #LOCAL {cb} {$Death[WALK][CB]};
+    _death_walk_clear;
+    #IF {"$cb" === ""} {
+        #RETURN;
+    };
+    #IF {"@_DeathAliasDefined{$cb}" != "1"} {
+        Warn {[death] 复活行走回调 $cb 未定义（$owner %1），忽略。};
+        #IF {"%1" === "FAILED" && "@_DeathAliasDefined{fault_halt}" == "1"} {
+            fault_halt {REVIVE_TIMEOUT};
+        };
+        #RETURN;
+    };
+    $cb {%1};
+};
+
+#NOP {death_walk_resume (E9): the stop's work went out (its alias calls this): plan home from the current room (the stop room:};
+#NOP {GamePort[DEATH_STOP]), the stop cleared; the walk stays until the revival. No walk, or no stop left: nothing.};
+#ALIAS {death_walk_resume} {
+    #IF {"$Death[WALK][OWNER]" === "" || "$Death[WALK][STOP]" === ""} {
+        #RETURN;
+    };
+    _death_walk_drop;
+    _death_walk_plan {RESUME};
+};
+
+#NOP {death_walk_cancel {owner}: drop owner's walk (its callback, travel, D<seq> entries) and its timer, no callback (E17:};
+#NOP {halts). Another owner: nothing.};
+#ALIAS {death_walk_cancel} {
+    #IF {"$Death[WALK][OWNER]" === "" || "$Death[WALK][OWNER]" !== "%1"} {
+        #RETURN;
+    };
+    _death_walk_drop;
+    #LINE QUIET {#UNDELAY {delay_death_walk}};
+    _death_walk_clear;
+};
+
+#NOP {revive: the operator alias (E17). A walk running: re-plan it from the current room now (Info). None: a walk of};
+#NOP {owner operator with the 120 s timer (also a ghost after a restart, dead flag 0, in an underworld node; elsewhere};
+#NOP {alive: the death_walk Warn, nothing sent). Never a second death_walk while one runs (it would cancel it as stale).};
+#ALIAS revive {
+    #IF {"$Death[WALK][OWNER]" !== ""} {
+        Info {[death] revive：重新规划 $Death[WALK][OWNER] 的复活行走。};
+        #VARIABLE {Death[WALK][REPLANS]} {0};
+        _death_walk_drop;
+        _death_walk_plan {OPERATOR};
+        #RETURN;
+    };
+    death_walk {operator} {} {120};
+};
+
+#NOP {Last leaf of the revived fan-out (event_bus_states.tin, after [steplog]): a running walk ends REVIVED. No walk};
+#NOP {(none started, or FAILED / cancelled before): nothing.};
+#EVENT {VARIABLE UPDATED Hooks[state_updated][revived][death]} {
+    #IF {"$Death[WALK][OWNER]" === ""} {
+        #RETURN;
+    };
+    _death_walk_end {REVIVED};
+};
+
+#NOP {@_DeathWalkLanded{}: 1 when the walk's revival line was missed (task 11-19-revive-missed-line-heal): the character};
+#NOP {is still flagged dead, the walk already left from an underworld node (PHASE past WAIT_ROOM: a scan of the living room};
+#NOP {the character died in can still publish after the death), and the published room is no underworld node but the};
+#NOP {revival room (GamePort[DEATH_HOME]) or another MAP room. An unmapped room (the underworld has more than the walk's};
+#NOP {nodes) is never a landing: the timer decides. Pure.};
+#FUNCTION {_DeathWalkLanded} {
+    #IF {"$Death[WALK][OWNER]" === "" || "$Char[State][dead]" != "1"} {
+        #RETURN {0};
+    };
+    #IF {"$Death[WALK][PHASE]" === "" || "$Death[WALK][PHASE]" === "WAIT_ROOM"} {
+        #RETURN {0};
+    };
+    #LOCAL {here} {$Env[room_id]};
+    #IF {"$here" === "" || "@_DeathWalkNode{}" !== ""} {
+        #RETURN {0};
+    };
+    #IF {&{GamePort[DEATH_HOME]} && "$GamePort[DEATH_HOME]" === "$here"} {
+        #RETURN {1};
+    };
+    #IF {&MAP[$here]} {
+        #RETURN {1};
+    };
+    #RETURN {0};
+};
+
+#NOP {_death_walk_landed: the missed revival (@_DeathWalkLanded{}): one Warn, the revive_line_missed incident (its full};
+#NOP {buffer keeps the unmatched text; where pkg_logging is loaded), then the revival is published as the revival line would:};
+#NOP {the whole revived fan-out runs (state, monitor, task, steplog) and its [death] leaf ends the walk REVIVED.};
+#ALIAS {_death_walk_landed} {
+    #LOCAL {owner} {$Death[WALK][OWNER]};
+    #LOCAL {here} {$Env[room_id]};
+    Warn {[death] $owner 的复活行走已到「$here」，未见复活行，按落地房间视为已复活。};
+    #IF {"@_DeathAliasDefined{IncidentRecord}" == "1"} {
+        IncidentRecord {revive_line_missed} {revive line missed} {owner=$owner phase=$Death[WALK][PHASE] room=$here};
+    };
+    #VARIABLE {Events[CHAR][REVIVED]} {1};
+};
+
+#NOP {A landing without the revival line (@_DeathWalkLanded{}, any PHASE past WAIT_ROOM: the [callback] leaf before};
+#NOP {this one already moved an arrival at the revival room to STUCK) publishes the revival; nothing else then.};
+#NOP {WAIT_ROOM (E4): the first published scan of an underworld node starts the walk. WAIT_SCAN: a plan met a scan in};
+#NOP {flight; its publish walks from the published room, or looks once (LOOK) out of the underworld; LOOK: the look's};
+#NOP {scan walks from an underworld node, else STUCK with one Warn (_death_walk_relook_or_stuck). After [travel] and};
+#NOP {[callback], so a callback armed here is not seen by this publish's leaves.};
+#NOP {hook-leaf Events[ROOM_SCAN][COMPLETE] Hooks[ROOM_SCAN][COMPLETE][death] 135 after:callback -- the revive walk arms its callback on the first underworld scan, after the leaves that would act on a fresh arm, and publishes the revival of a landing without the revival line};
+#EVENT {VARIABLE UPDATED Hooks[ROOM_SCAN][COMPLETE][death]} {
+    #NOP {A transit room of a pipelined walk (@TravelTransit{}, pkg/pkg_travel_pipe.tin E8): the character is already};
+    #NOP {past it; commands bound to the room (the revive walk) wait for a room the walk stops in.};
+    #IF {@TravelTransit{}} {
+        #RETURN;
+    };
+    #IF {"$Death[WALK][OWNER]" === ""} {
+        #RETURN;
+    };
+    #IF {@_DeathWalkLanded{}} {
+        _death_walk_landed;
+        #RETURN;
+    };
+    #IF {"$Death[WALK][PHASE]" !== "WAIT_ROOM" && "$Death[WALK][PHASE]" !== "WAIT_SCAN" && "$Death[WALK][PHASE]" !== "LOOK"} {
+        #RETURN;
+    };
+    #IF {"@_DeathWalkNode{}" === ""} {
+        #IF {"$Death[WALK][PHASE]" !== "WAIT_ROOM"} {
+            _death_walk_relook_or_stuck;
+        };
+        #RETURN;
+    };
+    _death_walk_go;
+};
+
+#NOP {T2 (E10): the close cleared the stop entry (D<seq> in Events[SYSTEM][THROTTLE_CLOSED][OWNERS], PHASE STOP): one Warn,};
+#NOP {the stop dropped (never sent later), walk home from here. PHASE LOOK: the close cleared the look (no scan will come),};
+#NOP {one Info and re-plan: a fresh look, or the walk from an underworld node (task 12-11-travel-zero-stuck M3). T1 / T1b re-plan through on_fail; T3 (WAIT_ROOM, its probe};
+#NOP {cleared) needs nothing: the probe's answer carries the prompt that publishes the pending scan.};
+#NOP {hook-leaf Events[SYSTEM][THROTTLE_REOPENED] Hooks[SYSTEM][THROTTLE_REOPENED][death] 25 after:travel? before:task -- a revive walk whose stop entry the close cleared walks home without it, after [travel] re-planned a cleared move};
+#EVENT {VARIABLE UPDATED Hooks[SYSTEM][THROTTLE_REOPENED][death]} {
+    #IF {"$Death[WALK][OWNER]" === "" || ("$Death[WALK][PHASE]" !== "STOP" && "$Death[WALK][PHASE]" !== "LOOK")} {
+        #RETURN;
+    };
+    #IF {&{Events[SYSTEM][THROTTLE_CLOSED][OWNERS]} == 0} {
+        #RETURN;
+    };
+    #LOCAL {hit} {0};
+    #LOCAL {o} {};
+    #FOREACH {$Events[SYSTEM][THROTTLE_CLOSED][OWNERS][%*]} {o} {
+        #IF {"$o" === "D$Death[WALK][SEQ]"} {
+            #LOCAL {hit} {1};
+        };
+    };
+    #IF {$hit == 0} {
+        #RETURN;
+    };
+    #IF {"$Death[WALK][PHASE]" === "LOOK"} {
+        Info {[death] 节流清空了 $Death[WALK][OWNER] 复活行走的 look，重新规划。};
+    };
+    #ELSE {
+        Warn {[death] 节流清空了 $Death[WALK][OWNER] 的 stop，不再发送，直接回复活点。};
+    };
+    _death_walk_plan {REOPEN};
+};

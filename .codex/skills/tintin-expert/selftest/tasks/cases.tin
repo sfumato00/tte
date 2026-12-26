@@ -1,0 +1,49 @@
+#NOP Linter fixture -- NOT loadable game code. lint.pl judges this file as tasks/cases.tin
+#NOP (scope_path), so the tasks/-scoped rules apply. Expected output: selftest/expected.txt.
+
+#NOP ---- R013: bare callback / go in a task module ----
+#ALIAS {st_task_walk} {
+    callback {room} {st_arrive};
+    go {room};
+    #IF {1} {go $room};
+};
+
+#NOP ---- R013: must NOT fire on task_travel, comments or an alias named go ----
+#ALIAS {st_task_travel} {
+    task_travel {room} {st_arrive};
+    #NOP {callback {room} {st_arrive}};
+};
+#ALIAS {go} {#NOP};
+
+#NOP ---- R014: runtime timers outside ASSIGN ----
+#ALIAS {st_task_timer} {
+    #DELAY {st_task_delay} {
+        #NOP {later};
+    } {1};
+    #TICKER {st_task_ticker} {#NOP} {5};
+};
+
+#NOP ---- R014: must NOT fire at load time, inside ASSIGN, or on #UNDELAY ----
+#DELAY {st_load_delay} {#NOP} {1};
+#ALIAS {st_task_timer_owned} {
+    #CLASS {task_module_rt} {ASSIGN} {
+        #DELAY {st_owned_delay} {
+            #NOP {later};
+        } {1};
+    };
+    #CLASS other_module_rt ASSIGN {#TICKER {st_owned_ticker} {#NOP} {5}};
+    #UNDELAY {st_task_delay};
+};
+
+#NOP ---- R013: must NOT fire in a mid-line #NOP or a text argument (CE {go x} still calls the alias) ----
+#ALIAS {st_task_text} {
+    CE {hp}; #NOP {go {room}};
+    Info {callback failed, go home};
+    #VARIABLE {st_cmd} {go north};
+    CE {go {room}};
+};
+
+#NOP ---- R014: an ASSIGN that closes on the line does not cover a timer after it ----
+#ALIAS {st_task_timer_after} {
+    #CLASS {task_module_rt} {ASSIGN} {#VARIABLE {st_x} {1}}; #DELAY {st_after_delay} {#NOP} {1};
+};

@@ -1,0 +1,2 @@
+#NOP {overlay_load fixture: an overlay that stops before its last line (no OverlayLoaded).};
+#CLASS ov_fixture_t READ {./tests/fixtures/overlay_load/mod.tin};

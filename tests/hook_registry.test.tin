@@ -1,0 +1,58 @@
+#NOP {HOOK_REGISTRY: every fan-out of pkg/hooks/hooks.tin publishes its leaves once each, in the declared order (task};
+#NOP {10-23-fh-hook-registry). tte unit writes tests/generated/hook_registry.fixture.tin (e2e/ttekit/hooks.py): the};
+#NOP {generator verdict (HR[ok], HR[error], HR[stale]: an error or a hand-edited leaf block fails here, with the fix in};
+#NOP {the message) and one row per fan-out: its trigger and the leaf writes it must cause, in dispatch order, as};
+#NOP {|key=value. Before the first hook-fanout marker the expectation is the body text (extract mode), after it the};
+#NOP {declarations. One recorder #EVENT per key appends each write to HrSeq; each row compares it literally. A guarded};
+#NOP {body gets a second row that must write nothing (INITIATION 0, PROCESSING MODE OTHER); the dynamic owner leaves};
+#NOP {resolve to [hr_owner]. Guide: docs/e2e-testing.md, "Hook registry".};
+
+#CLASS {test_kit} {READ} {./tests/lib/kit.tin};
+TestBegin {HOOK_REGISTRY};
+
+#CLASS {hooks} {READ} {./pkg/pkg_hooks.tin};
+
+#NOP {_hr_hit KEY VALUE: a recorder fired (the fixture defines one #EVENT per key).};
+#ALIAS {_hr_hit} {
+    #VARIABLE {HrSeq} {$HrSeq|%1=%2};
+};
+
+#NOP {_hr_begin N: row N starts; its preparation writes ran before, so they are not recorded.};
+#ALIAS {_hr_begin} {
+    #VARIABLE {HrSeq} {};
+};
+
+#NOP {_hr_end N: row N's trigger ran; compare literally (Expect compares with a pattern).};
+#ALIAS {_hr_end} {
+    #MATH {HrRan} {$HrRan + 1};
+    #IF {"$HrSeq" !== "$HR[row][%1][expect]"} {
+        Fail {row %1 $HR[row][%1][source]: expected '$HR[row][%1][expect]' actual '$HrSeq'};
+    };
+};
+
+#NOP {Floors: an empty or truncated scan must not pass. Raise them when fan-outs or keys are added.};
+#VARIABLE {HrFloor} {{fanouts}{25}{keys}{63}{rows}{26}};
+
+#NOP {The fixture exists only in the tte sandbox, so its path goes through a variable that lint R005 does not};
+#NOP {resolve. A missing fixture prints FILE NOT FOUND, which tte reports as ERROR.};
+#VARIABLE {HR} {{ok}{0}{error}{not generated}{n}{0}};
+#VARIABLE {HrRan} {0};
+#VARIABLE {HrFixture} {./tests/generated/hook_registry.fixture.tin};
+#CLASS {hook_registry_fixture} {READ} {$HrFixture};
+
+#NOP {Top level: the three-argument #IF, a separate #ELSE statement is not chained here.};
+#IF {$HR[ok] == 1} {
+    Expect {$HR[stale]} {0} {no stale leaf block};
+    ExpectAtLeast {$HR[fanouts]} {$HrFloor[fanouts]} {fan-outs scanned};
+    ExpectAtLeast {$HR[keys]} {$HrFloor[keys]} {keys published};
+    ExpectAtLeast {$HR[n]} {$HrFloor[rows]} {runtime rows};
+    _hr_rows;
+    Expect {$HrRan} {$HR[n]} {every runtime row ran};
+} {
+    Fail {$HR[error]};
+};
+#SHOWME {HOOK_REGISTRY mode=$HR[mode] fanouts=$HR[fanouts] keys=$HR[keys] files=$HR[files] rows=$HR[n] ran=$HrRan recorders=$HR[recorders]};
+
+TestEnd;
+
+#END {\};

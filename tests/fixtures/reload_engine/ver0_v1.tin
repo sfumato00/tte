@@ -1,0 +1,3 @@
+#NOP {reload_engine fixture rl_ver0 v1: first versioned (0 -> 1 needs no migration).};
+#VARIABLE {StateVersion[rl_ver0]} {1};
+state_init {RlVer0} {{shape}{v0}};

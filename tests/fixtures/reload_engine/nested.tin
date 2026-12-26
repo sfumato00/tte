@@ -1,0 +1,3 @@
+#NOP {reload_engine fixture rl_nested: counts its reads.};
+#ALIAS {rl_nested_ping} {#NOP};
+#MATH {RlReads[nested]} {$RlReads[nested] + 1};

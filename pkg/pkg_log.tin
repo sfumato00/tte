@@ -1,0 +1,49 @@
+#NOP The Log Module that records important events;
+#IF {&{Incident[Policy]} == 0} {
+    class_read {logging} {./pkg/pkg_logging.tin};
+};
+#IF {&{SessionEnd[ATTEMPTS]} == 0} {
+    class_read {session_end} {./pkg/pkg_session_end.tin};
+};
+
+#NOP {hook-leaf Events[KILL][ATTEMPT] Hooks[KILL][ATTEMPT][monitoring] 20 before:security? -- security can start the fight exit, whose quit can drop the link in the same call (the fault package then ends the task DISCONNECTED): monitoring's kill_attempt incident reads the live Task[NAME]};
+#EVENT {VARIABLE UPDATED Hooks[KILL][ATTEMPT][monitoring]} {
+    #VARIABLE {Incident[Threat][AT]} {@Epoch{}};
+    #VARIABLE {Incident[Threat][FROM]} {$Events[KILL][FROM]};
+    #VARIABLE {Incident[Threat][RAW]} {$Events[KILL][RAW]};
+    #NOP {Recorded only while a task the overlay lists in GamePort[KILL_INCIDENT_TASKS] runs (a fight task, say;};
+    #NOP {task 10-09-oss-c1-decouple S12c); unset: never. The threat above is marked always.};
+    #IF {&{Task[NAME]} && "$Task[NAME]" !== "" && &{GamePort[KILL_INCIDENT_TASKS][$Task[NAME]]}} {
+        IncidentRecord {kill_attempt} {player kill attempt} {from=$Events[KILL][FROM] raw=$Events[KILL][RAW]};
+    };
+};
+
+#NOP {SIGHUP / SIGTERM: an external end (restart, stop, heartbeat; TAIL evidence); any other signal or error: a crash};
+#NOP {(system_crash BUFFER). Both end the session: pkg/pkg_session_end.tin writes its session_end line.};
+#NOP {hook-leaf Events[SYSTEM][CRASH][SEQ] Hooks[SYSTEM][CRASH][monitoring] 10};
+#EVENT {VARIABLE UPDATED Hooks[SYSTEM][CRASH][monitoring]} {
+    #NOP {SEQ 0: the counter's initialisation (a re-read of the system bus), not a crash.};
+    #IF {$Events[SYSTEM][CRASH][SEQ] < 1} {
+        #RETURN;
+    };
+    #LOCAL sig {};
+    #LOCAL msg {};
+    #IF {&{Events[SYSTEM][CRASH][SIGNAL]}} {#LOCAL sig {$Events[SYSTEM][CRASH][SIGNAL]};};
+    #IF {&{Events[SYSTEM][CRASH][MESSAGE]}} {#LOCAL msg {$Events[SYSTEM][CRASH][MESSAGE]};};
+    session_end_signal {$sig} {$msg};
+};
+
+#NOP {hook-leaf Events[SYSTEM][ERROR][SEQ] Hooks[SYSTEM][ERROR][monitoring] 20};
+#EVENT {VARIABLE UPDATED Hooks[SYSTEM][ERROR][monitoring]} {
+    IncidentRecord {system_error} {TinTin system error} {name=$Events[SYSTEM][ERROR][NAME] operation=$Events[SYSTEM][ERROR][OPERATION] code=$Events[SYSTEM][ERROR][CODE] message=$Events[SYSTEM][ERROR][MESSAGE]};
+};
+
+#NOP {hook-leaf Events[SYSTEM][FILE_NOT_FOUND][SEQ] Hooks[SYSTEM][FILE_NOT_FOUND][monitoring] 10};
+#EVENT {VARIABLE UPDATED Hooks[SYSTEM][FILE_NOT_FOUND][monitoring]} {
+    IncidentRecord {file_not_found} {TinTin read error} {file=$Events[SYSTEM][FILE_NOT_FOUND][FILE_NAME] error=$Events[SYSTEM][FILE_NOT_FOUND][ERROR]};
+};
+
+#NOP {hook-leaf Events[PROGRAM][TERMINATION] Hooks[PROGRAM][TERMINATION][monitoring] 20};
+#EVENT {VARIABLE UPDATED Hooks[PROGRAM][TERMINATION][monitoring]} {
+    IncidentRecord {program_termination} {program termination} {};
+};

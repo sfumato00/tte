@@ -1,0 +1,630 @@
+signal-safe crash handling and syserr_fatal fix
+
+Fix deterministic secondary SIGSEGV in syserr_fatal() caused by stray
+format arguments passed to print_stdout(), and annotate print_stdout()
+with format(printf, 3, 4) (fixing text.c ptrdiff_t specifier). Fix the
+"SIGHUB" event typo to "SIGHUP" (main.c + tables.c) and the "signal
+SIGUSR2" error string. Register SIGBUS and SIGILL handlers, guard NULL
+gtd/gts/level/screen pointers in fatal/signal paths, and clear
+gtd->level->ignore before dispatching SIGHUP and SYSTEM CRASH.
+
+Defer SIGTERM, SIGHUP, SIGUSR1, and SIGUSR2 via volatile sig_atomic_t
+flags polled outside signal context in mainloop(), ttv3_low_latency_wait(),
+and after do_system()/do_script() child waits. Emit async-signal-safe
+stderr markers plus backtrace_symbols_fd() with an alarm(3) watchdog on
+synchronous fatal faults, and terminate cleanly with default signal
+disposition instead of re-entering abort_handler.
+
+Marker "TTV3-PATCH crash-observability 1".
+---
+ src/main.c   | 334 +++++++++++++++++++++++++++++++++++++++++++--------
+ src/system.c |   4 +
+ src/tables.c |   2 +-
+ src/text.c   |  16 ++-
+ src/tintin.h |  11 +-
+ src/update.c |   6 +
+ 6 files changed, 321 insertions(+), 52 deletions(-)
+
+diff --git a/src/main.c b/src/main.c
+index ca7a295..79b518b 100644
+--- a/src/main.c
++++ b/src/main.c
+@@ -33,11 +33,134 @@
+ #include <sys/stat.h>
+ #endif
+ 
++#if defined(__GLIBC__) || defined(__APPLE__)
++#include <execinfo.h>
++#endif
++
++// ttv3 patch: identifies the build with signal-safe crash handling and syserr_fatal fix.
++
++__attribute__((used)) static const char ttv3_patch_marker_crash_obs[] = "TTV3-PATCH crash-observability 1";
++
+ /*************** globals ******************/
+ 
+ struct session *gts;
+ struct tintin_data *gtd;
+ 
++static volatile sig_atomic_t ttv3_pending_fatal_sig = 0;
++static volatile sig_atomic_t ttv3_pending_usr_mask = 0;
++static volatile sig_atomic_t ttv3_in_fatal = 0;
++
++static void ttv3_write_stderr_str(const char *s)
++{
++	size_t len = 0;
++	ssize_t rv;
++
++	if (!s)
++	{
++		return;
++	}
++
++	while (s[len])
++	{
++		len++;
++	}
++
++	while (len > 0)
++	{
++		rv = write(STDERR_FILENO, s, len);
++
++		if (rv <= 0)
++		{
++			break;
++		}
++		s += (size_t) rv;
++		len -= (size_t) rv;
++	}
++}
++
++static void ttv3_write_stderr_int(int val)
++{
++	char buf[24];
++	int pos = (int) sizeof(buf);
++	unsigned int u;
++
++	if (val < 0)
++	{
++		ttv3_write_stderr_str("-");
++		u = (unsigned int) (-(val + 1)) + 1U;
++	}
++	else
++	{
++		u = (unsigned int) val;
++	}
++
++	do
++	{
++		buf[--pos] = (char) ('0' + (u % 10U));
++		u /= 10U;
++	}
++	while (u > 0 && pos > 0);
++
++	while (pos < (int) sizeof(buf))
++	{
++		ssize_t rv = write(STDERR_FILENO, buf + pos, (size_t) ((int) sizeof(buf) - pos));
++
++		if (rv <= 0)
++		{
++			break;
++		}
++		pos += (int) rv;
++	}
++}
++
++static void ttv3_sync_fatal_handler(int sig, char *msg)
++{
++	if (ttv3_in_fatal)
++	{
++		ttv3_write_stderr_str("\nTTV3 FATAL REENTRY sig=");
++		ttv3_write_stderr_int(sig);
++		ttv3_write_stderr_str("\n");
++		signal(sig, SIG_DFL);
++		raise(sig);
++		_exit(128 + (sig > 0 ? sig : 1));
++	}
++
++	ttv3_write_stderr_str("\nTTV3 FATAL SIGNAL sig=");
++	ttv3_write_stderr_int(sig);
++	ttv3_write_stderr_str(" (");
++	ttv3_write_stderr_str(msg);
++	ttv3_write_stderr_str(")\n");
++
++#if defined(__GLIBC__) || defined(__APPLE__)
++	{
++		void *frames[32];
++		int nframes = backtrace(frames, 32);
++
++		if (nframes > 0)
++		{
++			backtrace_symbols_fd(frames, nframes, STDERR_FILENO);
++		}
++	}
++#endif
++
++	signal(sig, SIG_DFL);
++	alarm(3);
++
++	syserr_fatal(sig, msg);
++}
++
++static int ttv3_install_signal(int sig, void (*handler)(int), int flags)
++{
++	struct sigaction sa;
++
++	memset(&sa, 0, sizeof(sa));
++	sa.sa_handler = handler;
++	sigemptyset(&sa.sa_mask);
++	sa.sa_flags = flags;
++
++	return sigaction(sig, &sa, NULL);
++}
++
+ void pipe_handler(int signal)
+ {
+ 	syserr_printf(gtd->ses, "pipe_handler");
+@@ -63,30 +186,54 @@ void ttou_handler(int signal)
+ 	syserr_printf(gtd->ses, "ttou_handler");
+ }
+ 
+-void usr_handler(int signal)
++void usr_handler(int sig)
+ {
+-	check_all_events(gts, EVENT_FLAG_SYSTEM, 0, 1, "SIGUSR", signal == SIGUSR1 ? "1" : "2");
++	sig_atomic_t bit = (sig == SIGUSR1) ? 1 : (sig == SIGUSR2 ? 2 : 0);
++
++	if (bit)
++	{
++#if defined(__GNUC__) || defined(__clang__)
++		__atomic_fetch_or(&ttv3_pending_usr_mask, bit, __ATOMIC_ACQ_REL);
++#else
++		ttv3_pending_usr_mask |= bit;
++#endif
++	}
+ }
+ 
+ /*
+ 	when the screen size changes, take note of it
+ */
+ 
+-void winch_handler(int signal)
++void winch_handler(int sig)
+ {
++	if (gtd == NULL)
++	{
++		return;
++	}
++
+ 	SET_BIT(gtd->flags, TINTIN_FLAG_WINCHUPDATE);
+ 
+ 	gtd->time_session = gtd->time;
+ }
+ 
+-void abort_handler(int signal)
++void abort_handler(int sig)
++{
++	ttv3_sync_fatal_handler(sig, "abort_handler");
++}
++
++void fpe_handler(int sig)
++{
++	ttv3_sync_fatal_handler(sig, "fpe_handler");
++}
++
++void bus_handler(int sig)
+ {
+-	syserr_fatal(signal, "abort_handler");
++	ttv3_sync_fatal_handler(sig, "bus_handler");
+ }
+ 
+-void fpe_handler(int signal)
++void ill_handler(int sig)
+ {
+-	syserr_fatal(signal, "fpe_handler");
++	ttv3_sync_fatal_handler(sig, "ill_handler");
+ }
+ 
+ void child_handler(int signal)
+@@ -118,8 +265,13 @@ void interrupt_handler(int signal)
+ 	}
+ }
+ */
+-void suspend_handler(int signal)
++void suspend_handler(int sig)
+ {
++	if (gtd == NULL)
++	{
++		return;
++	}
++
+ 	show_message(gtd->ses, LIST_COMMAND, "#SIGNAL: SIGTSTP");
+ 
+ 	if (gtd->attach_sock)
+@@ -132,9 +284,56 @@ void suspend_handler(int signal)
+ 	}
+ }
+ 
+-void trap_handler(int signal)
++void trap_async_handler(int sig)
+ {
+-	syserr_fatal(signal, "trap_handler");
++	if (ttv3_in_fatal || ttv3_pending_fatal_sig)
++	{
++		_exit(128 + (sig > 0 ? sig : 1));
++	}
++
++	ttv3_pending_fatal_sig = sig;
++}
++
++void trap_handler(int sig)
++{
++	ttv3_sync_fatal_handler(sig, "trap_handler");
++}
++
++void ttv3_poll_pending_fatal(void)
++{
++	int sig = (int) ttv3_pending_fatal_sig;
++
++	if (sig && !ttv3_in_fatal)
++	{
++		ttv3_pending_fatal_sig = 0;
++		syserr_fatal(sig, "trap_handler");
++	}
++}
++
++void ttv3_poll_pending_signals(void)
++{
++	int usr_mask;
++
++	ttv3_poll_pending_fatal();
++
++#if defined(__GNUC__) || defined(__clang__)
++	usr_mask = (int) __atomic_exchange_n(&ttv3_pending_usr_mask, 0, __ATOMIC_ACQ_REL);
++#else
++	usr_mask = (int) ttv3_pending_usr_mask;
++	ttv3_pending_usr_mask = 0;
++#endif
++
++	if (usr_mask && gts)
++	{
++		if (usr_mask & 1)
++		{
++			check_all_events(gts, EVENT_FLAG_SYSTEM, 0, 1, "SIGUSR", "1");
++		}
++		if (usr_mask & 2)
++		{
++			check_all_events(gts, EVENT_FLAG_SYSTEM, 0, 1, "SIGUSR", "2");
++		}
++	}
+ }
+ 
+ 
+@@ -153,31 +352,45 @@ int main(int argc, char **argv)
+ 		SOCKSinit(argv[0]);
+ 	#endif
+ 
+-	if (signal(SIGTERM, trap_handler) == BADSIG)
++	if (ttv3_install_signal(SIGTERM, trap_async_handler, SA_RESTART) == -1)
+ 	{
+ 		syserr_fatal(-1, "signal SIGTERM");
+ 	}
+ 
+-	if (signal(SIGSEGV, trap_handler) == BADSIG)
++	if (ttv3_install_signal(SIGSEGV, trap_handler, 0) == -1)
+ 	{
+ 		syserr_fatal(-1, "signal SIGSEGV");
+ 	}
+ 
+-	if (signal(SIGHUP, trap_handler) == BADSIG)
++	if (ttv3_install_signal(SIGHUP, trap_async_handler, SA_RESTART) == -1)
+ 	{
+ 		syserr_fatal(-1, "signal SIGHUP");
+ 	}
+ 
+-	if (signal(SIGABRT, abort_handler) == BADSIG)
++	if (ttv3_install_signal(SIGABRT, abort_handler, 0) == -1)
+ 	{
+ 		syserr_fatal(-1, "signal SIGABRT");
+ 	}
+ 
+-	if (signal(SIGFPE, fpe_handler) == BADSIG)
++	if (ttv3_install_signal(SIGFPE, fpe_handler, 0) == -1)
+ 	{
+ 		syserr_fatal(-1, "signal SIGFPE");
+ 	}
+ 
++#ifdef SIGBUS
++	if (ttv3_install_signal(SIGBUS, bus_handler, 0) == -1)
++	{
++		syserr_fatal(-1, "signal SIGBUS");
++	}
++#endif
++
++#ifdef SIGILL
++	if (ttv3_install_signal(SIGILL, ill_handler, 0) == -1)
++	{
++		syserr_fatal(-1, "signal SIGILL");
++	}
++#endif
++
+ /*	if (signal(SIGCHLD, child_handler) == BADSIG)
+ 	{
+ 		syserr_fatal(-1, "signal SIGCHLD");
+@@ -220,14 +433,14 @@ int main(int argc, char **argv)
+ 		syserr_fatal(-1, "signal SIGTTOU");
+ 	}
+ */
+-	if (signal(SIGUSR1, usr_handler) == BADSIG)
++	if (ttv3_install_signal(SIGUSR1, usr_handler, SA_RESTART) == -1)
+ 	{
+ 		syserr_fatal(-1, "signal SIGUSR1");
+ 	}
+ 
+-	if (signal(SIGUSR2, usr_handler) == BADSIG)
++	if (ttv3_install_signal(SIGUSR2, usr_handler, SA_RESTART) == -1)
+ 	{
+-		syserr_fatal(-1, "signal SIGUSR1");
++		syserr_fatal(-1, "signal SIGUSR2");
+ 	}
+ 
+ 	if (signal(SIGWINCH, winch_handler) == BADSIG)
+@@ -821,59 +1034,84 @@ void syserr_signal(int signal, char *msg)
+ 	abort();
+ }
+ 
+-void syserr_fatal(int signal, char *msg)
++void syserr_fatal(int sig, char *msg)
+ {
+ 	char errstr[128];
+-	static char crashed = FALSE;
+ 
+-	if (crashed++)
++	if (ttv3_in_fatal)
+ 	{
+-		print_stdout(0, 0, "\e[1;36msyserr_fatal(crashed) \e[0m\n");
+-
+-		fflush(NULL);
++		ttv3_write_stderr_str("\nsyserr_fatal(crashed)\n");
+ 
+-		exit(-1);
++		_exit(128 + (sig > 0 ? sig : 1));
+ 	}
+ 
+-	if (signal == SIGHUP)
+-	{
+-		crashed--;
+-
+-		check_all_events(gts, SUB_SEC|EVENT_FLAG_SYSTEM, 0, 0, "SIGHUB");
+-
+-		crashed++;
+-	}
++	ttv3_in_fatal = 1;
+ 
+-	if (signal <= 0)
++	if (sig <= 0)
+ 	{
+-		sprintf(errstr, "(error %d: %s", errno, strerror(errno));
++		const char *estr = strerror(errno);
++		snprintf(errstr, sizeof(errstr), "(error %d: %s", errno, estr ? estr : "unknown");
+ 	}
+ 	else
+ 	{
+-		sprintf(errstr, "(signal %d: %s)", signal, strsignal(signal));
++		const char *sstr = strsignal(sig);
++		snprintf(errstr, sizeof(errstr), "(signal %d: %s)", sig, sstr ? sstr : "unknown");
+ 	}
+ 
+-	check_all_events(NULL, SUB_SEC|EVENT_FLAG_SYSTEM, 0, 1, "SYSTEM CRASH", errstr);
+-
+-	if (gtd->level->quiet)
++	if (gtd && gts)
+ 	{
+-		gtd->level->quiet = 0;
+-	}
++		if (gtd->level)
++		{
++			gtd->level->ignore = 0;
++		}
+ 
+-	reset_terminal(gts);
++		if (sig == SIGHUP)
++		{
++			check_all_events(gts, SUB_SEC|EVENT_FLAG_SYSTEM, 0, 0, "SIGHUP");
+ 
+-	reset_screen(gts);
++			if (gtd->level)
++			{
++				gtd->level->ignore = 0;
++			}
++		}
+ 
+-	print_stdout(0, 0, "\e[?1049l\e[r");
++		check_all_events(NULL, SUB_SEC|EVENT_FLAG_SYSTEM, 0, 1, "SYSTEM CRASH", errstr);
+ 
+-	dump_stack();
++		if (gtd->level && gtd->level->quiet)
++		{
++			gtd->level->quiet = 0;
++		}
+ 
+-	print_stdout(0, 0, "%*s", (unsigned char) gtd->screen->cols, "");
+-	print_stdout(0, 0, "\n\e[1;31mFATAL ERROR \e[1;32m%s %s\e[0m\n", (unsigned char) gtd->screen->cols, "", msg, errstr);
++		reset_terminal(gts);
+ 
+-	reset_daemon();
++		reset_screen(gts);
++
++		print_stdout(0, 0, "\e[?1049l\e[r");
++
++		dump_stack();
++
++		if (gtd->screen)
++		{
++			print_stdout(0, 0, "%*s", (unsigned char) gtd->screen->cols, "");
++		}
++	}
++
++	print_stdout(0, 0, "\n\e[1;31mFATAL ERROR \e[1;32m%s %s\e[0m\n", msg ? msg : "", errstr);
++
++	if (gtd)
++	{
++		reset_daemon();
++	}
+ 
+ 	fflush(NULL);
+ 
++	if (sig == SIGTERM || sig == SIGHUP)
++	{
++		signal(sig, SIG_DFL);
++		raise(sig);
++		_exit(128 + sig);
++	}
++
++	signal(SIGABRT, SIG_DFL);
+ 	abort();
+ }
+diff --git a/src/system.c b/src/system.c
+index 2e04f59..acd40a1 100644
+--- a/src/system.c
++++ b/src/system.c
+@@ -732,6 +732,7 @@ DO_COMMAND(do_script)
+ 			}
+ 
+ 			pclose(script);
++			ttv3_poll_pending_fatal();
+ 		}
+ 		else
+ 		{
+@@ -805,6 +806,7 @@ DO_COMMAND(do_script)
+ 			}
+ 
+ 			pclose(script);
++			ttv3_poll_pending_fatal();
+ 		}
+ 		else
+ 		{
+@@ -963,6 +965,8 @@ DO_COMMAND(do_system)
+ 
+ 	refresh_session_terminal(gtd->ses);
+ 
++	ttv3_poll_pending_fatal();
++
+ 	return ses;
+ }
+ 
+diff --git a/src/tables.c b/src/tables.c
+index b0eb6e1..5a280a3 100644
+--- a/src/tables.c
++++ b/src/tables.c
+@@ -884,7 +884,7 @@ struct event_type event_table[] =
+ 	{    "SESSION DISCONNECTED",                   0, EVENT_FLAG_SESSION,  "SESSION",   "a session disconnects"      },
+ 	{    "SESSION TIMED OUT",                      0, EVENT_FLAG_SESSION,  "SESSION",   "a session doesn't connect"  },
+ 	{    "SHORT-CLICKED",                          0, EVENT_FLAG_MOUSE,    "MOUSE",     "mouse is short-clicked"     },
+-	{    "SIGHUB",                                 0, EVENT_FLAG_SYSTEM,   "SYSTEM",    "Terminal has closed"        },
++	{    "SIGHUP",                                 0, EVENT_FLAG_SYSTEM,   "SYSTEM",    "Terminal has closed"        },
+ 	{    "SIGUSR",                                 0, EVENT_FLAG_SYSTEM,   "SYSTEM",    "Raised SIGUSR1 or SIGUSR2"  },
+ 	{    "SWIPED",                                 0, EVENT_FLAG_MOUSE,    "MOUSE",     "mouse swipe"                },
+ 	{    "SYSTEM CRASH",                           0, EVENT_FLAG_SYSTEM,   "SYSTEM",    "system crash"               },
+diff --git a/src/text.c b/src/text.c
+index 207f068..8f5e96c 100644
+--- a/src/text.c
++++ b/src/text.c
+@@ -99,6 +99,18 @@ void print_stdout(int row, int col, char *format, ...)
+ 	len = vasprintf(&buffer, format, args);
+ 	va_end(args);
+ 
++	if (len < 0 || buffer == NULL)
++	{
++		return;
++	}
++
++	if (gtd == NULL)
++	{
++		fputs(buffer, stdout);
++		free(buffer);
++		return;
++	}
++
+ 	if (gtd->detach_port)
+ 	{
+ 		if (gtd->detach_sock)
+@@ -111,7 +123,7 @@ void print_stdout(int row, int col, char *format, ...)
+ 	}
+ 	else
+ 	{
+-		if (gtd->level->ignore == 0)
++		if (gtd->level && gtd->level->ignore == 0)
+ 		{
+ 			SET_BIT(gtd->flags, TINTIN_FLAG_DISPLAYUPDATE);
+ 		}
+@@ -346,7 +358,7 @@ int word_wrap_split(struct session *ses, char *textin, char *textout, int wrap,
+ 	{
+ 		if (cur_height > 10000 || cur_width > 100000)
+ 		{
+-			print_stdout(0, 0, "debug: word_wrap_split: wrap %d height %d width %d los %d start %d end %d\n", wrap, cur_height, cur_width, pto - los, start, end);
++			print_stdout(0, 0, "debug: word_wrap_split: wrap %d height %d width %d los %td start %d end %d\n", wrap, cur_height, cur_width, pto - los, start, end);
+ 			pop_call();
+ 			return 1;
+ 		}
+diff --git a/src/tintin.h b/src/tintin.h
+index 73a92a5..ec88657 100644
+--- a/src/tintin.h
++++ b/src/tintin.h
+@@ -2394,6 +2394,9 @@ extern void abort_handler(int signal);
+ extern void pipe_handler(int signal);
+ extern void suspend_handler(int signal);
+ extern void trap_handler(int signal);
++extern void trap_async_handler(int signal);
++extern void ttv3_poll_pending_signals(void);
++extern void ttv3_poll_pending_fatal(void);
+ extern  int main(int argc, char **argv);
+ extern void init_tintin(int greeting);
+ extern void quitmsg(char *message);
+@@ -2908,8 +2911,14 @@ extern char *get_charset(struct session *ses);
+ #ifndef __TEXT_H__
+ #define __TEXT_H__
+ 
++#if defined(__GNUC__) || defined(__clang__)
++#define TTV3_PRINTF_ATTR(fmt_idx, arg_idx) __attribute__((format(printf, fmt_idx, arg_idx)))
++#else
++#define TTV3_PRINTF_ATTR(fmt_idx, arg_idx)
++#endif
++
+ extern void print_line(struct session *ses, char **str, int isaprompt);
+-extern void print_stdout(int row, int col, char *format, ...);
++extern void print_stdout(int row, int col, char *format, ...) TTV3_PRINTF_ATTR(3, 4);
+ extern  int word_wrap(struct session *ses, char *textin, char *textout, int display, int *height, int *width);
+ extern  int word_wrap_split(struct session *ses, char *textin, char *textout, int wrap, int start, int end, int flags, int *height, int *width);
+ 
+diff --git a/src/update.c b/src/update.c
+index 1b0b711..893f6a2 100644
+--- a/src/update.c
++++ b/src/update.c
+@@ -125,6 +125,8 @@ static void ttv3_low_latency_wait(unsigned long long deadline_utime)
+ 
+ 	while (sub_iters++ < 64)
+ 	{
++		ttv3_poll_pending_signals();
++
+ 		unsigned long long now = utime();
+ 
+ 		if (now >= deadline_utime)
+@@ -205,6 +207,8 @@ static void ttv3_low_latency_wait(unsigned long long deadline_utime)
+ 
+ 		int rv = select(maxfd + 1, maxfd >= 0 ? &rfds : NULL, NULL, maxfd >= 0 ? &efds : NULL, &tv);
+ 
++		ttv3_poll_pending_signals();
++
+ 		if (rv < 0)
+ 		{
+ 			if (errno == EINTR)
+@@ -311,6 +315,8 @@ void mainloop(void)
+ 
+ 	while (TRUE)
+ 	{
++		ttv3_poll_pending_signals();
++
+ 		start_utime = utime();
+ 
+ 		gtd->total_io_exec  += span_time_val;

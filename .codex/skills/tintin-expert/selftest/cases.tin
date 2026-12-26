@@ -1,0 +1,227 @@
+#NOP Linter fixture -- NOT loadable game code. Every line below is either a
+#NOP known violation or a known-good form that must NOT be flagged.
+#NOP {Expected output lives in selftest/expected.txt; run: lint.sh --selftest}
+
+#NOP ---- R001: must NOT fire inside a multi-line #NOP block ----
+#NOP {
+  prose mentioning #if and #var and #showme in lowercase
+};
+
+#NOP ---- R001: must NOT fire inside a text payload ----
+#SHOWME {tip: use #if for conditions};
+#VARIABLE {msg} {run #format to pad};
+
+#NOP ---- R001: must fire in command position ----
+#format {n} {%d} {1};
+#IF {"$a" == "$b"} {#continue;};
+
+#NOP ---- R001 + R002: lowercase command after a #NOP terminator ----
+#NOP note; #showme {x};
+
+#NOP ---- R002: prose tail that would execute ----
+#NOP peel off the rc marker; then parse.;
+
+#NOP ---- R002: must NOT fire, tail is braced ----
+#NOP {peel off the rc marker; then parse.};
+
+#NOP ---- R003: doubled escapes in a multi-line shell body ----
+#SCRIPT {out} {
+    grep foo bar 2>&&1
+    echo $$?
+};
+
+#NOP ---- R003: must NOT fire, correct escaping ----
+#SCRIPT {ok} {sqlite3 -bail $db $q 2>&1; echo rc=$?};
+
+#NOP ---- R005: missing #CLASS READ target ----
+#CLASS nope READ {./does/not/exist.tin};
+class_read {nope} {./does/not/exist_wrapper.tin};
+#NOP ---- R005: must NOT fire, an optional wrapper load ----
+class_read {opt} {./does/not/exist_optional.tin} {optional};
+
+#NOP ---- R007: #ACTION writing canonical state ----
+#ACTION {^x$} {#VARIABLE {Char[State][hp]} {1};} {1};
+
+#NOP ---- R008: wrong-case namespace ----
+#VARIABLE {EVENTS[CHAR][DEAD]} {1};
+
+#NOP ---- R009: must fire with and without spaces ----
+#IF {$state = idle} {#NOP a;};
+#IF {$state=idle} {#NOP b;};
+
+#NOP ---- R009: must NOT fire on a quoted literal or compound operators ----
+#IF {"$sql" == "a = b"} {#NOP c;};
+#IF {$a >= $b && $c != $d} {#NOP d;};
+
+#NOP ---- R009: [=key] is a strict nested-variable lookup, not comparison ----
+#IF {&{Db[COUNT][=$room_id][=$npc_key]}} {#NOP e;};
+#IF {$Db[EPOCH][=$room_id] == 0} {#NOP f;};
+
+#NOP ---- R010: abbreviations the repo has abandoned ----
+#VAR {legacy} {1};
+#UNVAR {legacy};
+
+#NOP ---- must NOT fire: user aliases are not tt++ commands ----
+#gts {something};
+
+#NOP ---- KNOWN LIMITATION, deliberately unflagged ----
+#NOP {R002 and the #NOP comment split only look at a #NOP that starts the
+line. A mid-line #NOP is invisible to both, so the next line is a real trap
+the linter does not catch. The codebase currently has zero instances; catching
+it needs a general command-position parser rather than a line-start match.
+If you add one, expect this line to start reporting R002.}
+#IF {1} { #NOP note; more; };
+
+#NOP ---- R009: must NOT fire on strict (never-regex) === and !== ----
+#IF {"$a" === "$b" || "$c" !== ""} {#NOP g;};
+
+#NOP ---- R011: a doubled backslash before a hex escape matches nothing ----
+#REPLACE s {\\x7B} {};
+
+#NOP ---- R011: must NOT fire on the single-backslash form ----
+#REPLACE s {\x7B} {};
+
+#NOP ---- R012: a local named result is overwritten by #RETURN ----
+#LOCAL result {1};
+#LOCAL {result} {1};
+
+#NOP ---- R012: must NOT fire on other names ----
+#LOCAL {results} {1};
+#LOCAL res {1};
+
+#NOP ---- R013 / R014: must NOT fire outside tasks/ (cases in selftest/tasks/cases.tin) ----
+#ALIAS {st_pkg_walk} {
+    callback {room} {st_arrive};
+    #DELAY {st_pkg_delay} {#NOP} {1};
+};
+
+#NOP ---- R015: a #DELAY body writing Task[STATE], multi-line and on one line ----
+#ALIAS {st_delay_state} {
+    #DELAY delay_st_done {
+        #VARIABLE Task[STATE] {$TASK_STATES[COMPLETE]};
+    } 15;
+    #DELAY {delay_st_abort} {#VARIABLE {Task[STATE]} {$TASK_STATES[ABORT]}} {1};
+};
+
+#NOP ---- R015: must NOT fire outside a #DELAY body ----
+#ALIAS {st_state_now} {
+    #DELAY {delay_st_other} {
+        #NOP {later};
+    } {1};
+    #VARIABLE {Task[STATE]} {$TASK_STATES[COMPLETE]};
+};
+
+#NOP ---- R016: Char[State] written in an alias ----
+#ALIAS {st_busy} {
+    #VARIABLE {Char[State][busy]} {1};
+};
+
+#NOP ---- R016: must NOT fire inside an #ACTION body (R007 reports it, see above) ----
+#ACTION {^st busy$} {#VARIABLE {Char[State][busy]} {1};} {1};
+
+#NOP ---- R015: must NOT fire on a statement after the #DELAY, on its line or after a multi-line body ----
+#ALIAS {st_state_after} {
+    #DELAY {delay_st_a} {#NOP} {1}; #VARIABLE {Task[STATE]} {$TASK_STATES[COMPLETE]};
+    #DELAY {delay_st_b} {
+        #NOP {later};
+    } {1}; #VARIABLE {Task[STATE]} {$TASK_STATES[COMPLETE]};
+};
+
+#NOP ---- R016: must NOT fire on text or a mid-line #NOP ----
+#ALIAS {st_busy_text} {
+    Info {#VARIABLE {Char[State][busy]} {1} is the hook's job}; #NOP {#VARIABLE {Char[State][busy]} {1}};
+};
+
+#NOP ---- R018: must NOT fire in a file that calls neither task_preempt nor task_preempt_run ----
+#ALIAS {st_no_preempter} {
+    task_preempt_release {st};
+    #IF {"$Travel[started]" == "1" && &{Callback[ON_ARRIVE]}} {#NOP};
+};
+
+#NOP ---- R020: Vitals written outside the ledger ----
+#ALIAS {st_vitals_write} {
+    #VARIABLE {Vitals[内力]} {0};
+    #MATH Vitals[气血] {$Vitals[气血] - 10};
+    #IF {1} {#UNVARIABLE {Vitals}};
+};
+
+#NOP ---- R020: must NOT fire on the ledger, a read, a one-argument display, text or a mid-line #NOP ----
+#ALIAS {st_vitals_ok} {
+    vitals_spend 内力 50;
+    #LOCAL qi {$Vitals[内力]};
+    #VARIABLE {Vitals[$type]};
+    #VARIABLE {VitalsSeen} {1};
+    Info {#VARIABLE {Vitals[内力]} {0} is the ledger's job}; #NOP {#MATH Vitals[气血] {0}};
+};
+
+#NOP ---- R021: #ECHO / #SHOW outside the print API ----
+#ALIAS {st_echo_raw} {
+    #ECHO {raw echo};
+    #IF {1} {#SHOW {raw show}};
+};
+
+#NOP ---- R021: must NOT fire on text (a #NOP, a log line) ----
+#ALIAS {st_echo_ok} {
+    #NOP {#ECHO {in a comment}};
+    Info {use #SHOW only in pkg/pkg_print.tin};
+};
+
+#NOP ---- R022: #SPLIT / #DRAW outside the display channel ----
+#ALIAS {st_split_raw} {
+    #SPLIT {2} {1};
+    #IF {1} {#DRAW LINE 1 1 1 10};
+};
+
+#NOP ---- R022: must NOT fire on text ----
+#ALIAS {st_split_ok} {
+    #NOP {#SPLIT {2} {1} is the display channel's job};
+    Info {use #DRAW only in pkg/pkg_ui.tin};
+};
+
+#NOP ---- R023: raw #CLASS READ / KILL outside the reload engine ----
+#ALIAS {st_class_raw} {
+    #CLASS {st_raw} {READ} {./pkg/pkg_db.tin};
+    #CLASS st_raw KILL;
+    #LINE QUIET {#CLASS {st_raw} {KILL}};
+    #CLASS {reload} {READ} {./pkg/pkg_db.tin};
+};
+
+#NOP ---- R023: must NOT fire on the wrappers, the bootstrap line, other modes or text ----
+#CLASS {reload} {READ} {./pkg/pkg_reload.tin};
+#ALIAS {st_class_ok} {
+    class_read {st_raw} {./pkg/pkg_db.tin};
+    class_kill {st_raw};
+    #CLASS {st_raw_rt} {OPEN};
+    #CLASS {st_raw_rt} {CLOSE};
+    #NOP {#CLASS st_raw KILL is what class_kill runs};
+    Info {never #CLASS st_raw READ by hand};
+};
+
+#NOP ---- R024: runtime #CLASS ASSIGN / OPEN into a class the hot reload KILLs ----
+#ALIAS {st_rt_bad} {
+    #CLASS {st_mod} {ASSIGN} {#DELAY {st_rt_d1} {#NOP} {1}};
+    #IF {1} {
+        #CLASS st_mod ASSIGN {#VARIABLE {st_rt_v} {1}};
+    };
+};
+#EVENT {VARIABLE UPDATED st_rt_v} {#CLASS {st_mod} {OPEN}; #VARIABLE {st_rt_w} {1}; #CLASS {st_mod} {CLOSE}};
+#FUNCTION {st_rt_fn} {
+    #LINE ONESHOT {#ACTION {^st rt$} {#CLASS {st_mod} {ASSIGN} {#VARIABLE {st_rt_x} {1}}}};
+    #RETURN {1};
+};
+
+#NOP ---- R024: must NOT fire on _rt, task_gen, a file-backed class, a dynamic name, load time or text ----
+#ALIAS {st_rt_ok} {
+    #CLASS {st_mod_rt} {ASSIGN} {#DELAY {st_rt_d2} {#NOP} {1}};
+    #CLASS st_mod_rt OPEN; #VARIABLE {st_rt_y} {1}; #CLASS st_mod_rt CLOSE;
+    #CLASS {task_gen} {ASSIGN} {#VARIABLE {st_rt_gen} {1}};
+    #CLASS {st_saved} {ASSIGN} {#VARIABLE {st_rt_s} {1}};
+    #CLASS {st_saved} {WRITE} {./st_saved.tin};
+    #CLASS {$st_rt_cls} {ASSIGN} {#VARIABLE {st_rt_z} {1}};
+    Info {never #CLASS st_mod ASSIGN at runtime};
+};
+#CLASS {st_mod} {ASSIGN} {#VARIABLE {st_rt_load} {1}};
+#IF {1} {
+    #CLASS {st_mod} {ASSIGN} {#VARIABLE {st_rt_load2} {1}};
+};
+#ALIAS {st_rt_after} {#NOP}; #CLASS {st_mod} {ASSIGN} {#VARIABLE {st_rt_load3} {1}};

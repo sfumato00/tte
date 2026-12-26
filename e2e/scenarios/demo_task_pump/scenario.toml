@@ -1,0 +1,115 @@
+# Demo world task (tasks/task_demo.tin, LOCAL driver, no room): after the login the marker stands in for the
+# operator typing `task demo`. The pump runs SETUP → RUN; the run pass sends `wind bear` once through CE; the
+# answer line moves the overlay's counter, the next pass sees IsTaskComplete 1 → COMPLETE → STOPPING → teardown.
+[meta]
+name = 'demo_task_pump'
+description = 'demo world: task demo through _task_pump: one wind bear via CE, answer → COMPLETE → teardown, end published'
+timeout = 60
+strict = true
+synthetic = true
+synthetic_reason = 'the demo world is a fictional toy server that exists only in these scenarios; there is nothing to capture'
+main = './demo/main.tin'
+overlay = './demo/overlay.tin'
+charset = 'utf-8'
+setup = '''
+#NOP Stands in for the operator typing the task. Never reuse a bot pattern here.;
+#ACTION {^TTE_TASK_DEMO$} {
+    task demo;
+    #VARIABLE {TteD[LOADED]} {$Task};
+};
+'''
+
+[[step]]
+on = 'connect'
+send = ['玩具镇演示服务器\n这里只有积木、发条和一位很忙的镇长。\n', 'Login: ']
+
+[[step]]
+expect = '^e2etest$'
+label = 'name'
+
+[[step]]
+expect = '.+'
+secret = true
+label = 'password'
+send = ['\n你推开小木门，走进了玩具镇。\n> ', { text = '\nTTE_TASK_DEMO\n', delay = 1.0 }]
+
+[[step]]
+expect = '^wind bear$'
+label = 'the task run pass winds the bear'
+send = '\n你给发条小熊上紧发条，它摇摇摆摆地走了三步。\n> '
+
+[[assert]]
+kind = 'steps'
+desc = 'every step consumed: name, password, wind bear'
+
+[[assert]]
+kind = 'state'
+path = 'TteD[LOADED][DRIVER]'
+op = 'eq'
+value = 'LOCAL'
+desc = 'task demo loaded tasks/task_demo.tin with the LOCAL driver and no room'
+covers = ['ALIAS|pkg/pkg_task.tin|task', 'ALIAS|pkg/pkg_task.tin|_task_load', 'FUNCTION|pkg/pkg_task.tin|_task_config_valid']
+
+[[assert]]
+kind = 'state'
+path = 'TteD[LOADED][ROOM]'
+op = 'missing'
+desc = 'the demo task has no Task[ROOM] (it never walks)'
+
+[[assert]]
+kind = 'commands'
+op = 'count'
+value = 'wind bear'
+n = 1
+desc = 'task_run sent wind bear once through CE (later passes see Task[demo][SENT])'
+covers = ['ALIAS|tasks/task_demo.tin|task_run', 'ALIAS|pkg/pkg_command_engine.tin|CE', 'ALIAS|pkg/pkg_task.tin|_task_arm', 'FUNCTION|pkg/pkg_task.tin|_TaskWakeDue', 'ALIAS|pkg/pkg_task.tin|_task_pump_pass', 'ALIAS|pkg/pkg_task.tin|_task_pump']
+
+[[assert]]
+kind = 'state'
+path = 'Events[DEMO][WOUND]'
+op = 'eq'
+value = '1'
+desc = 'the answer line moved the overlay counter once'
+
+[[assert]]
+kind = 'state'
+path = 'Events[TASK][TEARDOWN][NAME]'
+op = 'eq'
+value = 'demo'
+desc = 'the demo task was torn down'
+covers = ['ALIAS|pkg/pkg_task.tin|_task_teardown', 'ALIAS|pkg/pkg_task.tin|_task_publish_end']
+
+[[assert]]
+kind = 'state'
+path = 'Events[TASK][TEARDOWN][RESULT]'
+op = 'eq'
+value = 'COMPLETE'
+desc = 'it ended COMPLETE: IsTaskComplete saw the counter past the value at the send'
+covers = ['FUNCTION|tasks/task_demo.tin|IsTaskComplete', 'ALIAS|pkg/pkg_task.tin|_task_teardown']
+
+[[assert]]
+kind = 'state'
+path = 'Task[MODULE]'
+op = 'missing'
+desc = 'no task is live after the teardown (Task was reset)'
+covers = ['ALIAS|pkg/pkg_task.tin|_task_teardown']
+
+[[assert]]
+kind = 'session_log'
+op = 'not_contains'
+value = '[Error]'
+desc = 'no Error on the way'
+
+[[assert]]
+kind = 'unmatched'
+op = 'empty'
+desc = 'the task sent nothing but wind bear'
+
+[[assert]]
+kind = 'external_calls'
+op = 'empty'
+desc = 'no blocked network/tool calls'
+
+[end]
+after_step = 4
+settle = 6

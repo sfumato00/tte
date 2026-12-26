@@ -1,0 +1,7 @@
+#CLASS {reload} {READ} {./pkg/pkg_reload.tin};
+reload_entry_begin {$RleDir/outer.tin};
+#NOP {reload_entry fixture: the outermost entry file (as run_fight.tin). Reads mid, then defines its own alias.};
+#READ {$RleDir/mid.tin};
+#ALIAS {rle_outer} {#VARIABLE {RlePing} {outer_v2}};
+reload_entry_end {$RleDir/outer.tin};
+#IF {!@ReloadActive{}} {#MATH {RleStarts} {$RleStarts + 1}};

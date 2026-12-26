@@ -1,0 +1,2 @@
+#NOP {overlay_load fixture: an adapter module.};
+#ALIAS {ov_fixture_alias} {#NOP};

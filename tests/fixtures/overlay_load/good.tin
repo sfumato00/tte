@@ -1,0 +1,5 @@
+#NOP {overlay_load fixture: a complete overlay.};
+#CLASS ov_fixture READ {./tests/fixtures/overlay_load/mod.tin};
+#CLASS ov_fixture_p READ {./tests/fixtures/overlay_load/ports.tin};
+#VARIABLE {GamePort} {{BUSY_PROBE}{ov_probe}};
+#VARIABLE {OverlayLoaded} {1};

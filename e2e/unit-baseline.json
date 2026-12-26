@@ -1,0 +1,4 @@
+{
+  "_doc": "Known unit-test failures recorded when `tte unit` was introduced. tte fails on NEW non-PASS results and on an entry whose test now passes: remove the entry once the test passes. Do not add entries to make a change pass.",
+  "tests": {}
+}

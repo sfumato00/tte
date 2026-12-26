@@ -1,0 +1,6 @@
+# Reviewed #ACTION overlaps for tests/action_overlap.test.tin (docs/e2e-testing.md).
+# One row per pair: winner_pattern<TAB>loser_pattern<TAB>reason. Patterns are the verbatim text between
+# the #ACTION braces. The winner must be the action tt++ actually fires on the shared line; a wrong winner,
+# an overlap without a row and a row that no sample line exercises all fail the test.
+
+# The public tree has no overlapping #ACTION pair yet: no row.

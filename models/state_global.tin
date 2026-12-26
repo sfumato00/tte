@@ -1,0 +1,27 @@
+#NOP the data model contains global states;
+
+state_init {Char} {
+    {Info} {}
+    {Scores} {}
+    {Skills} {}
+    {Enables} {}
+    {State} {}
+};
+
+state_init {Env} {};
+
+state_init {Vitals} {};
+
+state_init {Travel} {};
+
+state_init {Events} {};
+
+state_init {StateCheck} {};
+
+state_init {Force} {};
+
+state_init {Inventory} {};
+
+state_init {Callback} {};
+
+#VARIABLE PLAYER_CACHE {};

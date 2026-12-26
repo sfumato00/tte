@@ -1,0 +1,5 @@
+#NOP {Fixture for tests/class_ownership.test.tin (i): a nested READ into a different class, then new names.};
+#FUNCTION {CoDiffBefore} {#RETURN 1};
+#CLASS {co_inner} {READ} {./tests/fixtures/class_ownership/inner_diff.tin};
+#FUNCTION {CoDiffAfter} {#RETURN 1};
+#VARIABLE {CoDiffVar} {1};

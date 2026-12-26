@@ -1,0 +1,43 @@
+#NOP Base contract inherited by task modules.;
+#VARIABLE {Task} {};
+state_keep {Task};
+
+#VARIABLE {Task[DRIVER]} {$TASK_DRIVERS[EVENT]};
+
+#ALIAS {task_setup} {
+    #NOP {Default task setup is intentionally empty.};
+} {9};
+
+#ALIAS {task_run} {
+    Warn {task_run not implemented.};
+} {9};
+
+#ALIAS {task_teardown} {
+    #NOP {Default task teardown is intentionally empty.};
+} {9};
+
+#FUNCTION {IsTaskTearDownComplete} {
+    #RETURN {1};
+} {9};
+
+#FUNCTION {IsTaskConditionValid} {
+    #RETURN {1};
+} {9};
+
+#FUNCTION {IsTaskComplete} {
+    #RETURN {1};
+} {9};
+
+#NOP {@TaskPreemptBlocker{}: '' when the task may be preempted now, else a code (A-Z, 0-9, _) that pkg/pkg_preempt.tin};
+#NOP {answers as BLOCKED:<code>. A module that must not be stopped mid-step overrides it (docs/task-workflow.md};
+#NOP {"Task module contract"); a module refused this way finds the preempter in Task[PREEMPT_HURRY].};
+#FUNCTION {TaskPreemptBlocker} {
+    #RETURN {};
+} {9};
+
+#NOP {@TaskTravelRetry{why;room}: called by pkg/pkg_task.tin before retrying a failed walk (_task_travel_failed,};
+#NOP {why FAIL) or entering a ban wait / NO_ROUTE halt (_task_noroute, why NO_ROUTE). Return 1 when the module};
+#NOP {replaced Task[ROOM] or set an end condition; 0 keeps the framework's default retry / no-route handling.};
+#FUNCTION {TaskTravelRetry} {
+    #RETURN {0};
+} {9};

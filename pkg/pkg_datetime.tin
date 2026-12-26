@@ -1,0 +1,32 @@
+#NOP Date time
+
+#CLASS datetime OPEN;
+
+#FUNCTION Epoch {
+    #LOCAL epoch {};
+    #FORMAT epoch {%T};
+    #RETURN $epoch;
+}
+
+#FUNCTION MicroEpoch {
+    #LOCAL epoch {};
+    #FORMAT epoch {%U};
+    #RETURN $epoch;
+}
+
+#FUNCTION MilleEpoch {
+    #LOCAL epoch {};
+    #FORMAT epoch {%U};
+    #MATH epoch {$epoch / 1000};
+    #RETURN $epoch;
+};
+
+#FUNCTION Date {
+    #FORMAT {result} {%t} {%Y-%m-%d};
+};
+
+#FUNCTION DateTime {
+    #FORMAT {result} {%t} {%Y-%m-%d %H:%M:%S [%Z]};
+};
+
+#CLASS datetime CLOSE;

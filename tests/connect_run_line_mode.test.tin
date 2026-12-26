@@ -1,0 +1,86 @@
+#NOP {Proxy session s1 (#RUN socat, pkg/pkg_connect.tin) reads typed lines in line mode (task 10-25-fh-proxy-typed-input,};
+#NOP {tte-tmux: calls tests/lib/type_keys.sh which requires a private tmux server socket};
+#NOP {tte-clock real: spawns external #RUN cat child process and waits in #DELAY for child flush};
+#NOP {research/probe.md). A #RUN session starts in tt++ char mode: a typed line would go to the child key by key, fire no};
+#NOP {RECEIVED INPUT (the [fault] typed-start clear) and skip aliases and the GBK charset. Part 1 types into a local #RUN};
+#NOP {child (cat, no network) after _connect_run_line_mode; part 2 checks _connect calls it right after #RUN. Typing goes};
+#NOP {through tests/lib/type_keys.sh (this test's private tmux server only). Run with e2e/tte unit connect_run_line_mode.};
+
+#CLASS {test_kit} {READ} {./tests/lib/kit.tin};
+TestBegin {CONNECT_RUN_LINE_MODE};
+TestStubLog {silent};
+TestStubLoadm;
+
+#CONFIG {CHARSET} {GBK1TOUTF8};
+#CLASS {connect} {READ} {./pkg/pkg_connect.tin};
+#FUNCTION {ReconnectAllowed} {#RETURN {1}};
+
+#VARIABLE {CrDir} {.state/test/connect_run_line_mode};
+#SYSTEM {mkdir -p .state/test/connect_run_line_mode; rm -f .state/test/connect_run_line_mode/*};
+#NOP {Recorders, defined in gts before s1 so s1 copies them.};
+#EVENT {RECEIVED INPUT} {
+    #INFO {SESSION} {SAVE};
+    #LINE LOG {$CrDir/rx.log} {$info[SESSION][NAME] %0};
+};
+#ALIAS {cr_typed_alias} {#LINE LOG {$CrDir/alias.log} {ran}; #SEND {cr-alias-expanded}};
+
+#SCRIPT {cr_guard} {sh tests/lib/type_keys.sh check};
+#IF {"$cr_guard[1]" != "GUARD OK %*"} {
+    Fail {CR-0 typing guard: $cr_guard[1]};
+    TestEnd;
+    #END {\};
+};
+
+#NOP {Part 1: a #RUN s1 (pkg_connect.tin shape, child: cat into a file), then the switch, as _connect does. From a};
+#NOP {delay like _connect (delay_conn): s1 becomes the active session (src/session.c:492), where typed lines go.};
+#DELAY {0.2} {
+    #gts #RUN {s1} {cat > .state/test/connect_run_line_mode/child.log};
+    _connect_run_line_mode;
+};
+
+#DELAY {0.6} {#SYSTEM {sh tests/lib/type_keys.sh line 'mi fight'}};
+#DELAY {0.9} {#SYSTEM {sh tests/lib/type_keys.sh line 'cr_typed_alias'}};
+#DELAY {1.2} {#SYSTEM {sh tests/lib/type_keys.sh line '你好'}};
+
+#NOP {Checks run in gts once s1 is gone: a background session's #SHOWME (a Fail line) is not displayed.};
+#DELAY {1.7} {#s1 {#ZAP}};
+#DELAY {2.0} {
+    #SCRIPT {cr_rx} {cat .state/test/connect_run_line_mode/rx.log 2>/dev/null};
+    Expect {$cr_rx[1]|$cr_rx[2]|$cr_rx[3]} {s1 mi fight|s1 cr_typed_alias|s1 你好} {CR-1 typed lines fire RECEIVED INPUT in the #RUN s1};
+    #SCRIPT {cr_alias} {cat .state/test/connect_run_line_mode/alias.log 2>/dev/null};
+    Expect {$cr_alias[1]} {ran} {CR-2 a typed alias runs in tt++};
+    #NOP {What the child read (the pty is cooked: a sent \r arrives as \n).};
+    #SCRIPT {cr_child} {od -An -tx1 .state/test/connect_run_line_mode/child.log | tr -d ' \n'};
+    #NOP {mi fight, cr-alias-expanded (not cr_typed_alias), 你好 in GBK (c4e3bac3, not UTF-8 e4bda0e5a5bd).};
+    Expect {$cr_child[1]} {6d692066696768740a63722d616c6961732d657870616e6465640ac4e3bac30a} {CR-3 the child gets mi fight, the alias expansion and GBK};
+};
+
+#NOP {Part 2: _connect with a Proxy runs #RUN s1 and then _connect_run_line_mode on that s1 (socat is a sandbox shim).};
+#DELAY {2.5} {
+    #ALIAS {_connect_run_line_mode} {
+        #INFO {SESSIONS} {SAVE};
+        #IF {&{info[SESSIONS][s1]} != 0} {
+            #gts {#VARIABLE {cr_wired} {1}};
+        };
+        #ELSE {
+            #gts {#VARIABLE {cr_wired} {0}};
+        };
+    };
+    #VARIABLE {cr_wired} {none};
+    #VARIABLE {Proxy} {{HOST}{127.0.0.1}{PORT}{9}};
+    #VARIABLE {Conn[SERVER]} {{HOST}{127.0.0.1}{PORT}{9}};
+    _connect;
+};
+
+#NOP {That #RUN makes s1 the active session until the socat shim (sh + python3) exits, which under load can take past};
+#NOP {3.5 s: TestEnd in a background gts prints no PASS line. CR-4 was decided at _connect, so zap a still-running s1};
+#NOP {first (gts is active again) instead of waiting on the shim. Task 11-03-connect-run-line-mode-load-flake.};
+#DELAY {3.5} {
+    Expect {$cr_wired} {1} {CR-4 _connect calls _connect_run_line_mode with the new s1 present};
+    #INFO {SESSIONS} {SAVE};
+    #IF {&{info[SESSIONS][s1]}} {
+        #ZAP {s1};
+    };
+    TestEnd;
+    #END {\};
+};

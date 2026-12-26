@@ -1,0 +1,247 @@
+#NOP {Hot reload engine (task 12-10-hot-reload-engine; parent design.md §10 Unit). Fixture modules under};
+#NOP {tests/fixtures/reload_engine/ are copied into ./.state/test/reload_engine/ and read with class_read, so a reload};
+#NOP {sees a changed file. No entry file here: the replay reads pkg/pkg_reload.tin, then every depth-0 load. The exit};
+#NOP {of an incompatible or failed reload is recorded (Reload[TEST_NO_EXIT]) instead of ending tt++.};
+
+#CLASS {test_kit} {READ} {./tests/lib/kit.tin};
+#NOP {Working copies live under RlDir (a variable: R005 checks only literal paths, and these exist only at run time).};
+#VARIABLE {RlDir} {./.state/test/reload_engine};
+TestBegin {RELOAD_ENGINE};
+TestStubLog record;
+
+#VARIABLE {Config[RELOAD_ENABLED]} {0};
+#VARIABLE {Reload[TEST_NO_EXIT]} {1};
+#NOP {Event journal stub (task 12-10-hot-reload-deploy-hook): EventLog[DIR] says the module is loaded; each row is noted};
+#NOP {as "kind SEV name=value …" in RlJ (the values read by name, as EventLog does).};
+#VARIABLE {EventLog[DIR]} {./.state/test/reload_engine/};
+#VARIABLE {RlJ} {};
+#ALIAS {EventLog} {
+    #VARIABLE {RlJrow} {%1 %2};
+    #FOREACH {%3} {RlJk} {rl_jfield {$RlJk}};
+    #LIST {RlJ} {ADD} {{$RlJrow}};
+};
+#ALIAS {rl_jfield} {#VARIABLE {RlJrow} {$RlJrow %1=$%1}};
+#VARIABLE {RlReads} {{base}{0}{mod}{0}{nested}{0}};
+#VARIABLE {RlEvN} {0};
+#VARIABLE {RlRtFired} {0};
+#FORMAT {RlD} {%a} {36};
+#FORMAT {RlSemi} {%a} {59};
+#VARIABLE {RlName} {EXPANDED};
+#SYSTEM {mkdir -p ./.state/test/reload_engine};
+#FUNCTION {rl_inc} {#MATH {result} {%1 + 1}};
+#ALIAS {rl_use} {#SYSTEM {cp ./tests/fixtures/reload_engine/%1 ./.state/test/reload_engine/%2}};
+
+#NOP {rl_def KIND NAME: Test[def][class] / Test[def][body] of the definition (class empty and body - when absent).};
+#NOP {#INFO does not substitute its list name, so one literal #INFO per kind.};
+#ALIAS {rl_def} {
+    #SWITCH {"%1"} {
+        #CASE {"ALIAS"} {#INFO {ALIASES} {SAVE}; #VARIABLE {rl_list} {$info[ALIASES]}};
+        #CASE {"ACTION"} {#INFO {ACTIONS} {SAVE}; #VARIABLE {rl_list} {$info[ACTIONS]}};
+        #CASE {"EVENT"} {#INFO {EVENTS} {SAVE}; #VARIABLE {rl_list} {$info[EVENTS]}};
+        #CASE {"TICKER"} {#INFO {TICKERS} {SAVE}; #VARIABLE {rl_list} {$info[TICKERS]}};
+        #CASE {"VARIABLE"} {#INFO {VARIABLES} {SAVE}; #VARIABLE {rl_list} {$info[VARIABLES]}};
+    };
+    #VARIABLE {Test[def]} {{class}{}{body}{-}};
+    #FOREACH {*rl_list[]} {rl_i} {
+        #IF {"$rl_list[$rl_i][arg1]" === "%2"} {
+            #VARIABLE {Test[def][class]} {$rl_list[$rl_i][class]};
+            #VARIABLE {Test[def][body]} {$rl_list[$rl_i][arg2]};
+            #BREAK;
+        };
+    };
+    #UNVARIABLE {rl_list};
+};
+
+#NOP {Load: base (reads nested at depth 1), mod, other; all depth-0 records made after boot (no entry file).};
+rl_use base.tin base.tin;
+rl_use nested.tin nested.tin;
+rl_use mod_v1.tin mod.tin;
+rl_use other_v1.tin other.tin;
+rl_use ver_v1.tin ver.tin;
+class_read {rl_base} {$RlDir/base.tin};
+class_read {rl_mod} {$RlDir/mod.tin};
+class_read {rl_other} {$RlDir/other.tin};
+class_read {rl_ver} {$RlDir/ver.tin};
+#LIST {Reload[LOADS]} {SIZE} {rl_n};
+Expect {$rl_n} {5} {R1 one record per class_read, nested included};
+Expect {$Reload[LOADS][2][class]/$Reload[LOADS][2][depth]/$Reload[LOADS][1][depth]/$Reload[LOADS][3][boot]} {rl_nested/1/0/0} {R1 records keep read order, depth and boot};
+class_read {rl_mod} {$RlDir/mod.tin};
+#LIST {Reload[LOADS]} {SIZE} {rl_n};
+Expect {$rl_n/$RlReads[mod]} {5/2} {R2 a re-read of a recorded pair reads again and adds no record};
+rl_def VARIABLE RlState;
+Expect {$Test[def][class]/$ReloadState[rl_mod][+1]} {rl_mod/RlState} {R3 state_init defines in the class being read and records the path};
+rl_def VARIABLE Reload;
+Expect {$Test[def][class]} {reload_rt} {R4 the registry holder lives in reload_rt};
+
+#NOP {Runtime class_kill + class_read of the nested module: its record becomes a depth-0 post-boot record.};
+class_kill {rl_nested};
+Expect {&{Reload[SEEN][rl_nested]}/$RlReads[nested]} {0/1} {R5 class_kill drops the records of its class};
+class_read {rl_nested} {$RlDir/nested.tin};
+Expect {$Reload[LOADS][5][class]/$Reload[LOADS][5][depth]} {rl_nested/0} {R5 the re-read is recorded at depth 0};
+#CLASS {rl_mod_rt} {ASSIGN} {#VARIABLE {RlRtVar} {kept}};
+class_kill {rl_mod};
+rl_def VARIABLE RlRtVar;
+Expect {&{RlRtVar}/&{RlState}} {0/0} {R6 class_kill also kills class_rt};
+#VARIABLE {Test[log][Error][count]} {0};
+class_kill {rl_none};
+Expect {$Test[log][Error][count]} {0} {R6 class_kill of a missing class logs nothing through the bot};
+class_read {rl_mod} {$RlDir/mod.tin};
+#NOP {R7: a kill in the middle of the registry renumbers it; the next record appends and overwrites none.};
+#VARIABLE {rl_keys} {};
+#FOREACH {*Reload[LOADS][]} {rl_k} {
+    #VARIABLE {rl_keys} {$rl_keys $Reload[LOADS][$rl_k][class]};
+};
+#VARIABLE {Test[r7][before]} {$rl_keys};
+class_kill {rl_other};
+class_read {rl_other} {$RlDir/other.tin};
+#VARIABLE {rl_keys} {};
+#FOREACH {*Reload[LOADS][]} {rl_k} {
+    #VARIABLE {rl_keys} {$rl_keys $Reload[LOADS][$rl_k][class]};
+};
+Expect {$rl_keys} { rl_base rl_ver rl_nested rl_mod rl_other} {R7 a middle kill then a read keeps every other record and appends};
+Expect {$Test[r7][before]} { rl_base rl_other rl_ver rl_nested rl_mod} {R7 the registry before the kill};
+
+#NOP {Flag off: reload refuses and changes nothing.};
+#VARIABLE {Test[log][Warn][count]} {0};
+reload;
+rl_ping;
+Expect {$Test[log][Warn][count]/$RlPing/&{Reload[LAST]}} {1/v1/0} {F1 flag 0: reload refuses with a Warn and changes nothing};
+Expect {$RlJ[-2]|$RlJ[-1]} {reload INFO outcome=refused session=gts reason=disabled|reload INFO outcome=end session=gts} {J1 flag 0: journal rows refused (disabled) and end};
+#VARIABLE {Reload[ACTIVE]} {1};
+reload_local;
+#VARIABLE {Reload[ACTIVE]} {0};
+Expect {$RlJ[-1]} {reload INFO outcome=refused session=gts reason=disabled} {J2 reload_local with the flag 0 refuses before the busy check};
+#VARIABLE {Config[RELOAD_ENABLED]} {1};
+
+#NOP {Live state, timers and a hook on the state root before the reload.};
+#VARIABLE {RlState[n]} {5};
+#VARIABLE {RlState[live]} {x ${RlD}RlName y};
+#VARIABLE {RlState[n2][deep]} {p${RlSemi}q};
+#EVENT {VARIABLE UPDATED RlState} {#MATH {RlEvN} {$RlEvN + 1}};
+#EVENT {VARIABLE UPDATED RlConst} {#MATH {RlEvN} {$RlEvN + 1}};
+#CLASS {rl_mod_rt} {ASSIGN} {#DELAY {rl_rt_delay} {#MATH {RlRtFired} {$RlRtFired + 1}} {3}};
+#VARIABLE {RlReads} {{base}{0}{mod}{0}{nested}{0}};
+
+#NOP {Preflight refusal: an unbalanced file (v1 without its closing braces, made here so no fixture is unbalanced)};
+#NOP {leaves the session as it was.};
+#SYSTEM {tr -d '\175' < ./tests/fixtures/reload_engine/mod_v1.tin > ./.state/test/reload_engine/mod.tin};
+#VARIABLE {Test[log][Error][count]} {0};
+reload_local;
+rl_ping;
+Expect {$RlPing/$RlConst/$RlReads[mod]/&{Reload[LAST]}} {v1/1/0/0} {P1 preflight refusal: old code, nothing read};
+ExpectAtLeast {$Test[log][Error][count]} {2} {P1 preflight refusal logs the failing file and the refusal};
+Expect {$RlJ[-1]} {reload ERROR outcome=refused session=gts reason=preflight} {J3 a preflight refusal is an ERROR journal row};
+#VARIABLE {Reload[ACTIVE]} {1};
+reload_local;
+#VARIABLE {Reload[ACTIVE]} {0};
+Expect {$RlJ[-1]} {reload INFO outcome=refused session=gts reason=busy} {J4 a nested reload is refused (busy)};
+
+#NOP {Stale record: a recorded required load whose file a deploy deleted is refused as stale (WARN, its path in detail),};
+#NOP {nothing is killed or read; an unbalanced file next to it is still a preflight refusal (ERROR).};
+rl_use mod_v1.tin mod.tin;
+rl_use side.tin gone.tin;
+class_read {rl_gone} {$RlDir/gone.tin};
+#SYSTEM {rm -f ./.state/test/reload_engine/gone.tin};
+#VARIABLE {RlReads} {{base}{0}{mod}{0}{nested}{0}};
+#VARIABLE {Test[log][Error][count]} {0};
+#VARIABLE {Test[log][Warn][count]} {0};
+reload_local;
+Expect {$Test[log][Error][count]/$Test[log][Warn][count]} {0/2} {S1 stale refusal logs Warns, no Error};
+rl_ping;
+rl_def ALIAS rl_side_alias;
+Expect {$RlPing/$RlReads[mod]/&{Reload[LAST]}/$Reload[ACTIVE]/$Test[def][class]} {v1/0/0/0/rl_gone} {S1 stale refusal: old code, nothing killed or read};
+Expect {$RlJ[-1]} {reload WARN outcome=refused session=gts reason=stale detail=$RlDir/gone.tin} {S2 a stale refusal is a WARN journal row with the missing path};
+#SYSTEM {tr -d '\175' < ./tests/fixtures/reload_engine/mod_v1.tin > ./.state/test/reload_engine/mod.tin};
+reload_local;
+Expect {$RlJ[-1]} {reload ERROR outcome=refused session=gts reason=preflight} {S3 a missing module next to an unbalanced file is still a preflight refusal};
+class_kill {rl_gone};
+#VARIABLE {Test[rl_ev_before]} {$RlEvN};
+
+#NOP {The reload.};
+rl_use mod_v2.tin mod.tin;
+rl_use other_v2.tin other.tin;
+#VARIABLE {Test[log][Warn][count]} {0};
+#VARIABLE {Test[log][Error][count]} {0};
+reload_local;
+Expect {$Reload[ACTIVE]/$Events[RELOAD][DONE]/$Test[log][Error][count]} {0/gts/0} {D1 the reload ran to the end};
+Expect {$RlJ[-1]} {reload INFO outcome=done session=gts classes=$Reload[LAST][classes] kept=$Reload[LAST][kept] migrated=0 ms=$Reload[LAST][total_ms] dropped=&{Reload[LAST][dropped][]}} {J5 the done row carries Reload[LAST]};
+Expect {$RlConst/&{RlCfg[B]}/$RlCfg[A]} {2/0/1} {D2 constants take the new file: a changed value and a removed key};
+#FORMAT {rl_len} {%L} {$RlState[live]};
+#VARIABLE {rl_exp} {0};
+#IF {"$RlState[live]" == "%*EXPANDED%*"} {#VARIABLE {rl_exp} {1}};
+Expect {$RlState[n]/$rl_len/$rl_exp/$RlState[n2][deep]/$RlState[added]} {5/11/0/p;q/fresh} {D3 state kept by in-memory copy ($ ; nested), a new key gets its default};
+rl_def VARIABLE RlState;
+Expect {$Test[def][class]} {rl_mod} {D3 the restored root belongs to its class again};
+rl_ping;
+Expect {$RlPing} {v2} {D4 a changed alias runs its new body};
+rl_new;
+Expect {$RlPing} {new} {D4 a new alias exists};
+rl_def ALIAS rl_gone;
+Expect {$Test[def][body]} {-} {D4 a removed alias is gone};
+rl_def ACTION {^rl action gone$};
+Expect {$Test[def][body]} {-} {D4 a removed action is gone};
+rl_def EVENT {VARIABLE UPDATED RlEvGone};
+Expect {$Test[def][body]} {-} {D4 a removed event is gone};
+rl_def ALIAS rl_moved;
+Expect {$Test[def][class]} {rl_other} {D5 a definition moved to another file belongs to the new file's class};
+Expect {&{RlHooks[EV][rl_mod]}/$RlHooks[EV][rl_base]} {0/1} {D6 a subscriber key removed from a file is gone};
+Expect {&{RlDrop}/$Test[log][Warn][last]} {0/[reload] dropped root RlDrop (rl_mod)} {D7 a root neither restored nor re-created is reported};
+Expect {$Reload[LAST][dropped][1]/&{Reload[LAST][dropped][]}} {RlDrop/1} {D7b Reload[LAST][dropped] lists it (tte reloadcheck reads it from the state dump)};
+rl_def TICKER rl_tick;
+#VARIABLE {rl_v2} {0};
+#IF {"$Test[def][body]" == "%*RlTick%*v2%*"} {#VARIABLE {rl_v2} {1}};
+Expect {$Test[def][class]/$rl_v2} {rl_mod/1} {D8 a resident ticker is re-armed with the new body};
+rl_def TICKER rl_rt_delay;
+Expect {$Test[def][class]} {rl_mod_rt} {D9 a pending delay in an _rt class survives};
+Expect {$RlEvN} {$Test[rl_ev_before]} {D10 the reload fires no VARIABLE UPDATED};
+Expect {$RlReads[base]/$RlReads[nested]/$RlReads[mod]} {1/1/1} {D11 the replay reads each class/file pair once};
+#LIST {Reload[LOADS]} {SIZE} {rl_n};
+Expect {$rl_n/$Reload[LOADS][2][class]/$Reload[LOADS][2][depth]} {5/rl_nested/1} {D12 the replay re-records the registry};
+rl_def ALIAS reload_local;
+#FORMAT {_rl_t_h} {h%H} {RlState};
+Expect {$Test[def][class]/$ReloadState[rl_mod][$_rl_t_h]/$Reload[TEST_NO_EXIT]} {reload/RlState/1} {D13 the engine, its registry and holders survive their own reload};
+Expect {$Reload[LAST][classes]/$Reload[LAST][kept]} {6/2} {D14 the done record counts classes and kept state paths};
+#VARIABLE {RlState[n]} {6};
+Expect {$RlEvN} {@rl_inc{$Test[rl_ev_before]}} {D15 events are back on after the reload};
+
+#NOP {A nested load its parent's top level does not repeat (an event or a call during the parent's READ; Reload[DEPTH] 1};
+#NOP {stands in for the parent): the replay reads it again instead of leaving the class empty.};
+rl_use side.tin side.tin;
+#MATH {Reload[DEPTH]} {$Reload[DEPTH] + 1};
+class_read {rl_side} {$RlDir/side.tin};
+#MATH {Reload[DEPTH]} {$Reload[DEPTH] - 1};
+reload_local;
+rl_def ALIAS rl_side_alias;
+Expect {$Test[def][class]/&{Reload[EXITED]}} {rl_side/0} {D16 a nested load the parent does not repeat is replayed};
+
+#NOP {State version: a module versioned for the first time (absent -> 1) needs no migration.};
+rl_use ver0_v0.tin ver0.tin;
+class_read {rl_ver0} {$RlDir/ver0.tin};
+rl_use ver0_v1.tin ver0.tin;
+reload_local;
+Expect {&{Reload[EXITED]}/$Reload[LAST][migrated]/$StateVersion[rl_ver0]} {0/0/1} {V0 a first version (absent -> 1) needs no migration};
+
+#NOP {State version: a change without a migration exits; with one it migrates.};
+rl_use ver_v2.tin ver.tin;
+reload_local;
+Expect {$Reload[EXITED]} {gts: rl_ver state v1 → v2，没有迁移} {V1 a state version change without a migration exits};
+Expect {$RlJ[-1]} {reload WARN outcome=exit session=gts reason=version detail=gts: rl_ver state v1 → v2，没有迁移} {J6 the exit row: WARN, reason version};
+#VARIABLE {RlVer[shape]} {live};
+#UNVARIABLE {Reload[EXITED]};
+rl_use ver_v3.tin ver.tin;
+reload_local;
+Expect {&{Reload[EXITED]}/$RlVer[shape]/$Reload[LAST][migrated]} {0/migrated 2 to 3/1} {V2 a state version change with a migration runs it};
+
+#NOP {A class that had members and has none after the replay is a failed load: exit.};
+rl_use other_empty.tin other.tin;
+reload_local;
+Expect {$Reload[EXITED]} {gts: 加载失败的 class: rl_other} {X1 an emptied class exits};
+Expect {$RlJ[-1]} {reload WARN outcome=exit session=gts reason=failed_load detail=gts: 加载失败的 class: rl_other} {J7 the exit row: reason failed_load};
+#UNVARIABLE {Reload[EXITED]};
+
+#NOP {The _rt delay was armed for 3 s before the reloads: it fires once, at its own time.};
+#DELAY {zz_TEST_STEP} {
+    Expect {$RlRtFired} {1} {D9 the _rt delay fired once};
+    TestEnd;
+    #END {\};
+} {4};

@@ -1,0 +1,841 @@
+#NOP {Fault tolerance (task 10-23-fh-fault-tolerance, C5 of 10-21-framework-hardening): unexpected death, disconnect,};
+#NOP {logic stall and halt. Contract and flows: docs/task-workflow.md "Faults". Resident (core/core.tin after preempt,};
+#NOP {TASK_KEEP_CLASSES): the death cycle, the 30-minute stamp and the watchdog outlive every task load. It stops work};
+#NOP {through the preempt API (_task_preempt_force, pkg/pkg_preempt.tin) as holder fault, and never reads another};
+#NOP {module's private state: a module that owns a death says so with fault_claim_death.};
+#NOP {Fault: STAGE '' | DEAD (forced end, waiting for CLEAN) | REVIVE (revive sent) | SETTLE (revived, 2 s) | HALT; CLAIM};
+#NOP {the owner of the current death (cleared by the [fault] leaf); REPEAT_T the repeat-death window; REVIVE_T the revive};
+#NOP {timer of the shared walk (death_walk, pkg/pkg_death.tin); SETTLE_T; HALT the last halt code; NO_RESUME the reason of a final quit (no};
+#NOP {reconnect record); STALL_T / SIG / PROGRESS / PROGRESS_AT / WARNED / STALLS / WATCH_T / SEL / DONE_GEN the};
+#NOP {watchdog. REPEAT_HALT 1 (default) = a repeat death halts, 0 = it revives as the first did (a module that};
+#NOP {switches sessions sets it; task 10-31 death-resume R1); STAGE_AT the epoch STAGE became DEAD / REVIVE / SETTLE, STALE_T the age after which};
+#NOP {fault_reap_stale gives such a stage up (R2). A table from before these keys (a re-read keeps the old one) reads a};
+#NOP {missing REPEAT_HALT as 1 and STALE_T as 300; a missing STAGE_AT is stamped at the first look. PK the attacker of};
+#NOP {the current death when it was a pk death (fault_note_pk_death; cleared by the [fault] leaf); PK_REPEAT_T /};
+#NOP {PK_REPEAT_N the pk-death window and count (3600 s, 3; a table without them reads these; task};
+#NOP {10-29-fault-pk-death-no-repeat-halt). Kept in gts only: FaultPkDeaths (the epochs of the pk deaths within};
+#NOP {PK_REPEAT_T, a semicolon list),};
+#NOP {FaultLastDeath (epoch of the last unclaimed, unplanned non-pk death), FaultResumed {SPEC}{AT} (the last fault resume),};
+#NOP {FaultResume {SPEC}{AT}{GHOST} (the record a disconnect left), FaultHalt {CODE}{REASON}{WORK}{AT} (the halt marker:};
+#NOP {unset = not halted, no default at load; task 10-24-fault-halt-across-reconnect E1); each written in s1 and through};
+#NOP {#{gts} (a reconnected s1 is a new session that copies gts, task 10-23-fh-fault-tolerance probes P1 / P5).};
+
+#IF {&{Fault} == 0} {
+    #VARIABLE {Fault} {
+        {STAGE} {} {CLAIM} {} {REPEAT_T} {1800} {REVIVE_T} {120} {SETTLE_T} {2} {HALT} {}
+        {NO_RESUME} {} {STALL_T} {900} {SIG} {} {PROGRESS} {0} {PROGRESS_AT} {0} {WARNED} {0} {STALLS} {0}
+        {WATCH_T} {30} {SEL} {} {DONE_GEN} {} {REPEAT_HALT} {1} {STAGE_AT} {0} {STALE_T} {300}
+        {PK} {} {PK_REPEAT_T} {3600} {PK_REPEAT_N} {3}
+    };
+};
+state_keep {Fault[CLAIM]};
+state_keep {Fault[DISCONNECT_HALT]};
+state_keep {Fault[DONE_GEN]};
+state_keep {Fault[HALT]};
+state_keep {Fault[NO_RESUME]};
+state_keep {Fault[PK]};
+state_keep {Fault[PROGRESS]};
+state_keep {Fault[PROGRESS_AT]};
+state_keep {Fault[REFUSED]};
+state_keep {Fault[SEL]};
+state_keep {Fault[SIG]};
+state_keep {Fault[STAGE]};
+state_keep {Fault[STAGE_AT]};
+state_keep {Fault[STALLS]};
+state_keep {Fault[WARNED]};
+#IF {&{FaultLastDeath} == 0} {
+    state_init {FaultLastDeath} {0};
+};
+#IF {&{FaultPkDeaths} == 0} {
+    state_init {FaultPkDeaths} {};
+};
+#IF {&{FaultResumed} == 0} {
+    state_init {FaultResumed} {{SPEC} {} {AT} {0}};
+};
+
+#NOP {==== Death (E2 E5 E6): claim, revive, resume once; a repeat within REPEAT_T halts as a ghost ====};
+
+#NOP {@_FaultRepeatDeathOk{}: the running plan's name, else the running task's, when the overlay lists it in};
+#NOP {GamePort[REPEAT_DEATH_OK] (a table of plan / task names, docs/task-workflow.md "Busy probe port"), else ''. Pure. Such};
+#NOP {work may die any number of times: a repeat death never halts it (expendable accounts, say; decided in task};
+#NOP {10-29-death-no-resume-investigate, user 决定5 / 决定7 a; the name became a port in task 10-09-oss-c1-decouple S12b).};
+#FUNCTION {_FaultRepeatDeathOk} {
+    #IF {&{Plan[NAME]} && "$Plan[NAME]" !== "" && &{GamePort[REPEAT_DEATH_OK][$Plan[NAME]]}} {
+        #RETURN {$Plan[NAME]};
+    };
+    #IF {&{Task[NAME]} && "$Task[NAME]" !== "" && &{GamePort[REPEAT_DEATH_OK][$Task[NAME]]}} {
+        #RETURN {$Task[NAME]};
+    };
+    #RETURN {};
+};
+
+#NOP {fault_claim_death {owner}: a dead leaf that owns this death (a fight module, the fight emergency exit; earlier in the};
+#NOP {fan-out) says so. The [fault] leaf, last, reads and clears it (D1: one claim per death).};
+#ALIAS {fault_claim_death} {
+    #VARIABLE {Fault[CLAIM]} {%1};
+};
+
+#NOP {fault_note_pk_death {attacker}: the mortem leaf (pkg/pkg_mortem.tin, earlier in the dead fan-out) marks this death};
+#NOP {a pk death (a kill attempt within Incident[PK_WINDOW]). Only Fault[PK] is written (? for an empty attacker); the};
+#NOP {[fault] leaf reads and clears it, also for a claimed death (one mark per death; task 10-29-fault-pk-death-no-repeat-halt).};
+#ALIAS {fault_note_pk_death} {
+    #LOCAL {who} {%1};
+    #IF {"$who" === ""} {
+        #LOCAL {who} {?};
+    };
+    #VARIABLE {Fault[PK]} {$who};
+};
+
+#NOP {Last leaf of the dead fan-out (pkg/event_bus/event_bus_states.tin). Claimed (a leaf's claim, or a running safety /};
+#NOP {fight emergency exit: @EmergencyExitActive{}, pkg/pkg_quit.tin, read only when pkg_quit is loaded): not ours. The};
+#NOP {same death seen again before the revival (STAGE DEAD / REVIVE): Warn only (D2). An unclaimed death within REPEAT_T};
+#NOP {of the last one halts as a ghost (B3a a: no revive, no resume); otherwise the work ends DEAD through the preempt};
+#NOP {API (holder fault), the dead body's queue is dropped (E4: untagged kill bursts, cleanup) and CLEAN sends revive.};
+#NOP {FaultLastDeath is written in s1 and gts (a death right after a reconnect still counts). A planned death};
+#NOP {(@DeathPlanned{}, death_expect in pkg/pkg_death.tin, task 10-24-scripted-death-claim E5, user Q3 a) takes the same};
+#NOP {path without the stamp and the repeat check (Info, not Warn): it never counts toward REPEAT_T. A repeat while};
+#NOP {listed work runs (@_FaultRepeatDeathOk{}) is stamped but never halts: Info, the ordinary revive and resume. Else};
+#NOP {REPEAT_HALT 0 (a session switch): a repeat death is stamped, Warns once and takes the ordinary};
+#NOP {path (revive, resume). A pk death (Fault[PK], fault_note_pk_death; task 10-29-fault-pk-death-no-repeat-halt, user};
+#NOP {Q1-Q4) never reads or writes FaultLastDeath: it counts in FaultPkDeaths instead (s1 and gts), and the PK_REPEAT_N-th};
+#NOP {within PK_REPEAT_T halts REPEAT_PK_DEATH, giving way to @_FaultRepeatDeathOk{} (Info) and REPEAT_HALT 0 (Warn) as};
+#NOP {a repeat death does. While halted (@FaultHalted{}) a pk death is not counted and not revived: fault_halt again with};
+#NOP {the marker's code (the same code while idle only Warns).};
+#EVENT {VARIABLE UPDATED Hooks[state_updated][dead][fault]} {
+    #LOCAL {claim} {$Fault[CLAIM]};
+    #VARIABLE {Fault[CLAIM]} {};
+    #LOCAL {pk} {};
+    #IF {&{Fault[PK]}} {
+        #LOCAL {pk} {$Fault[PK]};
+    };
+    #VARIABLE {Fault[PK]} {};
+    #IF {&{Config[INTERACTIVE_MODE]} && "$Config[INTERACTIVE_MODE]" == "1"} {
+        Info {[fault] 交互模式：角色死亡，不自动复活。};
+        #RETURN;
+    };
+    #IF {"$claim" == "" && &{Quit[EMERGENCY]}} {
+        #IF {@EmergencyExitActive{}} {
+            #LOCAL {claim} {emergency_exit};
+        };
+    };
+    #IF {"$claim" != ""} {
+        Debug {[fault] 死亡由 $claim 处理，框架不复活。};
+        #RETURN;
+    };
+    #IF {"$Fault[STAGE]" == "DEAD" || "$Fault[STAGE]" == "REVIVE"} {
+        Warn {[fault] 复活前又见死亡（$Fault[STAGE]），不重复处理。};
+        #RETURN;
+    };
+    #LOCAL {planned} {@DeathPlanned{}};
+    #IF {"$planned" === "" && "$pk" !== ""} {
+        #IF {"@FaultHalted{}" == "1"} {
+            fault_halt {$FaultHalt[CODE]} {DEAD};
+            command_clear_queue;
+            #RETURN;
+        };
+        #LOCAL {now} {@Epoch{}};
+        #LOCAL {win} {3600};
+        #IF {&{Fault[PK_REPEAT_T]} && "$Fault[PK_REPEAT_T]" != ""} {
+            #LOCAL {win} {$Fault[PK_REPEAT_T]};
+        };
+        #LOCAL {cap} {3};
+        #IF {&{Fault[PK_REPEAT_N]} && "$Fault[PK_REPEAT_N]" != ""} {
+            #LOCAL {cap} {$Fault[PK_REPEAT_N]};
+        };
+        #LOCAL {kept} {};
+        #LOCAL {n} {1};
+        #LOCAL {t} {};
+        #FOREACH {$FaultPkDeaths} {t} {
+            #IF {"$t" != "" && $now - $t < $win} {
+                #IF {"$kept" === ""} {
+                    #LOCAL {kept} {$t};
+                } {
+                    #LOCAL {kept} {$kept;$t};
+                };
+                #MATH {n} {$n + 1};
+            };
+        };
+        #IF {"$kept" === ""} {
+            #LOCAL {kept} {$now};
+        } {
+            #LOCAL {kept} {$kept;$now};
+        };
+        #VARIABLE {FaultPkDeaths} {$kept};
+        #{gts} {#VARIABLE {FaultPkDeaths} {$kept}};
+        #IF {$n >= $cap} {
+            #LOCAL {repeat_ok} {@_FaultRepeatDeathOk{}};
+            #IF {"$repeat_ok" !== ""} {
+                Info {[fault] $repeat_ok 重复 pk 死亡不停机：结束当前工作，复活后恢复一次。};
+            };
+            #ELSEIF {"$Fault[REPEAT_HALT]" != "0"} {
+                fault_halt {REPEAT_PK_DEATH} {DEAD};
+                command_clear_queue;
+                #RETURN;
+            };
+            #ELSE {
+                Warn {[fault] 60 分钟内第 $n 次 pk 死亡：本会话不停机，继续复活。};
+            };
+        } {
+            Warn {[fault] pk 死亡（$pk，60 分钟内第 $n 次）：结束当前工作，复活后恢复一次。};
+        };
+    };
+    #ELSEIF {"$planned" === ""} {
+        #LOCAL {now} {@Epoch{}};
+        #LOCAL {last} {$FaultLastDeath};
+        #VARIABLE {FaultLastDeath} {$now};
+        #{gts} {#VARIABLE {FaultLastDeath} {$now}};
+        #IF {$last > 0 && $now - $last < $Fault[REPEAT_T]} {
+            #LOCAL {repeat_ok} {@_FaultRepeatDeathOk{}};
+            #IF {"$repeat_ok" !== ""} {
+                Info {[fault] $repeat_ok 重复死亡不停机：结束当前工作，复活后恢复一次。};
+            };
+            #ELSEIF {"$Fault[REPEAT_HALT]" != "0"} {
+                fault_halt {REPEAT_DEATH} {DEAD};
+                command_clear_queue;
+                #RETURN;
+            };
+            #ELSE {
+                Warn {[fault] 30 分钟内第二次意外死亡：本会话不停机，继续复活。};
+            };
+        } {
+            Warn {[fault] 意外死亡：结束当前工作，复活后恢复一次。};
+        };
+    };
+    #ELSE {
+        Info {[fault] 计划内死亡（$planned）：结束当前工作，复活后恢复一次。};
+    };
+    #VARIABLE {Fault[STAGE]} {DEAD};
+    #VARIABLE {Fault[STAGE_AT]} {@Epoch{}};
+    _task_preempt_force {fault} {DEAD} {FAULT} {_fault_revive};
+    command_clear_queue;
+};
+
+#NOP {on_clean of the death: the ghost walks the underworld route through the shared walk (death_walk, pkg/pkg_death.tin):};
+#NOP {REVIVE_T later without a revival it is sent once more, then FAILED halts the fault (bounded: two sends).};
+#ALIAS {_fault_revive} {
+    #IF {&{Config[INTERACTIVE_MODE]} && "$Config[INTERACTIVE_MODE]" == "1"} {
+        #RETURN;
+    };
+    #IF {"$Fault[STAGE]" != "DEAD"} {
+        #RETURN;
+    };
+    #VARIABLE {Fault[STAGE]} {REVIVE};
+    #VARIABLE {Fault[STAGE_AT]} {@Epoch{}};
+    preempt_stage {fault} {REVIVE} {600};
+    Info {[fault] 发送 revive（阴间路线）。};
+    death_walk {fault} {_fault_walk_result} {$Fault[REVIVE_T]};
+};
+
+#NOP {on_result of the walk (called from the [death] revived leaf, last in the revived fan-out, or from its timer):};
+#NOP {REVIVED: SETTLE_T later (the landing room scan finishes) the record runs once; FAILED: halt REVIVE_TIMEOUT. A};
+#NOP {result outside REVIVE is ignored with a Warn (task 10-31 death-resume R3: no silent give-up).};
+#ALIAS {_fault_walk_result} {
+    #IF {"$Fault[STAGE]" != "REVIVE"} {
+        Warn {[fault] 复活结果 %1 到达时阶段为 @_FaultShow{$Fault[STAGE]}，忽略。};
+        #RETURN;
+    };
+    #IF {"%1" === "FAILED"} {
+        fault_halt {REVIVE_TIMEOUT};
+        #RETURN;
+    };
+    #VARIABLE {Fault[STAGE]} {SETTLE};
+    #VARIABLE {Fault[STAGE_AT]} {@Epoch{}};
+    preempt_stage {fault} {SETTLE} {600};
+    Info {[fault] 已复活，$Fault[SETTLE_T] 秒后恢复。};
+    #CLASS {fault_rt} {ASSIGN} {
+        #LINE QUIET {#UNDELAY {delay_fault_settle}};
+        #DELAY {delay_fault_settle} {_fault_settled} {$Fault[SETTLE_T]};
+    };
+};
+
+#NOP {The resume of a fault is stamped in FaultResumed (s1 and gts, E13: the reconnect loop guard compares it). Outside};
+#NOP {SETTLE or without the fault's hold it resumes nothing and Warns (R3).};
+#ALIAS {_fault_settled} {
+    #IF {"$Fault[STAGE]" != "SETTLE" || "$Preempt[OWNER]" !== "fault"} {
+        Warn {[fault] 复活后恢复被跳过（阶段 @_FaultShow{$Fault[STAGE]}，持有者 @_FaultShow{$Preempt[OWNER]}）。};
+        #RETURN;
+    };
+    #VARIABLE {Fault[STAGE]} {};
+    #LOCAL {rec} {$Preempt[RESUME]};
+    #IF {"$rec" != ""} {
+        #LOCAL {now} {@Epoch{}};
+        #VARIABLE {FaultResumed} {{SPEC} {$rec} {AT} {$now}};
+        #{gts} {#VARIABLE {FaultResumed} {{SPEC} {$rec} {AT} {$now}}};
+    };
+    task_resume {fault};
+};
+
+#NOP {@_FaultShow{value}: value for a log line, 无 when empty. Pure.};
+#FUNCTION {_FaultShow} {
+    #IF {"%1" === ""} {
+        #RETURN {无};
+    };
+    #RETURN {%1};
+};
+
+#NOP {@FaultRecovering{}: 1 while a death recovery runs (STAGE DEAD / REVIVE / SETTLE), else 0. Pure, for a caller outside};
+#NOP {the package (a watcher module's guard tick); the literal compare "@FaultRecovering{}" == "1" stays};
+#NOP {false where pkg_fault is not loaded.};
+#FUNCTION {FaultRecovering} {
+    #IF {"$Fault[STAGE]" == "DEAD" || "$Fault[STAGE]" == "REVIVE" || "$Fault[STAGE]" == "SETTLE"} {
+        #RETURN {1};
+    };
+    #RETURN {0};
+};
+
+#NOP {fault_reap_stale (task 10-31 death-resume R2): give up a recovery that is stuck. Only when a recovery stage};
+#NOP {runs (@FaultRecovering{}), the character is alive with no revive walk (@DeathInProgress{} 0) and the stage is at};
+#NOP {least STALE_T (300 s) old: the settle timer is cancelled, one Warn, the fault's hold released (its record dropped:};
+#NOP {the caller decides what to start) and STAGE cleared, so the next death is handled again. Otherwise nothing. A stage};
+#NOP {without its STAGE_AT is stamped now (the clock starts at the first look). Caller: a watcher module's guard tick.};
+#ALIAS {fault_reap_stale} {
+    #IF {"@FaultRecovering{}" != "1" || "@DeathInProgress{}" != "0"} {
+        #RETURN;
+    };
+    #LOCAL {now} {@Epoch{}};
+    #IF {&{Fault[STAGE_AT]} == 0 || "$Fault[STAGE_AT]" == "" || "$Fault[STAGE_AT]" == "0"} {
+        #VARIABLE {Fault[STAGE_AT]} {$now};
+        #RETURN;
+    };
+    #LOCAL {limit} {300};
+    #IF {&{Fault[STALE_T]} && "$Fault[STALE_T]" != ""} {
+        #LOCAL {limit} {$Fault[STALE_T]};
+    };
+    #LOCAL {age} {0};
+    #MATH {age} {$now - $Fault[STAGE_AT]};
+    #IF {$age < $limit} {
+        #RETURN;
+    };
+    #LINE QUIET {#UNDELAY {delay_fault_settle}};
+    Warn {[fault] 恢复卡在 $Fault[STAGE] 已 $age 秒（角色已活、无复活行走）：放弃本次恢复。};
+    #IF {"$Preempt[OWNER]" === "fault"} {
+        task_preempt_release {fault};
+    };
+    #VARIABLE {Fault[STAGE]} {};
+};
+
+#NOP {fault_halt {code} [{result}] [{reason}] (E10): stop everything and stay online, idle: the work ends <result> (ABORT; DEAD for a};
+#NOP {repeat death: a ghost skips the module wait) with REASON HALT:<code> through the forced end, the selectors are};
+#NOP {unloaded and nothing resumes (on_clean only releases); the fault's walk (death_walk_cancel) and settle timer are cancelled. One Error per};
+#NOP {halt: a halt of the same code while already halted and idle only Warns, and keeps the marker's REASON when no new reason is given. Callers: repeat};
+#NOP {death, the third pk death (REPEAT_PK_DEATH), a pk death while halted (the marker's code), revive timeout, 3 STALL};
+#NOP {aborts, a task room the walk cannot reach again (NO_ROUTE, pkg_task _task_noroute), or an adapter fault with its own reason. Never a quit (B4a b). The marker FaultHalt (task 10-24-fault-halt-across-reconnect E1 E2) is written in s1};
+#NOP {and gts before the forced end, so a start inside its teardown is already refused; WORK (the record the forced end};
+#NOP {took) after it, kept from an earlier halt when this one stopped nothing. Until an operator clears it, every};
+#NOP {selector refuses (@FaultHalted{}), also in a reconnected s1; NO_RESUME HALT:<code> is its s1 mirror.};
+#ALIAS {fault_halt} {
+    #LOCAL {code} {%1};
+    #LOCAL {res} {%2};
+    #LOCAL {detail} {%3};
+    #IF {"$res" == ""} {
+        #LOCAL {res} {ABORT};
+    };
+    death_walk_cancel {fault};
+    #LINE QUIET {#UNDELAY {delay_fault_settle}};
+    #IF {"$Fault[STAGE]" == "HALT" && "$Fault[HALT]" === "$code" && &{Task[MODULE]} == 0 && &{Mission[NAME]} == 0 && &{Plan[NAME]} == 0} {
+        Warn {[fault] 仍在停机（$code），保持在线待机。};
+    } {
+        Error {[fault] 停机（$code）：结束当前工作，不恢复，在线待机，等待人工处理。};
+    };
+    #VARIABLE {Fault[HALT]} {$code};
+    #VARIABLE {Fault[STAGE]} {HALT};
+    #VARIABLE {Fault[NO_RESUME]} {HALT:$code};
+    #LOCAL {reason} {$code};
+    #IF {"$detail" !== ""} {
+        #LOCAL {reason} {$detail};
+    };
+    #ELSEIF {"$code" === "REPEAT_DEATH"} {
+        #LOCAL {reason} {30 分钟内第二次意外死亡，鬼魂待机};
+    };
+    #ELSEIF {"$code" === "REPEAT_PK_DEATH"} {
+        #LOCAL {reason} {60 分钟内第三次 pk 死亡，鬼魂待机};
+    };
+    #ELSEIF {"$code" === "REVIVE_TIMEOUT"} {
+        #LOCAL {reason} {revive 两次后仍未复活，鬼魂待机};
+    };
+    #ELSEIF {"$code" === "STALL"} {
+        #LOCAL {reason} {同一工作连续 3 次无进展};
+    };
+    #ELSEIF {"$code" === "NO_ROUTE"} {
+        #LOCAL {reason} {任务房间无法到达（路线不通或被停用的边反复截断）};
+    };
+    #NOP {The same code as the marker's keeps its REASON when no new reason is given (a GHOST marker's text is not turned into the code).};
+    #IF {"$detail" === "" && &{FaultHalt[CODE]} && "$FaultHalt[CODE]" === "$code" && &{FaultHalt[REASON]} && "$FaultHalt[REASON]" !== ""} {
+        #LOCAL {reason} {$FaultHalt[REASON]};
+    };
+    #LOCAL {work} {};
+    #IF {&{FaultHalt[WORK]}} {
+        #LOCAL {work} {$FaultHalt[WORK]};
+    };
+    #LOCAL {now} {@Epoch{}};
+    #NOP {A durable block (fault_mark) stays a block under a later halt: only fault_clear lifts it.};
+    #LOCAL {block} {@FaultBlocked{}};
+    #VARIABLE {FaultHalt} {{CODE} {$code} {REASON} {$reason} {WORK} {$work} {AT} {$now} {BLOCK} {$block}};
+    #{gts} {#VARIABLE {FaultHalt} {{CODE} {$code} {REASON} {$reason} {WORK} {$work} {AT} {$now} {BLOCK} {$block}}};
+    _task_preempt_force {fault} {$res} {HALT:$code} {task_preempt_release fault};
+    #LOCAL {rec} {$Preempt[RESUME]};
+    #IF {"$rec" != ""} {
+        #VARIABLE {FaultHalt[WORK]} {$rec};
+        #{gts} {#VARIABLE {FaultHalt[WORK]} {$rec}};
+    };
+    #IF {"@ResumeReady{}" == "1"} {
+        resume_checkpoint_save {transition};
+    };
+};
+
+#NOP {fault_mark {code} {reason} [{block}]: the halt marker without the forced end, for an exit that quits by itself (the};
+#NOP {quit's disconnect ends the work DISCONNECTED and, halted, leaves no resume record; durable kos-quit).};
+#NOP {Writes FaultHalt {CODE}{REASON}{WORK}{AT} in s1 and gts as fault_halt does (WORK the running mission / plan / task),};
+#NOP {plus the s1 mirror; sends nothing, prints nothing (the caller says why). block 1: FaultHalt[BLOCK] 1, a durable};
+#NOP {block the caller keeps outside the session: a typed start does not clear it, only fault_clear (its clear publishes};
+#NOP {Events[FAULT][CLEARED], so the keeper drops its copy).};
+#ALIAS {fault_mark} {
+    #LOCAL {code} {%1};
+    #LOCAL {reason} {%2};
+    #LOCAL {block} {%3};
+    #IF {"$reason" == ""} {
+        #LOCAL {reason} {$code};
+    };
+    #IF {"$block" != "1"} {
+        #LOCAL {block} {0};
+    };
+    #LOCAL {work} {};
+    #IF {&{Mission[FILE]} && "$Mission[FILE]" != ""} {
+        #LOCAL {work} {mi $Mission[FILE]};
+    };
+    #ELSEIF {&{Mission[NAME]} && "$Mission[NAME]" != ""} {
+        #LOCAL {work} {mi $Mission[NAME]};
+    };
+    #ELSEIF {&{Plan[NAME]} && "$Plan[NAME]" != ""} {
+        #LOCAL {work} {plan $Plan[NAME]};
+    };
+    #ELSEIF {&{Task[SPEC]} && "$Task[SPEC]" != ""} {
+        #LOCAL {work} {task $Task[SPEC]};
+    };
+    #LOCAL {now} {@Epoch{}};
+    #VARIABLE {FaultHalt} {{CODE} {$code} {REASON} {$reason} {WORK} {$work} {AT} {$now} {BLOCK} {$block}};
+    #{gts} {#VARIABLE {FaultHalt} {{CODE} {$code} {REASON} {$reason} {WORK} {$work} {AT} {$now} {BLOCK} {$block}}};
+    #VARIABLE {Fault[HALT]} {$code};
+    #VARIABLE {Fault[NO_RESUME]} {HALT:$code};
+    #IF {"$Fault[STAGE]" == ""} {
+        #VARIABLE {Fault[STAGE]} {HALT};
+    };
+    #IF {"@ResumeReady{}" == "1"} {
+        resume_checkpoint_save {transition};
+    };
+};
+
+#NOP {@FaultBlocked{}: 1 while the halt marker is a durable block (fault_mark's block), else 0. Pure.};
+#FUNCTION {FaultBlocked} {
+    #IF {&{FaultHalt[BLOCK]} && "$FaultHalt[BLOCK]" === "1"} {
+        #RETURN {1};
+    };
+    #RETURN {0};
+};
+
+#NOP {@_FaultClearHint{}: how the operator clears the current halt (a block only by fault_clear).};
+#FUNCTION {_FaultClearHint} {
+    #IF {@FaultBlocked{}} {
+        #RETURN {持久封锁：手动启动不解除，确认处理后输入 fault_clear。};
+    };
+    #RETURN {手动输入 mi / plan / task 开始工作即解除，或输入 fault_clear。};
+};
+
+#NOP {@FaultHalted{}: 1 while the halt marker is set (the s1 copy of gts), else 0. Pure. The selectors read it with the};
+#NOP {literal compare "@FaultHalted{}" == "1", which stays false where pkg_fault is not loaded (E3).};
+#FUNCTION {FaultHalted} {
+    #IF {&{FaultHalt[CODE]} && "$FaultHalt[CODE]" != ""} {
+        #RETURN {1};
+    };
+    #RETURN {0};
+};
+
+#NOP {fault_start_refused {what}: a selector refused a start while halted (E5). Warn once per what per s1 (it names the};
+#NOP {halt and how to clear it), Debug after that: delay and ticker starts repeat. Fault[REFUSED] goes with the clear.};
+#ALIAS {fault_start_refused} {
+    #LOCAL {what} {%1};
+    #IF {&{Fault[REFUSED][=$what]}} {
+        Debug {[fault] 停机中（$FaultHalt[CODE]）：不启动 $what。};
+        #RETURN;
+    };
+    #VARIABLE {Fault[REFUSED][=$what]} {1};
+    #LOCAL {when} {};
+    #FORMAT {when} {%t} {{%Y-%m-%d %H:%M:%S}{$FaultHalt[AT]}};
+    Warn {[fault] 停机中（$FaultHalt[CODE]：$FaultHalt[REASON]，$when）：不启动 $what。@_FaultClearHint{}};
+};
+
+#NOP {_fault_halt_clear {why}: the one operator clear (E7): the marker goes (s1 and gts), the s1 mirror is reset (STAGE only};
+#NOP {when it is HALT: a death cycle that runs is left alone), Fault[HALT] keeps the last code. why fault_clear: Info;};
+#NOP {else why is the typed start's head: Warn.};
+#ALIAS {_fault_halt_clear} {
+    #LOCAL {why} {%1};
+    #LOCAL {when} {};
+    #FORMAT {when} {%t} {{%Y-%m-%d %H:%M:%S}{$FaultHalt[AT]}};
+    #LOCAL {work} {$FaultHalt[WORK]};
+    #IF {"$work" == ""} {
+        #LOCAL {work} {无};
+    };
+    #LOCAL {text} {解除停机 $FaultHalt[CODE]（$FaultHalt[REASON]，$when，停下的工作：$work）。};
+    #LOCAL {code} {$FaultHalt[CODE]};
+    #UNVARIABLE {FaultHalt};
+    #{gts} {#UNVARIABLE {FaultHalt}};
+    #IF {"$Fault[STAGE]" == "HALT"} {
+        #VARIABLE {Fault[STAGE]} {};
+    };
+    #VARIABLE {Fault[STALLS]} {0};
+    #IF {"$Fault[NO_RESUME]" == "HALT:%*"} {
+        #VARIABLE {Fault[NO_RESUME]} {};
+    };
+    #UNVARIABLE {Fault[REFUSED]};
+    #UNVARIABLE {Fault[DISCONNECT_HALT]};
+    #IF {"$why" === "fault_clear"} {
+        Info {[fault] fault_clear：$text};
+    } {
+        Warn {[fault] 手动启动（$why）：$text};
+    };
+    #NOP {The clear is published (the code that was cleared): a durable block's keeper drops its copy.};
+    #VARIABLE {Events[FAULT][CLEARED]} {$code};
+    #IF {"@ResumeReady{}" == "1"} {
+        resume_checkpoint_save {transition};
+    };
+};
+
+#NOP {fault_clear: operator alias (typed, or a trusted remote op / exe, user Q3 a): clear the halt without starting work.};
+#ALIAS {fault_clear} {
+    #IF {"@FaultHalted{}" != "1"} {
+        Info {[fault] fault_clear：当前没有停机。};
+        #RETURN;
+    };
+    _fault_halt_clear {fault_clear};
+};
+
+#NOP {[fault]: the one subscriber of the typed head (pkg/event_bus/event_bus.tin RECEIVED INPUT, E6). It runs before tt++};
+#NOP {runs the typed line, so a typed start (mi / mission / plan / task with an argument other than off / end / shutdown)};
+#NOP {clears the halt (Warn) and then passes the selector gate. A fleet send's head is #NOP (E14): never a start.};
+#EVENT {VARIABLE UPDATED Events[INPUT][TYPED]} {
+    #IF {"@FaultHalted{}" != "1"} {
+        #RETURN;
+    };
+    #LOCAL {head} {$Events[INPUT][TYPED]};
+    #IF {"$head" != "mi %S" && "$head" != "mission %S" && "$head" != "plan %S" && "$head" != "task %S"} {
+        #RETURN;
+    };
+    #IF {"$head" == "%S off" || "$head" == "%S end" || "$head" == "%S shutdown"} {
+        #RETURN;
+    };
+    #NOP {A durable block (fault_mark's block) stays: the selector gate refuses the start.};
+    #IF {@FaultBlocked{}} {
+        Warn {[fault] 停机中（$FaultHalt[CODE]：$FaultHalt[REASON]）：$head 不解除持久封锁，确认处理后输入 fault_clear。};
+        #RETURN;
+    };
+    _fault_halt_clear {$head};
+};
+
+#NOP {==== Disconnect and reconnect (E7 E13) ====};
+
+#NOP {fault_no_resume {reason}: a final quit follows (a task's exit condition, the prefix flow) or an emergency exit};
+#NOP {starts: a disconnect from now on leaves no reconnect record (Info). Sends nothing; set in s1 only (the session that};
+#NOP {quits). fault_halt sets it too (HALT:<code>, the s1 mirror of the halt marker: the DISCONNECTED leaf reads the marker};
+#NOP {instead).};
+#ALIAS {fault_no_resume} {
+    #VARIABLE {Fault[NO_RESUME]} {%1};
+};
+
+#NOP {fault_resume_drop {reason}: this login belongs to other work than the one the last drop recorded (a run script that};
+#NOP {chooses its own work at login, e.g. after a server restart the work of before no longer applies). Drops the reconnect};
+#NOP {record in s1 and gts and an armed delay_fault_reconnect; one Info naming the record when there was one. Sends nothing;};
+#NOP {the halt marker, FaultResumed and running work stay. The s1 copy names it: the drop writes gts, a new s1 copies it.};
+#ALIAS {fault_resume_drop} {
+    #LINE QUIET {#UNDELAY {delay_fault_reconnect}};
+    #LOCAL {rec} {};
+    #IF {&{FaultResume[SPEC]}} {
+        #LOCAL {rec} {$FaultResume[SPEC]};
+    };
+    #UNVARIABLE {FaultResume};
+    #{gts} {#UNVARIABLE {FaultResume}};
+    #IF {"$rec" != ""} {
+        Info {[fault] 丢弃恢复记录（%1）：$rec};
+    };
+};
+
+#NOP {fault_disconnect_halt {code}: while set, a disconnect writes the halt marker <code> (s1 and gts) instead of a resume};
+#NOP {record, so the relogged session starts nothing until an operator clears it (a work that must never resume half};
+#NOP {done, e.g. a wait it cannot leave by quitting). {} unsets it; the operator clear unsets it too.};
+#ALIAS {fault_disconnect_halt} {
+    #IF {"%1" == ""} {
+        #UNVARIABLE {Fault[DISCONNECT_HALT]};
+        #RETURN;
+    };
+    #VARIABLE {Fault[DISCONNECT_HALT]} {%1};
+    #IF {"@ResumeReady{}" == "1"} {
+        resume_checkpoint_save {transition};
+    };
+};
+
+#NOP {Last leaf of the DISCONNECTED fan-out. It runs in the dying s1 and sees its state, and a delay armed here never};
+#NOP {fires (probes P1 / P5): with work running (a task, mission, plan or hold) the work ends DISCONNECTED through the};
+#NOP {forced end (a preempt hold frees its claim in on_abandon), the record is written through #{gts} and the hold};
+#NOP {released, all in this call. The reconnected s1 copies gts and resumes it (INITIATION leaf below). No record after};
+#NOP {a final quit or a halt (NO_RESUME) or during an emergency exit (@EmergencyExitActive{}: fight's DISCONNECTED leaf};
+#NOP {before this one may already have ended its exit, so the marker is checked first); a stale record in gts is dropped};
+#NOP {then too. A disconnect inside the death cycle stores the record GHOST: not resumed (a ghost after a relogin cannot};
+#NOP {be told from a living character without a capture); while dead or walking it also writes the halt marker GHOST.};
+#NOP {hook-leaf Events[SESSION][DISCONNECTED] Hooks[SESSION][DISCONNECTED][fault] 60};
+#EVENT {VARIABLE UPDATED Hooks[SESSION][DISCONNECTED][fault]} {
+    #IF {&{Config[INTERACTIVE_MODE]} && "$Config[INTERACTIVE_MODE]" == "1"} {
+        #{gts} {#UNVARIABLE {FaultResume}};
+        #RETURN;
+    };
+    #NOP {fault_disconnect_halt: the marker first, so the skip below sees the halt and no resume record is written.};
+    #IF {"@FaultHalted{}" != "1" && &{Fault[DISCONNECT_HALT]} && "$Fault[DISCONNECT_HALT]" != ""} {
+        #LOCAL {dcode} {$Fault[DISCONNECT_HALT]};
+        #LOCAL {dnow} {@Epoch{}};
+        #LOCAL {dwork} {};
+        #IF {&{Preempt[RESUME]}} {
+            #LOCAL {dwork} {$Preempt[RESUME]};
+        };
+        #LOCAL {dreason} {断线时不可恢复};
+        #VARIABLE {FaultHalt} {{CODE} {$dcode} {REASON} {$dreason} {WORK} {$dwork} {AT} {$dnow}};
+        #{gts} {#VARIABLE {FaultHalt} {{CODE} {$dcode} {REASON} {$dreason} {WORK} {$dwork} {AT} {$dnow}}};
+        Warn {[fault] 停机（$dcode：$dreason）：重连后不启动任何工作。输入 fault_clear 解除。};
+    };
+    #LOCAL {working} {0};
+    #IF {&{Task[MODULE]} || &{Mission[NAME]} || &{Plan[NAME]}} {
+        #LOCAL {working} {1};
+    };
+    #NOP {A halt skips while its marker is set (task 10-24-fault-halt-across-reconnect E8; HALT:* in NO_RESUME is only its};
+    #NOP {s1 mirror).};
+    #LOCAL {skip} {$Fault[NO_RESUME]};
+    #IF {"$skip" == "HALT:%*"} {
+        #LOCAL {skip} {};
+    };
+    #IF {"$skip" == "" && "@FaultHalted{}" == "1"} {
+        #LOCAL {skip} {HALT:$FaultHalt[CODE]};
+    };
+    #IF {"$skip" == "" && &{Quit[EMERGENCY]}} {
+        #IF {@EmergencyExitActive{}} {
+            #LOCAL {skip} {emergency_exit};
+        };
+    };
+    #LOCAL {ghost} {0};
+    #IF {"$Fault[STAGE]" == "DEAD" || "$Fault[STAGE]" == "REVIVE" || "$Fault[STAGE]" == "SETTLE"} {
+        #LOCAL {ghost} {1};
+    };
+    #NOP {Task 10-24-fault-halt-across-reconnect E11 (user Q1 b): a drop while dead or walking to a revival may relog a};
+    #NOP {ghost, so it writes the halt marker GHOST (s1 and gts; WORK the record the death took), idle or not. A halted};
+    #NOP {ghost keeps its own marker (CODE, REASON, AT). The record below is written as before.};
+    #IF {"@FaultHalted{}" != "1"} {
+        #IF {"$Fault[STAGE]" == "DEAD" || "$Fault[STAGE]" == "REVIVE" || "@DeathInProgress{}" == "1"} {
+            #LOCAL {now} {@Epoch{}};
+            #LOCAL {gwork} {};
+            #IF {&{Preempt[RESUME]}} {
+                #LOCAL {gwork} {$Preempt[RESUME]};
+            };
+            #LOCAL {greason} {死亡处理中断线，重连后可能仍是鬼魂};
+            #VARIABLE {FaultHalt} {{CODE} {GHOST} {REASON} {$greason} {WORK} {$gwork} {AT} {$now}};
+            #{gts} {#VARIABLE {FaultHalt} {{CODE} {GHOST} {REASON} {$greason} {WORK} {$gwork} {AT} {$now}}};
+            Warn {[fault] 停机（GHOST：$greason）：重连后不启动任何工作。手动输入 mi / plan / task 开始工作即解除，或输入 fault_clear。};
+        };
+    };
+    #IF {$working == 0 && "$Preempt[OWNER]" == "" && "$Preempt[RESUME_PENDING]" == ""} {
+        #IF {"$skip" != ""} {
+            #{gts} {#UNVARIABLE {FaultResume}};
+        };
+        #RETURN;
+    };
+    _task_preempt_force {fault} {DISCONNECTED} {LINK} {};
+    #LOCAL {rec} {$Preempt[RESUME]};
+    task_preempt_release {fault};
+    #IF {"$skip" != ""} {
+        #{gts} {#UNVARIABLE {FaultResume}};
+        Info {[fault] 断线（$skip）：不留恢复记录。};
+        #RETURN;
+    };
+    #IF {"$rec" == ""} {
+        #RETURN;
+    };
+    #LOCAL {now} {@Epoch{}};
+    #{gts} {#VARIABLE {FaultResume} {{SPEC} {$rec} {AT} {$now} {GHOST} {$ghost}}};
+    #IF {$ghost} {
+        Warn {[fault] 死亡处理中断线（$Fault[STAGE]）：重连后不恢复 $rec。};
+    } {
+        Info {[fault] 断线：工作以 DISCONNECTED 结束，重连后恢复：$rec};
+    };
+};
+
+#NOP {Last leaf of INITIATION COMPLETE: a record the last s1 left in gts is looked at 5 s later (QR a: a run script that};
+#NOP {starts its own work at INITIATION wins, C4 E11). While halted (the marker copied from gts, task};
+#NOP {10-24-fault-halt-across-reconnect E9) it restores the s1 mirror, logs the R3 Error, drops a record and arms nothing;};
+#NOP {the earlier leaves' starts were already refused by the selector gate.};
+#NOP {hook-leaf Events[INITIATION][COMPLETE] Hooks[INITIATION][COMPLETE][fault] 50};
+#EVENT {VARIABLE UPDATED Hooks[INITIATION][COMPLETE][fault]} {
+    #IF {&{Config[INTERACTIVE_MODE]} && "$Config[INTERACTIVE_MODE]" == "1"} {
+        #RETURN;
+    };
+    #IF {"@FaultHalted{}" == "1"} {
+        #VARIABLE {Fault[STAGE]} {HALT};
+        #VARIABLE {Fault[HALT]} {$FaultHalt[CODE]};
+        #VARIABLE {Fault[NO_RESUME]} {HALT:$FaultHalt[CODE]};
+        #LOCAL {when} {};
+        #FORMAT {when} {%t} {{%Y-%m-%d %H:%M:%S}{$FaultHalt[AT]}};
+        #LOCAL {work} {$FaultHalt[WORK]};
+        #IF {"$work" == ""} {
+            #LOCAL {work} {无};
+        };
+        Error {[fault] 停机中（$FaultHalt[CODE]：$FaultHalt[REASON]，$when，停下的工作：$work）：登录后不启动任何工作。@_FaultClearHint{}};
+        #IF {&{FaultResume[SPEC]} && "$FaultResume[SPEC]" != ""} {
+            Info {[fault] 停机中（$FaultHalt[CODE]）：登录时丢弃恢复记录：$FaultResume[SPEC]};
+        };
+        #UNVARIABLE {FaultResume};
+        #{gts} {#UNVARIABLE {FaultResume}};
+        #RETURN;
+    };
+    #IF {&{FaultResume[SPEC]} == 0 || "$FaultResume[SPEC]" == ""} {
+        #RETURN;
+    };
+    #CLASS {fault_rt} {ASSIGN} {
+        #LINE QUIET {#UNDELAY {delay_fault_reconnect}};
+        #DELAY {delay_fault_reconnect} {_fault_reconnect} {5};
+    };
+};
+
+#NOP {delay_fault_reconnect body: the record runs once and is consumed (s1 and gts), unless the session is halted (a record};
+#NOP {armed before the halt, task 10-24-fault-halt-across-reconnect E9), it is GHOST, older than 600 s, other work runs,};
+#NOP {or the same work was resumed by a fault within REPEAT_T (E13 loop guard: an unknown-room quit B4a b keeps would};
+#NOP {otherwise reconnect, resume and quit again). Each case logs why.};
+#ALIAS {_fault_reconnect} {
+    #IF {&{Config[INTERACTIVE_MODE]} && "$Config[INTERACTIVE_MODE]" == "1"} {
+        #RETURN;
+    };
+    #IF {&{FaultResume[SPEC]} == 0} {
+        #RETURN;
+    };
+    #LOCAL {rec} {$FaultResume[SPEC]};
+    #LOCAL {at} {$FaultResume[AT]};
+    #LOCAL {ghost} {$FaultResume[GHOST]};
+    #UNVARIABLE {FaultResume};
+    #{gts} {#UNVARIABLE {FaultResume}};
+    #IF {"$rec" == ""} {
+        #RETURN;
+    };
+    #IF {"@FaultHalted{}" == "1"} {
+        Info {[fault] 重连：停机中（$FaultHalt[CODE]），不恢复：$rec};
+        #RETURN;
+    };
+    #LOCAL {now} {@Epoch{}};
+    #LOCAL {age} {0};
+    #MATH {age} {$now - $at};
+    #IF {"$ghost" == "1"} {
+        Warn {[fault] 重连：断线时在死亡处理中，不恢复：$rec};
+        #RETURN;
+    };
+    #IF {$age > 600} {
+        Info {[fault] 重连：恢复记录已过期（$age 秒），丢弃：$rec};
+        #RETURN;
+    };
+    #IF {&{Task[MODULE]} || &{Mission[NAME]} || &{Plan[NAME]} || "$Preempt[OWNER]" != ""} {
+        Info {[fault] 重连：已有工作在运行，丢弃恢复记录：$rec};
+        #RETURN;
+    };
+    #IF {"$FaultResumed[SPEC]" === "$rec" && $now - $FaultResumed[AT] < $Fault[REPEAT_T]} {
+        Info {[fault] resume loop guard：$rec 在 $Fault[REPEAT_T] 秒内已恢复过，不再恢复。};
+        #RETURN;
+    };
+    #VARIABLE {FaultResumed} {{SPEC} {$rec} {AT} {$now}};
+    #{gts} {#VARIABLE {FaultResumed} {{SPEC} {$rec} {AT} {$now}}};
+    Info {[fault] 重连后恢复：$rec};
+    $rec;
+};
+
+#NOP {==== Logic watchdog (E9; B6 a: 15 / 30 minutes, 3 in a row halt) ====};
+
+#NOP {task_progress: a module that progresses without a task state, room, 经验 or own-command change says so (e.g. a task};
+#NOP {recovering hp). Task[STALL_T] (module): seconds of quiet before the Warn, 0 = not watched (idle by design: guard,};
+#NOP {observe, watcher, quit); unset = Fault[STALL_T].};
+#ALIAS {task_progress} {
+    #MATH {Fault[PROGRESS]} {$Fault[PROGRESS] + 1};
+};
+
+#NOP {fault_watchdog_arm: (re)arm the ticker with Fault[WATCH_T] (a scenario shortens both thresholds).};
+#ALIAS {fault_watchdog_arm} {
+    #CLASS {fault_rt} {ASSIGN} {
+        #TICKER {fault_watchdog} {_fault_watch} {$Fault[WATCH_T]};
+    };
+};
+#NOP {Not on a reload replay: the ticker lives in fault_rt (never KILLed); re-arming would only move its phase.};
+#IF {!@ReloadActive{}} {
+    fault_watchdog_arm;
+};
+
+#FUNCTION {_FaultStallT} {
+    #IF {&{Task[STALL_T]} && "$Task[STALL_T]" != ""} {
+        #RETURN {$Task[STALL_T]};
+    };
+    #RETURN {$Fault[STALL_T]};
+};
+
+#NOP {fault_watchdog body. Progress signature: the task generation and state, the room, 经验, task_progress and the};
+#NOP {entries of the live task the CE drain ran (@CommandTaskSent{}; the cmd_transient refresh does not count, B6). It};
+#NOP {counts only in RUN / SETUP, not ending, not KO / dead, with a STALL_T > 0; elsewhere the signature is dropped, so the};
+#NOP {first counted tick only stamps (never a quiet time from a PROGRESS_AT copied from gts). Quiet >= STALL_T: one Warn,};
+#NOP {look and a refresh; >= 2 x STALL_T: ABORT STALL; the third STALL of one selector run (reset by a COMPLETE end or};
+#NOP {another mi / plan) halts (fault_halt STALL: online, idle, Error). A halt lasts until an operator start or fault_clear};
+#NOP {(task 10-24-fault-halt-across-reconnect H2 a): new work never ends it here.};
+#ALIAS {_fault_watch} {
+    #LOCAL {now} {@Epoch{}};
+    #LOCAL {sel} {};
+    #IF {&{Mission[NAME]}} {
+        #LOCAL {sel} {mi $Mission[FILE] $Mission[NAME]};
+    };
+    #ELSEIF {&{Plan[NAME]}} {
+        #LOCAL {sel} {plan $Plan[NAME]};
+    };
+    #IF {"$sel" !== "$Fault[SEL]"} {
+        #VARIABLE {Fault[SEL]} {$sel};
+        #VARIABLE {Fault[STALLS]} {0};
+    };
+    #IF {"$Events[TASK][TEARDOWN][RESULT]" === "COMPLETE" && "$Events[TASK][TEARDOWN][GEN]" !== "$Fault[DONE_GEN]"} {
+        #VARIABLE {Fault[DONE_GEN]} {$Events[TASK][TEARDOWN][GEN]};
+        #VARIABLE {Fault[STALLS]} {0};
+    };
+    #LOCAL {limit} {0};
+    #IF {&{Task[MODULE]} && ("$Task[STATE]" == "$TASK_STATES[RUN]" || "$Task[STATE]" == "$TASK_STATES[SETUP]")} {
+        #LOCAL {limit} {@_FaultStallT{}};
+        #IF {@TaskEnding{} || "$Char[State][ko]" == "1" || "$Char[State][dead]" == "1"} {
+            #LOCAL {limit} {0};
+        };
+    };
+    #IF {$limit <= 0} {
+        #VARIABLE {Fault[SIG]} {};
+        #VARIABLE {Fault[WARNED]} {0};
+        #RETURN;
+    };
+    #LOCAL {sig} {$Task[GEN]|$Task[STATE]|$Env[room_key]|$Vitals[经验]|$Fault[PROGRESS]|@CommandTaskSent{}};
+    #IF {"$Fault[SIG]" == "" || "$sig" !== "$Fault[SIG]"} {
+        #VARIABLE {Fault[SIG]} {$sig};
+        #VARIABLE {Fault[PROGRESS_AT]} {$now};
+        #VARIABLE {Fault[WARNED]} {0};
+        #RETURN;
+    };
+    #LOCAL {quiet} {0};
+    #MATH {quiet} {$now - $Fault[PROGRESS_AT]};
+    #IF {$quiet >= $limit * 2} {
+        #MATH {Fault[STALLS]} {$Fault[STALLS] + 1};
+        #VARIABLE {Fault[SIG]} {};
+        #VARIABLE {Fault[WARNED]} {0};
+        #IF {$Fault[STALLS] >= 3} {
+            fault_halt {STALL};
+            #RETURN;
+        };
+        Warn {[fault] $Task[NAME] $quiet 秒无进展：结束（STALL，第 $Fault[STALLS] 次）。};
+        _task_end {ABORT} {STALL};
+        #RETURN;
+    };
+    #IF {$quiet >= $limit && "$Fault[WARNED]" != "1"} {
+        #VARIABLE {Fault[WARNED]} {1};
+        Warn {[fault] $Task[NAME] $quiet 秒无进展：look 并刷新。};
+        cmd_transient {look};
+        task_force_refresh;
+    };
+};
+

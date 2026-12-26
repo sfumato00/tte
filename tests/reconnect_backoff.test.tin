@@ -1,0 +1,167 @@
+#NOP Reconnect delay by disconnect cause (task 10-10-reconnect-backoff).;
+#NOP No banner on this connection: the server is down or restarting, reconnect at once.;
+#NOP Banner seen: the server is up (full, kicked, dropped), back off x2 up to the max,;
+#NOP only with Conn[BACKOFF] 1, the default 0 reconnects at once there too.;
+#NOP Runs in gts only, so it cannot see a write landing in s1 instead of gts;
+#NOP (e2e/scenarios/reconnect_backoff checks that).;
+#NOP Run with e2e/tte unit reconnect_backoff.;
+
+#CLASS {test_kit} {READ} {./tests/lib/kit.tin};
+TestBegin {RECONNECT_BACKOFF};
+TestStubLog {silent};
+TestStubLoadm;
+
+#CLASS {hooks} {READ} {./pkg/pkg_hooks.tin};
+#CLASS {session} {READ} {./pkg/pkg_session.tin};
+#CLASS {connect} {READ} {./pkg/pkg_connect.tin};
+
+#NOP The LOGIN hook sends gb, user and password, nothing is connected here.;
+#VARIABLE {Profile[username]} {tuser};
+#VARIABLE {Profile[password]} {tpass}; #NOP {oss-scan: synthetic};
+#ALIAS {gb} {#NOP};
+#ALIAS {tuser} {#NOP};
+#ALIAS {tpass} {#NOP};
+
+#NOP 1. Start: no banner seen, backoff at the default.;
+Expect {$Conn[BANNER_SEEN]} {0} {no banner before the first attempt};
+Expect {$Conn[RECONNECTION_DELAY]} {$Conn[RECONNECTION_DELAY_DEFAULT]} {backoff starts at the default};
+Expect {$Conn[RECONNECTION_DELAY_DEFAULT]} {0.1} {default backoff};
+Expect {$Conn[BACKOFF]} {0} {backoff is off by default};
+
+#NOP 2. No banner: immediate, backoff untouched.;
+Expect {@GetDelay{}} {0} {first connect is immediate};
+Expect {@GetDelay{}} {0} {no-banner reconnect is immediate};
+Expect {$Conn[RECONNECTION_DELAY]} {0.1} {no-banner attempts leave the backoff};
+
+#NOP 3. The banner (event bus fan-out) marks this attempt as server-up.;
+#VARIABLE {Events[SESSION][LOGIN]} {1};
+Expect {$Conn[BANNER_SEEN]} {1} {banner sets BANNER_SEEN};
+
+#NOP 3b. Backoff off (default): a server-up disconnect reconnects at once, backoff untouched.;
+Expect {@GetDelay{}} {0} {backoff off: server-up disconnect is immediate};
+Expect {@GetDelay{}} {0} {backoff off: again immediate};
+Expect {$Conn[RECONNECTION_DELAY]} {0.1} {backoff off leaves the backoff};
+#VARIABLE {Conn[BACKOFF]} {1};
+
+#NOP 4. Server up: x2 per disconnect, capped at RECONNECTION_DELAY_MAX.;
+Expect {@GetDelay{}} {0.1} {1st server-up disconnect};
+Expect {$Conn[RECONNECTION_DELAY]} {0.2} {next delay doubled};
+Expect {@GetDelay{}} {0.2} {2nd};
+Expect {@GetDelay{}} {0.4} {3rd};
+Expect {@GetDelay{}} {0.8} {4th};
+Expect {@GetDelay{}} {1.6} {5th};
+Expect {@GetDelay{}} {3.2} {6th};
+Expect {@GetDelay{}} {6.4} {7th};
+Expect {@GetDelay{}} {12.8} {8th};
+Expect {@GetDelay{}} {25.6} {9th};
+Expect {$Conn[RECONNECTION_DELAY]} {$Conn[RECONNECTION_DELAY_MAX]} {51.2 capped at the max};
+Expect {@GetDelay{}} {30} {10th waits the max};
+Expect {@GetDelay{}} {30} {11th stays at the max};
+
+#NOP 5. A new attempt clears the banner flag (empty server: returns before #SESSION).;
+#VARIABLE {Conn[SERVER]} {{HOST}{}{PORT}{}};
+_connect;
+Expect {$Conn[BANNER_SEEN]} {0} {_connect starts an attempt without a banner};
+Expect {@GetDelay{}} {0} {no banner after a backoff: immediate};
+Expect {$Conn[RECONNECTION_DELAY]} {30} {backoff kept across no-banner attempts};
+
+#NOP 6. A completed login resets the backoff.;
+#VARIABLE {Events[SESSION][LOGIN_COMPLETE]} {1};
+Expect {$Conn[RECONNECTION_DELAY]} {0.1} {login resets the backoff to the default};
+#VARIABLE {Hooks[SESSION][LOGIN][session]} {2};
+Expect {@GetDelay{}} {0.1} {first server-up disconnect after a login waits the default};
+
+#NOP 8. _connect opens s1 in the same tick after a banner, after delay_connect 0.1 s without one (task;
+#NOP 11-10-reconnect-min-gap D2). The open itself is stubbed: no session in a unit test.;
+#VARIABLE {Test[open]} {0};
+#ALIAS {_connect_open} {
+    #MATH {Test[open]} {$Test[open] + 1};
+};
+#VARIABLE {Conn[SERVER]} {{HOST}{127.0.0.1}{PORT}{1}};
+#VARIABLE {Conn[BANNER_SEEN]} {1};
+_connect;
+Expect {$Test[open]} {1} {banner seen: _connect opens at once};
+Expect {$Conn[BANNER_SEEN]} {0} {the attempt still clears the banner flag};
+_connect;
+Expect {$Test[open]} {1} {no banner: _connect does not open at once};
+#VARIABLE {Conn[SERVER]} {{HOST}{}{PORT}{}};
+
+#NOP {_t_patch: this session's PACKET PATCH as #CONFIG shows it (#INFO CONFIGS rows: arg1 name, arg2 value).};
+#FUNCTION {_t_patch} {
+    #LINE QUIET {#INFO {CONFIGS} {SAVE}};
+    #FOREACH {*info[CONFIGS][%*]} {k} {
+        #IF {"$info[CONFIGS][$k][arg1]" == "PACKET PATCH"} {
+            #RETURN {$info[CONFIGS][$k][arg2]};
+        };
+    };
+    #RETURN {?};
+};
+#NOP 9. A login lowers PACKET PATCH until LOGIN_COMPLETE (task 11-10-reconnect-min-gap D1).;
+#UNVARIABLE {Config[PACKET_PATCH]};
+_session_login_packet_patch;
+Expect {$Session[LOGIN_PATCHED]} {0} {no session-wide value (no config.tin): nothing lowered};
+#VARIABLE {Config[PACKET_PATCH]} {0};
+_session_login_packet_patch;
+Expect {$Session[LOGIN_PATCHED]} {0} {session-wide 0 stays 0};
+#VARIABLE {Config[PACKET_PATCH]} {0.75};
+_session_login_packet_patch;
+Expect {$Session[LOGIN_PATCHED]} {1} {session-wide 0.75: lowered for the login};
+Expect {@_t_patch{}} {0.05} {the login hold is the LOGIN_PACKET_PATCH value};
+#VARIABLE {Events[SESSION][LOGIN_COMPLETE]} {2};
+Expect {$Session[LOGIN_PATCHED]} {0} {LOGIN_COMPLETE restores};
+Expect {@_t_patch{}} {0.75} {back to the session-wide value};
+
+#NOP {9b. Packet hold (task 12-12-packet-patch-lifecycle): one owner holds the live value until it releases it; the};
+#NOP {release brings back the session's own value (a host's local Config[PACKET_PATCH]), other Config keys stay.};
+#VARIABLE {Config[PACKET_PATCH]} {0.4};
+#VARIABLE {Config[RELOAD_ENABLED]} {0};
+_session_packet_apply;
+Expect {<@_t_patch{}>} {<0.40>} {PH0 a local session-wide value applies};
+session_packet_hold {T7} {0};
+Expect {<@_t_patch{}>|@SessionPacketHeld{T7}|@SessionPacketHeld{T8}} {<0.00>|1|0} {PH1 the hold is live, T7 holds it};
+session_packet_release {T8};
+Expect {<@_t_patch{}>|@SessionPacketHeld{T7}} {<0.00>|1} {PH2 another owner's release changes nothing};
+session_packet_release {T7};
+Expect {<@_t_patch{}>|&{Session[PACKET_HOLD]}|$Config[RELOAD_ENABLED]} {<0.40>|0|0} {PH3 the release restores the local value; the host switch stays};
+session_packet_release {T7};
+Expect {<@_t_patch{}>} {<0.40>} {PH4 a second release changes nothing};
+#NOP {A login over a hold is capped at the login value; LOGIN_COMPLETE goes back to the hold, not the session value.};
+session_packet_hold {T9} {0.3};
+_session_login_packet_patch;
+Expect {<@_t_patch{}>} {<0.05>} {PH5 a login caps the hold};
+#VARIABLE {Events[SESSION][LOGIN_COMPLETE]} {3};
+Expect {<@_t_patch{}>} {<0.30>} {PH6 LOGIN_COMPLETE restores the hold};
+#NOP {A second owner replaces the first; the first one's release is then foreign.};
+session_packet_hold {T10} {0};
+session_packet_release {T9};
+Expect {<@_t_patch{}>|@SessionPacketHeld{T10}} {<0.00>|1} {PH7 a replaced owner's release changes nothing};
+session_packet_release {T10};
+Expect {<@_t_patch{}>} {<0.40>} {PH8 the current owner's release restores the session value};
+#NOP No session-wide value (an entry without config.tin): the release puts back what the first hold found.;
+#UNVARIABLE {Config[PACKET_PATCH]};
+#LINE QUIET {#CONFIG {PACKET PATCH} {0.6}};
+session_packet_hold {T11} {0};
+Expect {<@_t_patch{}>} {<0.00>} {PH9 no session-wide value: the hold applies};
+session_packet_release {T11};
+Expect {<@_t_patch{}>} {<0.60>} {PH10 no session-wide value: the release restores the value found};
+#NOP The reload switch is unchanged by every packet call above.;
+Expect {$Config[RELOAD_ENABLED]} {0} {PH11 the host's reload switch survives};
+#VARIABLE {Config[RELOAD_ENABLED]} {1};
+#VARIABLE {Config[PACKET_PATCH]} {0.75};
+_session_packet_apply;
+
+#NOP 7. The 10 s no-banner guard lives only while the connection does: a disconnect;
+#NOP disarms it, otherwise the next s1 copies it and it zaps a healthy session.;
+#VARIABLE {Test[guard]} {0};
+#ALIAS {_session_connect_timeout} {
+    #MATH {Test[guard]} {$Test[guard] + 1};
+};
+#VARIABLE {Events[SESSION][CONNECTED]} {1};
+#VARIABLE {Events[SESSION][DISCONNECTED]} {1};
+
+#DELAY {t_guard_check} {
+    Expect {$Test[guard]} {0} {disconnect disarmed the no-banner guard};
+    Expect {$Test[open]} {2} {no banner: delay_connect opened s1 later};
+    TestEnd;
+    #END {\};
+} {10.5};

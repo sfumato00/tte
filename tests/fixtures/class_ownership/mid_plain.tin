@@ -1,0 +1,3 @@
+#NOP {Fixture for tests/class_ownership.test.tin (v): read by outer_plain.tin with #READ; nests inner_same.tin.};
+#READ {./tests/fixtures/class_ownership/inner_same.tin};
+#FUNCTION {CoPlainMid} {#RETURN 1};

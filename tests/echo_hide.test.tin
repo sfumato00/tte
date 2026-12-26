@@ -1,0 +1,19 @@
+#NOP {pkg/pkg_helper.tin SAFT_CHECK (task 10-09-oss-c1-decouple S10d): a sent command that contains the port};
+#NOP {GamePort[ECHO_HIDE] is not echoed (0); every other command is (1); unset or empty port: every command is echoed.};
+
+#CLASS {test_kit} {READ} {./tests/lib/kit.tin};
+TestBegin {ECHO_HIDE};
+TestStubLog {record};
+
+#CLASS {helper} {READ} {./pkg/pkg_helper.tin};
+
+Expect {@SAFT_CHECK{give eh_helper 1 silver}|@SAFT_CHECK{look}} {1|1} {EH-1 no port: every command is echoed};
+#VARIABLE {GamePort[ECHO_HIDE]} {};
+Expect {@SAFT_CHECK{give eh_helper 1 silver}|@SAFT_CHECK{look}} {1|1} {EH-2 an empty port: every command is echoed};
+#VARIABLE {GamePort[ECHO_HIDE]} {eh_helper};
+Expect {@SAFT_CHECK{give eh_helper 1 silver}|@SAFT_CHECK{look}} {0|1} {EH-3 a command naming the port is hidden, others are echoed};
+
+
+TestEnd;
+
+#END {\};

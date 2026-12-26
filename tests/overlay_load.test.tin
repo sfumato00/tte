@@ -1,0 +1,108 @@
+#NOP {OVERLAY_LOAD (task 10-09-oss-c1-decouple S2): core/core.tin READs the game adapter named by};
+#NOP {Config[OVERLAY] once, as class overlay, after the engine. Unset, missing or truncated (no OverlayLoaded)};
+#NOP {is an Error and nothing is loaded silently; so is a loaded overlay without the busy probe port (S8) or without a};
+#NOP {game port (S9b: one Error naming each; the check leaves no state). The};
+#NOP {test runs the overlay block of core/core.tin itself (cut from its "── overlay" marker to the end), not a};
+#NOP {copy, against the fixtures in tests/fixtures/overlay_load/.};
+
+#CLASS {test_kit} {READ} {./tests/lib/kit.tin};
+TestBegin {OVERLAY_LOAD};
+TestStubLog record;
+
+#SYSTEM {rm -rf ./.state/test/overlay_load; mkdir -p ./.state/test/overlay_load};
+#SYSTEM {sed -n '/── overlay (task 10-09-oss-c1-decouple S2)/,/NO-SUCH-LINE-ov/p' core/core.tin > ./.state/test/overlay_load/block.tin};
+#SCRIPT {T[lines]} {grep -c 'class_read .overlay. ' ./.state/test/overlay_load/block.tin};
+Expect {$T[lines][1]} {1} {OV-0 the overlay block was cut from core/core.tin};
+
+#FUNCTION {OvHas} {
+    #INFO {CLASSES} {SAVE};
+    #FOREACH {*info[CLASSES][]} {_ov_i} {
+        #IF {"$info[CLASSES][$_ov_i][arg1]" === "%1"} {
+            #RETURN {1};
+        };
+    };
+    #RETURN {0};
+};
+
+#ALIAS {_ov_run} {
+    #VARIABLE {Test[log][Error]} {{count}{0}{last}{}};
+    #READ {./.state/test/overlay_load/block.tin};
+};
+
+#NOP {── OV-1: Config[OVERLAY] unset ──};
+#UNVARIABLE {Config[OVERLAY]};
+_ov_run;
+Expect {$Test[log][Error][count]|$Test[log][Error][last]} {1|%*Config[OVERLAY] 未设置%*} {OV-1 an unset Config[OVERLAY] is an Error};
+
+#NOP {── OV-2: Config[OVERLAY] set but empty ──};
+#NOP {A file that does not exist takes the OV-3 path (no OverlayLoaded) after tt++'s own FILE NOT FOUND, which};
+#NOP {tte unit and tte run always report as ERROR (e2e/ttekit/unit.py, runner.py), so it is not run here.};
+#VARIABLE {Config[OVERLAY]} {};
+_ov_run;
+Expect {$Test[log][Error][count]|$Test[log][Error][last]|&{OverlayLoaded}} {1|%*Config[OVERLAY] 未设置%*|0} {OV-2 an empty Config[OVERLAY] is an Error};
+
+#NOP {── OV-3: truncated (its modules load, its last line does not) ──};
+#VARIABLE {Config[OVERLAY]} {./tests/fixtures/overlay_load/truncated.tin};
+_ov_run;
+Expect {$Test[log][Error][count]|$Test[log][Error][last]} {1|%*truncated.tin 缺失或未读完%*} {OV-3 an overlay without OverlayLoaded is an Error};
+
+#NOP {── OV-5: complete overlay without GamePort[BUSY_PROBE] (S8): its modules load, one Error names the port ──};
+#UNVARIABLE {GamePort};
+#VARIABLE {Config[OVERLAY]} {./tests/fixtures/overlay_load/noport.tin};
+_ov_run;
+Expect {$Test[log][Error][count]|$Test[log][Error][last]|$OverlayLoaded|@OvHas{ov_fixture}} {1|%*noport.tin 未设置 GamePort[BUSY_PROBE]%*|1|1} {OV-5 an overlay without the busy probe port is an Error};
+
+#NOP {── OV-6: the port set but empty: the same Error ──};
+#VARIABLE {GamePort[BUSY_PROBE]} {};
+_ov_run;
+Expect {$Test[log][Error][count]|$Test[log][Error][last]} {1|%*未设置 GamePort[BUSY_PROBE]%*} {OV-6 an empty busy probe port is an Error};
+#UNVARIABLE {GamePort};
+#CLASS {ov_fixture} {KILL};
+
+#NOP {── OV-4: complete overlay: no Error, its module READ under its own class, the alias defined ──};
+#VARIABLE {Config[OVERLAY]} {./tests/fixtures/overlay_load/good.tin};
+_ov_run;
+#INFO {ALIASES} {SAVE};
+#VARIABLE {T[alias]} {0};
+#FOREACH {*info[ALIASES][]} {_ov_i} {
+    #IF {"$info[ALIASES][$_ov_i][arg1]" === "ov_fixture_alias"} {
+        #VARIABLE {T[alias]} {1};
+    };
+};
+Expect {$Test[log][Error][count]|$OverlayLoaded|@OvHas{overlay}|@OvHas{ov_fixture}|$T[alias]} {0|1|1|1|1} {OV-4 a complete overlay loads its module as its own class, no Error};
+
+#CLASS {ov_fixture} {KILL};
+#CLASS {ov_fixture_t} {KILL};
+#CLASS {ov_fixture_p} {KILL};
+#CLASS {overlay} {KILL};
+
+#NOP {── OV-7 (S9b): a complete overlay without the game ports: one Error naming every missing one, in table order ──};
+#NOP {The ports fixture class is gone (KILL above), so none of the eleven names is defined here.};
+#UNVARIABLE {info};
+#VARIABLE {Config[OVERLAY]} {./tests/fixtures/overlay_load/noports.tin};
+_ov_run;
+Expect {$Test[log][Error][count]|$Test[log][Error][last]} {1|%*noports.tin 未定义游戏端口: travel_ensure travel_abort travel_stop travel_unload loc_probe drain_hint_pin Travel TravelStopping TravelTransit TravelBanUntil IsRoomEqualToCurrentRoom LocNeedsProbe DrainRoom（%*} {OV-7 an overlay without the game ports is one Error naming each};
+Expect {&{info}|&{_core_ports}|&{_core_missing}|&{_core_found}|&{_core_info_had}} {0|0|0|0|0} {OV-7 the check leaves no state: no info, no temporaries};
+#CLASS {ov_fixture} {KILL};
+#CLASS {overlay} {KILL};
+
+#NOP {── OV-8 (S9b): one port missing names only that one; an info table that existed before is restored ──};
+#NOP {A full run defines every port (no Error); then one is removed and only the ports check (cut from its "Game ports"};
+#NOP {comment to the end of core/core.tin) runs again.};
+#VARIABLE {Config[OVERLAY]} {./tests/fixtures/overlay_load/good.tin};
+_ov_run;
+Expect {$Test[log][Error][count]} {0} {OV-8 every port defined: no Error};
+#UNALIAS {travel_stop};
+#SYSTEM {sed -n '/^#NOP .Game ports (S9/,$p' core/core.tin > ./.state/test/overlay_load/ports_block.tin};
+#VARIABLE {info} {{ov_mark}{kept}};
+#VARIABLE {Test[log][Error]} {{count}{0}{last}{}};
+#READ {./.state/test/overlay_load/ports_block.tin};
+Expect {$Test[log][Error][count]|$Test[log][Error][last]|$info[ov_mark]|&{info[ALIASES]}|&{info[FUNCTIONS]}} {1|%*未定义游戏端口: travel_stop（%*|kept|0|0} {OV-8 one port missing: only it is named; the earlier info table is restored};
+#UNVARIABLE {info};
+#CLASS {ov_fixture} {KILL};
+#CLASS {ov_fixture_p} {KILL};
+#CLASS {overlay} {KILL};
+
+TestEnd;
+
+#END {\};
