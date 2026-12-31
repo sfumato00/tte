@@ -1,5 +1,9 @@
 # tt-v3
 
+> **Production Context:** Built to deterministically test long-running stateful agent fleets using a C `DYLD_INSERT_LIBRARIES` virtual clock and 5-dimension seeded perturbation harness.
+>
+> Explore the full system architecture and live lab metrics: [Autonomous Bot Swarm & Agent-Ops Lab](https://personal-portfolio-b69.pages.dev/projects/autonomous-bot-swarm-lab) | [Technical Systems Dossier](https://personal-portfolio-b69.pages.dev/resume)
+
 一个基于 [TinTin++](https://tintin.mudhalla.net/)（tt++）的 MUD bot 引擎，附带一个原创的"玩具镇"演示世界和一套端到端测试工具（`e2e/tte`）。
 
 ## English summary
